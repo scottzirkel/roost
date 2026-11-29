@@ -26,15 +26,22 @@ const gtk = @import("gtk");
 const glib = @import("glib");
 const gobject = @import("gobject");
 const gdk = @import("gdk");
+const gio = @import("gio");
 
 const md = @import("md.zig");
 const backups = @import("core/backups.zig");
+const scratch_sync = @import("core/scratch_sync.zig");
 
 const log = std.log.scoped(.roost_scratch);
 
 /// Coalesce a burst of keystrokes into one write this many ms after the first
 /// unsaved change.
 const autosave_debounce_ms = 1000;
+
+/// After a change event on the notes file, wait this long before reading it, so
+/// an in-place overwrite (truncate, then write) is seen whole and a burst of
+/// events costs one read.
+const disk_check_delay_ms = 150;
 
 /// PANGO_STYLE_ITALIC. We can't `@import("pango")` (it isn't a wired build
 /// module — only adw/gdk/gio/glib/gobject/gtk/xlib are), so for the one enum
@@ -79,6 +86,19 @@ pub const ScratchpadPane = struct {
     /// Cursor line last styled for; lets `mark-set` skip restyles that don't
     /// change which line reveals its markers. -1 = not yet styled.
     styled_line: c_int = -1,
+    /// The bytes last loaded from, or written to, the notes file; null when the
+    /// file did not exist. What an outside change is compared against.
+    last_disk: ?[]u8 = null,
+    /// GIO watch on the notes file, and its `changed` handler id.
+    monitor: ?*gio.FileMonitor = null,
+    monitor_handler: c_ulong = 0,
+    /// Pending debounced disk check (0 = none scheduled).
+    check_source: c_uint = 0,
+    /// Pending scroll restore after a reload (idle source id, 0 = none).
+    scroll_source: c_uint = 0,
+    scroll_value: f64 = 0,
+    /// True while a reload swaps the buffer text, so it does not count as typing.
+    loading: bool = false,
 
     /// Build the pane. If `path` is non-null and the file exists, its contents
     /// seed the buffer. Signals (autosave + live styling) are wired separately by
@@ -109,7 +129,8 @@ pub const ScratchpadPane = struct {
         const owned_path: ?[]u8 = if (path) |p| (alloc.dupe(u8, p) catch null) else null;
 
         // Load existing contents (if any) before anything is connected.
-        if (owned_path) |p| loadInto(alloc, buffer, p);
+        var last_disk: ?[]u8 = null;
+        if (owned_path) |p| last_disk = loadInto(alloc, buffer, p);
 
         const scrolled = gtk.ScrolledWindow.new();
         scrolled.setPolicy(.automatic, .automatic);
@@ -130,6 +151,7 @@ pub const ScratchpadPane = struct {
             .tags = tags,
             .path = owned_path,
             .autosave = autosave,
+            .last_disk = last_disk,
         };
     }
 
@@ -178,6 +200,7 @@ pub const ScratchpadPane = struct {
         // Debounced autosave, only when persisting.
         if (self.path != null and self.autosave) {
             _ = gtk.TextBuffer.signals.changed.connect(buffer, *ScratchpadPane, onChanged, self, .{});
+            self.startMonitor();
         }
         // Initial pass so the loaded content shows styled immediately (colors are
         // refined on realize).
@@ -202,11 +225,15 @@ pub const ScratchpadPane = struct {
             if (id != 0) gobject.signalHandlerDisconnect(sm.as(gobject.Object), id);
         }
         if (self.restyle_source != 0) _ = glib.Source.remove(self.restyle_source);
+        if (self.check_source != 0) _ = glib.Source.remove(self.check_source);
+        if (self.scroll_source != 0) _ = glib.Source.remove(self.scroll_source);
+        self.stopMonitor();
         self.flush();
         // Release the keepalive ref taken in `init` (after the final saveNow has
         // read the buffer), letting the view + buffer finalize.
         self.text_view.as(gobject.Object).unref();
         if (self.path) |p| self.alloc.free(p);
+        if (self.last_disk) |d| self.alloc.free(d);
         self.* = undefined;
     }
 
@@ -419,6 +446,8 @@ pub const ScratchpadPane = struct {
     // --- autosave ---------------------------------------------------------
 
     fn onChanged(_: *gtk.TextBuffer, self: *ScratchpadPane) callconv(.c) void {
+        // A reload from disk is not typing.
+        if (self.loading) return;
         // Debounce: schedule one save per burst; ignore changes while pending.
         if (self.save_source != 0) return;
         self.save_source = glib.timeoutAdd(autosave_debounce_ms, onSaveTimer, self);
@@ -439,8 +468,130 @@ pub const ScratchpadPane = struct {
         buffer.getBounds(&start, &end);
         const c_text = buffer.getText(&start, &end, 1);
         defer glib.free(c_text);
-        writeScratch(self.alloc, path, std.mem.span(c_text)) catch |err|
+        const text = std.mem.span(c_text);
+        // An outside program may have written the file since we last loaded or
+        // saved it. Keep its text as a backup before we overwrite it.
+        if (readDisk(self.alloc, path)) |disk| {
+            defer self.alloc.free(disk);
+            if (scratch_sync.needsBackupBeforeWrite(self.last_disk, disk, text)) {
+                if (backups.dirFor(self.alloc, path)) |dir| {
+                    defer self.alloc.free(dir);
+                    if (backups.save(self.alloc, dir, disk, std.time.milliTimestamp())) |b| {
+                        defer self.alloc.free(b);
+                        log.warn("scratchpad '{s}' changed on disk while it had unsaved typing; old text saved to '{s}'", .{ path, b });
+                    } else |err| log.warn("could not back up outside change to '{s}' err={}", .{ path, err });
+                } else |_| {}
+            }
+        }
+        writeScratch(self.alloc, path, text) catch |err| {
             log.warn("scratchpad save failed '{s}' err={}", .{ path, err });
+            return;
+        };
+        self.setLastDisk(text);
+    }
+
+    fn setLastDisk(self: *ScratchpadPane, text: []const u8) void {
+        const copy = self.alloc.dupe(u8, text) catch return;
+        if (self.last_disk) |d| self.alloc.free(d);
+        self.last_disk = copy;
+    }
+
+    // --- outside changes --------------------------------------------------
+
+    fn startMonitor(self: *ScratchpadPane) void {
+        const path = self.path orelse return;
+        // The watch is on the folder entry, so the folder must exist.
+        if (std.fs.path.dirname(path)) |dir| std.fs.cwd().makePath(dir) catch {};
+        const z = self.alloc.dupeZ(u8, path) catch return;
+        defer self.alloc.free(z);
+        const file = gio.File.newForPath(z.ptr);
+        defer file.as(gobject.Object).unref();
+        var gerr: ?*glib.Error = null;
+        const mon = file.monitorFile(.{}, null, &gerr) orelse {
+            if (gerr) |e| {
+                log.warn("cannot watch scratchpad '{s}': {s}", .{ path, e.f_message orelse "?" });
+                e.free();
+            }
+            return;
+        };
+        self.monitor = mon;
+        self.monitor_handler = gio.FileMonitor.signals.changed.connect(mon, *ScratchpadPane, onFileEvent, self, .{});
+    }
+
+    fn stopMonitor(self: *ScratchpadPane) void {
+        const mon = self.monitor orelse return;
+        if (self.monitor_handler != 0) gobject.signalHandlerDisconnect(mon.as(gobject.Object), self.monitor_handler);
+        _ = mon.cancel();
+        mon.as(gobject.Object).unref();
+        self.monitor = null;
+        self.monitor_handler = 0;
+    }
+
+    fn onFileEvent(_: *gio.FileMonitor, _: *gio.File, _: ?*gio.File, _: gio.FileMonitorEvent, self: *ScratchpadPane) callconv(.c) void {
+        if (self.check_source != 0) return;
+        self.check_source = glib.timeoutAdd(disk_check_delay_ms, onCheckTimer, self);
+    }
+
+    fn onCheckTimer(data: ?*anyopaque) callconv(.c) c_int {
+        const self: *ScratchpadPane = @ptrCast(@alignCast(data.?));
+        self.check_source = 0;
+        self.checkDisk();
+        return 0;
+    }
+
+    /// Compare the file with what we last knew, and reload, hold or ignore.
+    fn checkDisk(self: *ScratchpadPane) void {
+        const path = self.path orelse return;
+        const disk = readDisk(self.alloc, path);
+        defer if (disk) |d| self.alloc.free(d);
+        const text = self.readText(self.alloc) orelse return;
+        defer self.alloc.free(text);
+        const dirty = self.save_source != 0;
+        switch (scratch_sync.onDiskChange(dirty, self.last_disk, disk, text)) {
+            .ignore => {
+                // Disk already equals the buffer: remember it, so the next save
+                // does not mistake it for an outside change.
+                if (disk) |d| if (std.mem.eql(u8, d, text)) self.setLastDisk(d);
+            },
+            .hold => log.warn("scratchpad '{s}' changed on disk while it has unsaved typing; kept the typing, the next save backs up the disk text", .{path}),
+            .reload => {
+                log.info("scratchpad '{s}' changed on disk; reloading", .{path});
+                self.setLastDisk(disk.?);
+                self.reloadText(disk.?);
+            },
+        }
+    }
+
+    /// Swap the buffer for `bytes`, keeping the cursor line and column as near
+    /// as possible and the scroll position.
+    fn reloadText(self: *ScratchpadPane, bytes: []const u8) void {
+        const buffer = self.text_view.getBuffer();
+        var it: gtk.TextIter = undefined;
+        buffer.getIterAtMark(&it, buffer.getInsert());
+        const line: usize = @intCast(@max(it.getLine(), 0));
+        const col: usize = @intCast(@max(it.getLineOffset(), 0));
+        const vadj = self.scrolled.getVadjustment();
+        self.scroll_value = vadj.getValue();
+
+        const z = self.alloc.dupeZ(u8, bytes) catch return;
+        defer self.alloc.free(z);
+        self.loading = true;
+        buffer.setText(z.ptr, @intCast(z.len));
+        self.loading = false;
+
+        const c = scratch_sync.clampCursor(bytes, line, col);
+        _ = buffer.getIterAtLineOffset(&it, @intCast(c.line), @intCast(c.col));
+        buffer.placeCursor(&it);
+        // The view has not laid out the new text yet, so restore the scroll in
+        // an idle, once its height is known.
+        if (self.scroll_source == 0) self.scroll_source = glib.idleAdd(onScrollIdle, self);
+    }
+
+    fn onScrollIdle(data: ?*anyopaque) callconv(.c) c_int {
+        const self: *ScratchpadPane = @ptrCast(@alignCast(data.?));
+        self.scroll_source = 0;
+        self.scrolled.getVadjustment().setValue(self.scroll_value);
+        return 0;
     }
 
     /// The GtkWidget to parent into a container.
@@ -601,13 +752,23 @@ fn setItalic(tag: *gtk.TextTag) void {
 
 /// Read `path` into `buffer` if it exists. Missing file => leave the buffer
 /// empty. Best-effort: logs and returns on any other error.
-fn loadInto(alloc: Allocator, buffer: *gtk.TextBuffer, path: []const u8) void {
-    const bytes = std.fs.cwd().readFileAllocOptions(alloc, path, 8 * 1024 * 1024, null, .of(u8), 0) catch |err| {
-        if (err != error.FileNotFound) log.warn("could not read scratchpad '{s}' err={}", .{ path, err });
-        return;
-    };
+/// Returns a copy of what it loaded (null when the file is missing), the
+/// baseline for spotting outside changes later.
+fn loadInto(alloc: Allocator, buffer: *gtk.TextBuffer, path: []const u8) ?[]u8 {
+    const bytes = readDisk(alloc, path) orelse return null;
     defer alloc.free(bytes);
     buffer.setText(bytes.ptr, @intCast(bytes.len));
+    // A plain copy: `last_disk` is freed as a plain slice, and `bytes` holds
+    // one more byte, its NUL end, so freeing it that way is a wrong-size free.
+    return alloc.dupe(u8, bytes) catch null;
+}
+
+/// The file's bytes, or null when it is missing or unreadable.
+fn readDisk(alloc: Allocator, path: []const u8) ?[:0]u8 {
+    return std.fs.cwd().readFileAllocOptions(alloc, path, 8 * 1024 * 1024, null, .of(u8), 0) catch |err| {
+        if (err != error.FileNotFound) log.warn("could not read scratchpad '{s}' err={}", .{ path, err });
+        return null;
+    };
 }
 
 /// Write `text` to `path`, creating the parent dir. When that dir is named

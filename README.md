@@ -235,6 +235,11 @@ undoes any of these while the window is open. Before a replace or clear, Roost
 also saves the old notes in `.roost/scratchpad-backups/`, keeping the last 10,
 so they survive a reload or a close.
 
+The Scratchpad also watches its file. If another program changes the notes
+while the pane is open, the pane loads the new text, keeping your cursor
+place. If you have typing that is not saved yet, the pane keeps it, and its
+next save first copies the other program's text into the same backup folder.
+
 You don't have to tell Claude about these commands. When a conversation
 starts, the `SessionStart` hook asks the window for a short note on them, and
 Claude Code adds that note to the conversation.

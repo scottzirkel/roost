@@ -80,7 +80,7 @@ touching layout or app code.
 | `src/roost/tree.zig` | The pane tree: split, add, close, swap, resize, focus, persistence, agent polling. |
 | `src/roost/layout.zig` | `Workspace`, the thin layer between the app and the tree. |
 | `src/roost/terminal_pane.zig` | The `TerminalPane` interface and its Ghostty backend. |
-| `src/roost/scratchpad_pane.zig` | The Markdown scratchpad: live styling and autosave. |
+| `src/roost/scratchpad_pane.zig` | The Markdown scratchpad: live styling, autosave, and a GIO watch on its file for outside changes. |
 | `src/roost/ipc.zig` | The socket (hook messages and requests) and desktop notifications. |
 | `src/roost/files_pane.zig` | The Files pane's yazi command: the project's `files-dir` and `files-sort`, and the yazi config built for a sort. |
 | `src/roost/services.zig` | Services: starting, watching and stopping them, picking them up after a reload, and the header's Services menu. |
@@ -96,6 +96,7 @@ touching layout or app code.
 | `src/roost/core/hook_msg.zig` | Parses the hook socket's messages. |
 | `src/roost/core/control.zig` | Requests a client sends a window, the replies, and the agent's note on them. |
 | `src/roost/core/backups.zig` | The Scratchpad copies saved before a replace or clear. |
+| `src/roost/core/scratch_sync.zig` | What the Scratchpad does when its file changes on disk: reload, ignore, or back up before the next save. |
 | `src/roost/hypr.zig` | Hyprland: each Roost window's workspace, and the rules and moves that put reopened windows back. |
 | `src/roost/core/services.zig` | Services' approvals, log paths, restart backoff, and what a reload hands over. |
 | `src/roost/core/resume.zig` | Starting an Agent pane with its saved conversation (resume, or ask first), and the list `roost close --all` saves. |
