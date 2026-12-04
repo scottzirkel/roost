@@ -30,10 +30,11 @@ pub const Mode = enum { fresh, resume_now, ask };
 /// is a UUID.
 pub const last = "last";
 
-/// How one agent CLI picks a conversation back up. Each flag was checked
-/// against the CLI's `--help` (2026-12), and each one stays inside the
-/// folder it starts in, so a pane never picks up another project's
-/// conversation.
+/// How one agent CLI picks a conversation back up. Each flag must stay
+/// inside the folder the agent starts in, so a pane never picks up another
+/// project's conversation. The flags were checked in 2026-12, without
+/// running the agents; each comment below says how its folder scope was
+/// confirmed. Recheck when adding an agent or after a big update.
 pub const Rule = struct {
     /// The program names it's for.
     names: []const []const u8,
@@ -45,17 +46,26 @@ pub const Rule = struct {
 };
 
 pub const rules = [_]Rule{
+    // `--help`: "Continue the most recent conversation in the current
+    // directory".
     .{ .names = &.{ "claude", "claude-code" }, .continue_last = "--continue", .by_id = "--resume" },
-    // `resume --last` looks only at sessions started in this folder;
-    // `--all` would widen it.
+    // `resume --help`: sessions are filtered by folder unless `--all`.
     .{ .names = &.{"codex"}, .continue_last = "resume --last" },
+    // Source (2.4.4): lists the newest session whose `directory` is this
+    // folder, and opens a new one when there's none.
     .{ .names = &.{"opencode"}, .continue_last = "--continue" },
-    // Gemini CLI keeps sessions per project.
+    // `--help`: sessions are listed "for the current project".
     .{ .names = &.{"gemini"}, .continue_last = "--resume latest" },
+    // `--help`: "the most recent session for the current project".
     .{ .names = &.{"qwen"}, .continue_last = "--continue" },
+    // Source (0.105): the newest session in its database, which lives in
+    // `.crush` in this folder. A user who sets an absolute `data_directory`
+    // shares one database between folders, and loses the scope.
     .{ .names = &.{"crush"}, .continue_last = "--continue" },
+    // Source: chats live under the md5 of this folder's path, and only
+    // that folder's are searched. Exits with an error when there's none.
     .{ .names = &.{"cursor-agent"}, .continue_last = "--continue" },
-    // "The last thread in this checkout".
+    // `--help`: "the last thread in this checkout".
     .{ .names = &.{"amp"}, .continue_last = "threads continue --last" },
 };
 

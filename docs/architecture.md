@@ -226,8 +226,11 @@ What each pane runs is plain data too: the Agent pane's resume command
   It then resumes with the agent's flag for "continue the last conversation
   in this folder": `codex resume --last`, `opencode --continue`, `gemini
   --resume latest` and others, listed in `rules` in `core/resume.zig`. Each
-  flag stays inside the folder, so a pane never picks up another project's
-  conversation. Claude without hooks gets `claude --continue` the same way;
+  flag must stay inside the folder, so a pane never picks up another
+  project's conversation. That was confirmed from each agent's `--help` or
+  source, without running it; the comment on each rule says which. Crush
+  keeps the scope only while its `data_directory` stays relative, which is
+  its default. Claude without hooks gets `claude --continue` the same way;
   a session id a hook reports later replaces `last`. Two Agent panes running
   the same agent in one folder would both continue the same conversation,
   which is rare enough to accept.
