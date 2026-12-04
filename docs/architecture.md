@@ -464,6 +464,9 @@ the agent while passing tests just notify.
   A file with more than 10 scripts gets a submenu of its own.
 - A script run is a one-off action labeled by its command, which notifies,
   so its output opens in the progress view.
+- In the palette, Enter runs the first matching action, but a script only
+  on an exact name match (`core/palette.zig`). Clicking a row runs either,
+  since that's a deliberate pick.
 - **Saving appends text.** One pass of std's JSON scanner finds the end of
   the `actions` list (or of the object, to add one), and the entry goes in
   there, indented like its neighbors. The rest of the file stays byte for

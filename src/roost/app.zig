@@ -45,6 +45,7 @@ const resume_core = @import("core/resume.zig");
 const held_text = @import("core/held_text.zig");
 const reload_wait = @import("core/reload_wait.zig");
 const project_scripts = @import("core/project_scripts.zig");
+const palette_rules = @import("core/palette.zig");
 const editor_remote = @import("editor_remote.zig");
 const services = @import("services.zig");
 const shell_env = @import("shell_env.zig");
@@ -3617,12 +3618,6 @@ fn onShowActions(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callco
     presentActionPalette(a);
 }
 
-/// Case-insensitive substring match; an empty query matches everything.
-fn paletteMatches(query: []const u8, label: []const u8) bool {
-    if (query.len == 0) return true;
-    return std.ascii.indexOfIgnoreCase(label, query) != null;
-}
-
 fn presentActionPalette(a: *AppContext) void {
     // The files may have changed since the menu last read them.
     loadSuggestions(a);
@@ -3730,7 +3725,7 @@ fn paletteRow(palette: *Palette, name: []const u8, command: []const u8, savable:
 fn paletteFilter(row: *gtk.ListBoxRow, data: ?*anyopaque) callconv(.c) c_int {
     const palette: *Palette = @ptrCast(@alignCast(data orelse return 1));
     const item = paletteItem(palette.a, row.getIndex()) orelse return 1;
-    return @intFromBool(paletteMatches(palette.query[0..palette.query_len], item.label()));
+    return @intFromBool(palette_rules.matches(palette.query[0..palette.query_len], item.label()));
 }
 
 /// Head the scripts with what they are, above the first one showing.
@@ -3761,15 +3756,19 @@ fn onPaletteSearchChanged(search: *gtk.SearchEntry, palette: *Palette) callconv(
 }
 
 fn onPaletteSearchActivate(_: *gtk.SearchEntry, palette: *Palette) callconv(.c) void {
-    // Enter runs the first row matching the current query.
+    // Enter runs the first action showing, but a script only by its whole
+    // name (`core/palette.zig`).
     const a = palette.a;
-    const q = palette.query[0..palette.query_len];
+    var rows: std.ArrayListUnmanaged(palette_rules.Row) = .empty;
+    defer rows.deinit(a.alloc);
     var i: c_int = 0;
     while (paletteItem(a, i)) |item| : (i += 1) {
-        if (!paletteMatches(q, item.label())) continue;
-        _ = palette.dialog.as(adw.Dialog).close();
-        return runPaletteItem(a, item);
+        rows.append(a.alloc, .{ .label = item.label(), .script = item == .script }) catch return;
     }
+    const pick = palette_rules.enterPick(palette.query[0..palette.query_len], rows.items) orelse return;
+    const item = paletteItem(a, @intCast(pick)) orelse return;
+    _ = palette.dialog.as(adw.Dialog).close();
+    runPaletteItem(a, item);
 }
 
 fn onPaletteRowActivated(_: *gtk.ListBox, row: *gtk.ListBoxRow, palette: *Palette) callconv(.c) void {

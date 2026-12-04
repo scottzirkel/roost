@@ -416,7 +416,9 @@ has, under the file they come from:
 - targets in the `Makefile`, run with `make`;
 - recipes in the `justfile`, run with `just`.
 
-Pick one to run it once, with its output in the progress view. To keep one,
+Pick one to run it once, with its output in the progress view. In the
+palette, Enter runs a script only once you've typed its whole name, so a few
+letters can't start `deploy` when you meant `dev`. To keep one,
 press its Save button in the palette, which opens with `Ctrl+Shift+P` or the
 menu's "Save as Action…". Roost adds it to the project's `.roost/actions.json`
 and leaves the rest of that file as it was. A saved test script sends failures to the
