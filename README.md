@@ -208,8 +208,9 @@ widget's list has both buttons, and it stays on the bar while there are
 windows to reopen. From a terminal:
 
 ```sh
-roost close --all      # lists the windows, asks, then closes them all
-roost reopen           # a window for each, resuming each conversation
+roost close --all            # lists the windows, asks, then closes them all
+roost reopen                 # a window for each, resuming each conversation
+roost close --all --reopen   # both at once, even from inside a Roost window
 ```
 
 `roost close --all` saves each window's layout and conversations, and the
@@ -220,9 +221,9 @@ to close without asking, for a script or a keybinding.
 
 Run in a Roost pane, `roost close --all` closes that pane's window too, which
 ends its shell. So `roost close --all && roost reopen` never gets to the
-reopen: bring the windows back from the launcher or the bar instead. To move
-every window to a new build, use `roost reload --all` (below), which also
-works from inside a window.
+reopen. Use `roost close --all --reopen` instead: it starts the reopen in the
+background before its own window closes. To move every window to a new build
+once each is free, `roost reload --all` (below) is gentler.
 
 ### Reloading every window after an update
 

@@ -224,6 +224,12 @@ GTK answers from the live `GtkPaned`.
 - **`roost reopen`** starts a detached window per saved project that has none
   open (`setsid`, like "open in a new window"), then removes the list so a
   second run doesn't double up.
+- **`roost close --all --reopen`** reopens once every window has closed, since
+  a window still running counts as open and would be skipped. Outside Roost
+  the CLI runs the reopen itself. In a pane, the CLI dies with its own window,
+  so before closing that one it starts `roost reopen` detached with `setsid`
+  and `ROOST_REOPEN_AFTER=<the window's pid>`, and that reopen waits up to
+  30 s for the pid to exit first.
 - **The window and the bar run the CLI** for both, so there's one
   implementation. Close All Windows (`Ctrl+Shift+Alt+Q`, the window menu)
   lists the windows from `roost status --all --json`, run asynchronously,

@@ -90,13 +90,15 @@ const open_usage =
 ;
 
 const close_usage =
-    \\usage: roost close --all [--yes]
+    \\usage: roost close --all [--reopen] [--yes]
     \\
     \\Closes every Roost window, after asking. Each window saves its layout
     \\and its Claude conversations as it closes, and the list of projects is
     \\saved, so `roost reopen` brings them all back.
     \\
-    \\  --yes  don't ask first (needed when there's no terminal to ask in)
+    \\  --reopen  bring every window back once they've all closed, even
+    \\            when run in a Roost pane, whose window closes too
+    \\  --yes     don't ask first (needed when there's no terminal to ask in)
     \\
 ;
 
@@ -199,12 +201,15 @@ pub fn run(args: []const [:0]const u8) u8 {
         var in = stdin.reader(&in_buf);
         const tty = if (stdin.isTty()) &in.interface else null;
         const where: ?*const fn (std.mem.Allocator) hypr.Workspaces = if (hypr.available()) hypr.roostWorkspaces else null;
-        break :code closeAll(a, rest, socketDir(), paneSocket(), closedFile(a), tty, &out.interface, &err.interface, pidGone, where);
+        break :code closeAll(a, rest, socketDir(), paneSocket(), closedFile(a), tty, &out.interface, &err.interface, pidGone, where, .{ .now = reopenNow, .later = reopenLater });
     } else if (std.mem.eql(u8, cmd, "reload"))
         reload(a, rest, socketDir(), paneSocket(), &out.interface, &err.interface)
-    else if (std.mem.eql(u8, cmd, "reopen"))
-        reopen(a, rest, socketDir(), closedFile(a), &out.interface, &err.interface, launchWindow, if (hypr.available()) hypr_placer else null)
-    else
+    else if (std.mem.eql(u8, cmd, "reopen")) code: {
+        // Started by `close --all --reopen` from a pane: first wait for that
+        // pane's window to close, or it would count as open and be skipped.
+        if (reopenAfter()) |pid| waitGone(pid, reopen_after_wait_ms);
+        break :code reopen(a, rest, socketDir(), closedFile(a), &out.interface, &err.interface, launchWindow, if (hypr.available()) hypr_placer else null);
+    } else
         status(rest, &out.interface, &err.interface);
     out.interface.flush() catch return 1;
     return code;
@@ -529,10 +534,20 @@ fn pidGone(pid: i32) bool {
 /// window gives its services up to 7 seconds to stop.
 const close_wait_ms = 15_000;
 
-/// `roost close --all [--yes]`. Asks on `tty` (null when stdin isn't a
-/// terminal, which then needs --yes), saves the projects to `closed_file`,
-/// and closes every window, the caller's own (`own_sock`) last, since closing
-/// it ends this process too. `gone` says when a window's process has exited.
+/// How `roost close --all --reopen` brings the windows back. `now` reopens
+/// them in this process, once they've all closed. `later` starts a reopen
+/// that outlives this process, to run once window `pid` has exited: the
+/// caller's own window, whose closing ends this process.
+const Reopener = struct {
+    now: *const fn (a: std.mem.Allocator, out: *std.Io.Writer, err: *std.Io.Writer) u8,
+    later: *const fn (a: std.mem.Allocator, pid: i32) bool,
+};
+
+/// `roost close --all [--reopen] [--yes]`. Asks on `tty` (null when stdin
+/// isn't a terminal, which then needs --yes), saves the projects to
+/// `closed_file`, and closes every window, the caller's own (`own_sock`)
+/// last, since closing it ends this process too. `gone` says when a window's
+/// process has exited. With --reopen, `reopener` brings them back.
 fn closeAll(
     a: std.mem.Allocator,
     args: []const [:0]const u8,
@@ -545,9 +560,11 @@ fn closeAll(
     gone: *const fn (i32) bool,
     /// Each window's workspace, when the desktop can say (Hyprland).
     where: ?*const fn (std.mem.Allocator) hypr.Workspaces,
+    reopener: Reopener,
 ) u8 {
     var all = false;
     var yes = false;
+    var again = false;
     for (args) |arg| {
         if (isHelp(arg)) {
             out.writeAll(close_usage) catch {};
@@ -556,6 +573,8 @@ fn closeAll(
             all = true;
         } else if (std.mem.eql(u8, arg, "--yes") or std.mem.eql(u8, arg, "-y")) {
             yes = true;
+        } else if (std.mem.eql(u8, arg, "--reopen")) {
+            again = true;
         } else {
             err.print("roost close: unknown option '{s}'\n\n", .{arg}) catch {};
             err.writeAll(close_usage) catch {};
@@ -579,11 +598,16 @@ fn closeAll(
             return 2;
         };
         writeTexts(out, windows) catch {};
-        out.print("Close {s}? roost reopen brings {s} back, with {s} conversations. [y/N] ", .{
-            if (windows.len == 1) "this window" else "these windows",
-            if (windows.len == 1) "it" else "them",
-            if (windows.len == 1) "its" else "their",
-        }) catch {};
+        const these = if (windows.len == 1) "this window" else "these windows";
+        const their = if (windows.len == 1) "its" else "their";
+        if (again)
+            out.print("Close and reopen {s}, with {s} conversations? [y/N] ", .{ these, their }) catch {}
+        else
+            out.print("Close {s}? roost reopen brings {s} back, with {s} conversations. [y/N] ", .{
+                these,
+                if (windows.len == 1) "it" else "them",
+                their,
+            }) catch {};
         out.flush() catch {};
         const answer = in.takeDelimiter('\n') catch null;
         const yes_answer = if (answer) |line| std.ascii.startsWithIgnoreCase(std.mem.trim(u8, line, " \t\r"), "y") else false;
@@ -603,7 +627,10 @@ fn closeAll(
     if (closed_file) |path| saveClosed(a, path, saved.items) catch |e| {
         err.print("roost close: couldn't save the list of windows to {s} ({s}), so nothing was closed.\n", .{ path, @errorName(e) }) catch {};
         return 1;
-    };
+    } else if (again) {
+        err.writeAll("roost close: there's nowhere to save the list of windows (no HOME), so nothing was closed.\n") catch {};
+        return 1;
+    }
 
     const own_pid: ?i32 = if (own_sock) |p| control.socketPid(std.fs.path.basename(p)) else null;
     var closed: usize = 0;
@@ -619,13 +646,28 @@ fn closeAll(
 
     const total = closed + @intFromBool(own != null);
     const them = if (total == 1) "it" else "them";
-    out.print("Closing {d} Roost window{s}.", .{ total, if (total == 1) "" else "s" }) catch {};
-    // Our own window goes too, and with it this shell, so a command chained
-    // after this one never runs.
-    if (own != null)
-        out.print(" This one closes last, so bring {s} back by opening Roost from your launcher, or with roost reopen in another terminal.\n", .{them}) catch {}
-    else
-        out.print(" Bring {s} back with roost reopen.\n", .{them}) catch {};
+    const plural = if (total == 1) "" else "s";
+    if (again) {
+        if (own) |w| {
+            // This process ends with our window, so the reopen has to be
+            // one that outlives it.
+            if (!reopener.later(a, w.pid)) {
+                err.writeAll("roost close: couldn't start the reopen, so this window stays open. Run roost reopen here to bring the others back.\n") catch {};
+                return 1;
+            }
+            out.print("Closing {d} Roost window{s}, this one last. Roost reopens {s} once it has closed.\n", .{ total, plural, them }) catch {};
+        } else {
+            out.print("Closed {d} Roost window{s}. Reopening {s}:\n", .{ total, plural, them }) catch {};
+        }
+    } else {
+        out.print("Closing {d} Roost window{s}.", .{ total, plural }) catch {};
+        // Our own window goes too, and with it this shell, so a command
+        // chained after this one never runs.
+        if (own != null)
+            out.print(" This one closes last, so bring {s} back by opening Roost from your launcher, or with roost reopen in another terminal.\n", .{them}) catch {}
+        else
+            out.print(" Bring {s} back with roost reopen.\n", .{them}) catch {};
+    }
     for (stuck.items) |w| {
         if (w.name.len > 0)
             err.print("roost close: {s} (window {d}) didn't close. If it's an older Roost build, reload it first, or close it by hand.\n", .{ w.name, w.pid }) catch {}
@@ -635,7 +677,9 @@ fn closeAll(
     out.flush() catch {};
     err.flush() catch {};
     if (own) |w| _ = closeOne(a, dir, w.pid, gone);
-    return if (stuck.items.len == 0) 0 else 1;
+    // Windows that didn't close count as open, so the reopen skips them.
+    const reopened = if (again and own == null) reopener.now(a, out, err) else 0;
+    return if (stuck.items.len == 0) reopened else 1;
 }
 
 /// `roost reload [--all] [--now | --cancel]`: ask this pane's window
@@ -898,7 +942,7 @@ fn launchWindow(a: std.mem.Allocator, project: []const u8) bool {
     env.put("ROOST_RESUME_SAVED", "1") catch return false;
     // This shell may be a pane of a window that's gone, or another window's:
     // the new window sets its own.
-    inline for (.{ "ROOST_SOCK", "ROOST_PANE", "ROOST_PROTOCOL", "GIO_LAUNCHED_DESKTOP_FILE_PID" }) |k| env.remove(k);
+    inline for (.{ "ROOST_SOCK", "ROOST_PANE", "ROOST_PROTOCOL", "GIO_LAUNCHED_DESKTOP_FILE_PID", reopen_after_env }) |k| env.remove(k);
     var child = std.process.Child.init(&.{
         "/bin/sh", "-c",
         "setsid \"$1\" --gtk-single-instance=false </dev/null >/dev/null 2>&1 &",
@@ -906,6 +950,55 @@ fn launchWindow(a: std.mem.Allocator, project: []const u8) bool {
     }, a);
     child.env_map = &env;
     child.cwd = project;
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Ignore;
+    child.stderr_behavior = .Ignore;
+    const term = child.spawnAndWait() catch return false;
+    return term == .Exited and term.Exited == 0;
+}
+
+/// `roost reopen` for `close --all --reopen`, in this process.
+fn reopenNow(a: std.mem.Allocator, out: *std.Io.Writer, err: *std.Io.Writer) u8 {
+    return reopen(a, &.{}, socketDir(), closedFile(a), out, err, launchWindow, if (hypr.available()) hypr_placer else null);
+}
+
+/// Tells a `roost reopen` to wait for this pid to exit first.
+const reopen_after_env = "ROOST_REOPEN_AFTER";
+
+/// How long that reopen waits. Longer than `close_wait_ms`, so a window that
+/// takes its time stopping services still closes first.
+const reopen_after_wait_ms = 2 * close_wait_ms;
+
+/// The pid in `ROOST_REOPEN_AFTER`, or null.
+fn reopenAfter() ?i32 {
+    const v = posix.getenv(reopen_after_env) orelse return null;
+    const pid = std.fmt.parseInt(i32, v, 10) catch return null;
+    return if (pid > 0) pid else null;
+}
+
+fn waitGone(pid: i32, max_ms: u32) void {
+    var waited: u32 = 0;
+    while (waited < max_ms and !pidGone(pid)) : (waited += 100) {
+        std.Thread.sleep(100 * std.time.ns_per_ms);
+    }
+}
+
+/// Start `roost reopen` in the background, in its own session so it outlives
+/// this pane's window, to run once window `pid` has exited. It has no
+/// terminal to report to; if it fails, the list stays saved for a later
+/// `roost reopen`, and the bar still offers it.
+fn reopenLater(a: std.mem.Allocator, pid: i32) bool {
+    const exe = std.fs.selfExePathAlloc(a) catch return false;
+    var env = std.process.getEnvMap(a) catch return false;
+    var buf: [16]u8 = undefined;
+    env.put(reopen_after_env, std.fmt.bufPrint(&buf, "{d}", .{pid}) catch return false) catch return false;
+    inline for (.{ "ROOST_SOCK", "ROOST_PANE", "ROOST_PROTOCOL" }) |k| env.remove(k);
+    var child = std.process.Child.init(&.{
+        "/bin/sh", "-c",
+        "setsid \"$1\" reopen </dev/null >/dev/null 2>&1 &",
+        "sh",      exe,
+    }, a);
+    child.env_map = &env;
     child.stdin_behavior = .Ignore;
     child.stdout_behavior = .Ignore;
     child.stderr_behavior = .Ignore;
@@ -1512,6 +1605,27 @@ fn alwaysGone(_: i32) bool {
     return true;
 }
 
+/// What the fake reopener was asked to do.
+var test_reopen_now = false;
+var test_reopen_after: ?i32 = null;
+
+fn fakeReopenNow(_: std.mem.Allocator, out: *std.Io.Writer, _: *std.Io.Writer) u8 {
+    test_reopen_now = true;
+    out.writeAll("  Opened app.\n") catch {};
+    return 0;
+}
+
+fn fakeReopenLater(_: std.mem.Allocator, pid: i32) bool {
+    test_reopen_after = pid;
+    return true;
+}
+
+fn failReopenLater(_: std.mem.Allocator, _: i32) bool {
+    return false;
+}
+
+const fake_reopener: Reopener = .{ .now = fakeReopenNow, .later = fakeReopenLater };
+
 /// Window 11 is on workspace 3; the desktop doesn't know about the rest.
 fn fakeWhere(a: std.mem.Allocator) hypr.Workspaces {
     var map: hypr.Workspaces = .empty;
@@ -1552,7 +1666,7 @@ test "close --all: asks, saves the projects, and closes the caller's window last
     var err: std.Io.Writer = .fixed(&err_buf);
     var tty: std.Io.Reader = .fixed("y\n");
     const own = try std.fs.path.join(a, &.{ dir, "roost-11.sock" });
-    try testing.expectEqual(@as(u8, 0), closeAll(a, &.{"--all"}, dir, own, file, &tty, &out, &err, alwaysGone, fakeWhere));
+    try testing.expectEqual(@as(u8, 0), closeAll(a, &.{"--all"}, dir, own, file, &tty, &out, &err, alwaysGone, fakeWhere, fake_reopener));
     try testing.expect(std.mem.indexOf(u8, out.buffered(), "Close these windows?") != null);
     try testing.expect(std.mem.indexOf(u8, out.buffered(), "Closing 2 Roost windows.") != null);
     // The caller's own window closes too, ending its shell, so reopen from elsewhere.
@@ -1560,6 +1674,109 @@ test "close --all: asks, saves the projects, and closes the caller's window last
     try testing.expectEqualStrings("", err.buffered());
     const saved = try std.fs.cwd().readFileAlloc(a, file, 4096);
     try testing.expectEqualStrings("{\"windows\":[{\"project\":\"/p/app\",\"workspace\":\"3\"},{\"project\":\"/p/zed\",\"workspace\":\"\"}]}\n", saved);
+}
+
+/// Two fake windows, app (11) and zed (22), in a temp dir. Each answers
+/// `status`, then `close` unless `closes` is false for it.
+const TwoWindows = struct {
+    tmp: std.testing.TmpDir,
+    dir: []const u8,
+    fds: [2]posix.socket_t,
+    threads: [2]std.Thread,
+
+    fn start(a: std.mem.Allocator, closes: [2]bool) !TwoWindows {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = try a.dupe(u8, try tmp.dir.realpath(".", &dir_buf));
+        if (dir.len + "/roost-1234.sock".len >= 108) return error.SkipZigTest;
+        const replies = [2][]const u8{
+            "{\"pid\":11,\"project\":\"/p/app\",\"name\":\"app\",\"branch\":\"main\",\"state\":\"working\"}\n",
+            "{\"pid\":22,\"project\":\"/p/zed\",\"name\":\"zed\",\"branch\":\"\",\"state\":\"idle\"}\n",
+        };
+        var t: TwoWindows = .{ .tmp = tmp, .dir = dir, .fds = undefined, .threads = undefined };
+        for (0..2) |i| {
+            t.fds[i] = try listen(try std.fmt.allocPrint(a, "{s}/roost-{d}.sock", .{ dir, (i + 1) * 11 }));
+            const turns = try a.alloc([2][]const u8, if (closes[i]) 2 else 1);
+            turns[0] = .{ "status\n", replies[i] };
+            if (closes[i]) turns[1] = .{ "close\n", "{\"ok\":true}\n" };
+            t.threads[i] = try .spawn(.{}, fakeWindowSeq, .{ t.fds[i], turns });
+        }
+        return t;
+    }
+
+    fn stop(t: *TwoWindows) void {
+        for (t.threads) |th| th.join();
+        for (t.fds) |fd| posix.close(fd);
+        t.tmp.cleanup();
+    }
+};
+
+test "close --all --reopen: from a pane, a reopen that outlives its window" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try TwoWindows.start(a, .{ true, true });
+    defer w.stop();
+    test_reopen_now = false;
+    test_reopen_after = null;
+
+    const file = try std.fs.path.join(a, &.{ w.dir, "closed-windows.json" });
+    var out_buf: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var tty: std.Io.Reader = .fixed("y\n");
+    const own = try std.fs.path.join(a, &.{ w.dir, "roost-11.sock" });
+    try testing.expectEqual(@as(u8, 0), closeAll(a, &.{ "--all", "--reopen" }, w.dir, own, file, &tty, &out, &err, alwaysGone, null, fake_reopener));
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), "Close and reopen these windows, with their conversations? [y/N] ") != null);
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), "Closing 2 Roost windows, this one last. Roost reopens them once it has closed.\n") != null);
+    // The reopen waits for the caller's own window, since this process ends with it.
+    try testing.expectEqual(@as(?i32, 11), test_reopen_after);
+    try testing.expect(!test_reopen_now);
+    try testing.expectEqualStrings("", err.buffered());
+}
+
+test "close --all --reopen: from outside Roost, reopens once they've closed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try TwoWindows.start(a, .{ true, true });
+    defer w.stop();
+    test_reopen_now = false;
+    test_reopen_after = null;
+
+    const file = try std.fs.path.join(a, &.{ w.dir, "closed-windows.json" });
+    var out_buf: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    try testing.expectEqual(@as(u8, 0), closeAll(a, &.{ "--all", "--reopen", "--yes" }, w.dir, null, file, null, &out, &err, alwaysGone, null, fake_reopener));
+    try testing.expectEqualStrings("Closed 2 Roost windows. Reopening them:\n  Opened app.\n", out.buffered());
+    try testing.expect(test_reopen_now);
+    try testing.expectEqual(@as(?i32, null), test_reopen_after);
+}
+
+test "close --all --reopen: when the reopen can't start, the caller's window stays" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The caller's window (11) never gets a close.
+    var w = try TwoWindows.start(a, .{ false, true });
+    defer w.stop();
+
+    const file = try std.fs.path.join(a, &.{ w.dir, "closed-windows.json" });
+    var out_buf: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    const own = try std.fs.path.join(a, &.{ w.dir, "roost-11.sock" });
+    const failing: Reopener = .{ .now = fakeReopenNow, .later = failReopenLater };
+    try testing.expectEqual(@as(u8, 1), closeAll(a, &.{ "--all", "--reopen", "--yes" }, w.dir, own, file, null, &out, &err, alwaysGone, null, failing));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "this window stays open. Run roost reopen here") != null);
+    // The list is still saved, for that reopen.
+    const saved = try std.fs.cwd().readFileAlloc(a, file, 4096);
+    try testing.expect(std.mem.indexOf(u8, saved, "/p/zed") != null);
 }
 
 test "reload --all: says what each window will do, the caller's own last" {
@@ -1627,10 +1844,10 @@ test "close: needs --all, and --yes when there's no terminal; a no closes nothin
     var out: std.Io.Writer = .fixed(&out_buf);
     var err_buf: [1024]u8 = undefined;
     var err: std.Io.Writer = .fixed(&err_buf);
-    try testing.expectEqual(@as(u8, 2), closeAll(a, &.{}, "/nonexistent", null, null, null, &out, &err, alwaysGone, null));
-    try testing.expectEqual(@as(u8, 2), closeAll(a, &.{ "--all", "--force" }, "/nonexistent", null, null, null, &out, &err, alwaysGone, null));
+    try testing.expectEqual(@as(u8, 2), closeAll(a, &.{}, "/nonexistent", null, null, null, &out, &err, alwaysGone, null, fake_reopener));
+    try testing.expectEqual(@as(u8, 2), closeAll(a, &.{ "--all", "--force" }, "/nonexistent", null, null, null, &out, &err, alwaysGone, null, fake_reopener));
     // No windows: nothing to ask about.
-    try testing.expectEqual(@as(u8, 0), closeAll(a, &.{"--all"}, "/nonexistent", null, null, null, &out, &err, alwaysGone, null));
+    try testing.expectEqual(@as(u8, 0), closeAll(a, &.{"--all"}, "/nonexistent", null, null, null, &out, &err, alwaysGone, null, fake_reopener));
     try testing.expect(std.mem.indexOf(u8, out.buffered(), "No Roost windows are running.") != null);
 
     var tmp = testing.tmpDir(.{});
@@ -1644,11 +1861,11 @@ test "close: needs --all, and --yes when there's no terminal; a no closes nothin
     const t = try std.Thread.spawn(.{}, fakeWindowSeq, .{ fd, &[_][2][]const u8{ .{ "status\n", status_reply }, .{ "status\n", status_reply } } });
     defer t.join();
     err.end = 0;
-    try testing.expectEqual(@as(u8, 2), closeAll(a, &.{"--all"}, dir, null, null, null, &out, &err, alwaysGone, null));
+    try testing.expectEqual(@as(u8, 2), closeAll(a, &.{"--all"}, dir, null, null, null, &out, &err, alwaysGone, null, fake_reopener));
     try testing.expect(std.mem.indexOf(u8, err.buffered(), "Add --yes") != null);
     out.end = 0;
     var no: std.Io.Reader = .fixed("n\n");
-    try testing.expectEqual(@as(u8, 1), closeAll(a, &.{"--all"}, dir, null, null, &no, &out, &err, alwaysGone, null));
+    try testing.expectEqual(@as(u8, 1), closeAll(a, &.{"--all"}, dir, null, null, &no, &out, &err, alwaysGone, null, fake_reopener));
     try testing.expect(std.mem.endsWith(u8, out.buffered(), "Nothing closed.\n"));
 }
 
