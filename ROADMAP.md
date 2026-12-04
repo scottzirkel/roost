@@ -64,6 +64,15 @@ tools. These lessons from Moe fit Roost.
   pane while another agent is running in the same checkout, offer a new
   worktree and branch for it, as Moe does (its D38). One agent per project
   keeps working in the folder itself.
+- **Save a handoff, then start fresh from it.** A long conversation gets
+  slow and loses its early detail, so it's worth ending once a stretch of
+  work is done. `roost handoff save` takes a handoff on stdin: where things
+  stand, what to read first and the next steps. Roost keeps it with the
+  project, outside the repo, and saving again replaces it. The Agent pane
+  then offers to start a new conversation from it: a fresh `claude` whose
+  first message is the handoff, after a line saying when it was saved and
+  to check it against the code. As Moe learned (its D64), the agent note
+  says to save one only when you ask, and to state only what it checked.
 
 ## Now: pop-up panes
 
