@@ -453,6 +453,23 @@ the agent while passing tests just notify.
   window. Output streams into a progress view, and a Stop button kills the
   command's process group.
 - Result popups are titled with the project the action ran in.
+- **Suggestions from the project's scripts** (`core/project_scripts.zig`).
+  `loadSuggestions` reads `package.json`, `composer.json`, the Makefile and
+  the justfile, and keeps the scripts no action or service runs, matched by
+  command. It runs on load and each time the menu (`setCreatePopupFunc`) or
+  palette opens, since nothing watches the files. Suggestions live apart from
+  `a.actions`, so `roost run` and the agent's note never see them.
+- With no actions, the menu shows a section per file. With actions, the
+  scripts go in a "Project Scripts" submenu, so the user's own stay up front.
+  A file with more than 10 scripts gets a submenu of its own.
+- A script run is a one-off action labeled by its command, which notifies,
+  so its output opens in the progress view.
+- **Saving appends text.** One pass of std's JSON scanner finds the end of
+  the `actions` list (or of the object, to add one), and the entry goes in
+  there, indented like its neighbors. The rest of the file stays byte for
+  byte, unknown fields included; a file that doesn't parse is left alone.
+  The label is the script's name, or "name (file)" when an action has that
+  label already, since a project action replaces a global one by label.
 - **Output for an Agent pane waits** in that pane's queue
   (`core/held_text.zig`) until the agent is free, because a paste while
   Claude works sits unsent in its input box, and a paste at a permission

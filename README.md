@@ -79,7 +79,9 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   Omarchy, a bar widget shows the counts and jumps to any window in one click.
 - **Wired actions** — define commands like "run the tests" per project, run them
   from the header menu or `Ctrl+Shift+P`, and route the output by result:
-  failures to the Agent pane, a passing run to a notification.
+  failures to the Agent pane, a passing run to a notification. The scripts a
+  project already has, in `package.json`, `composer.json`, a `Makefile` or a
+  `justfile`, are listed too, ready to run or save as actions.
 - **Services** — actions that keep running, like a dev server: they start with
   the window (after your OK, for a project's own), restart if they crash,
   survive a reload, and log where the agent can read them.
@@ -404,6 +406,25 @@ A route is `agent`, `shell`, `scratchpad`, `notify` or `none`. `route` sets the
 default, and `on_success` / `on_failure` override it by exit code. Actions run
 in the background with live output and a Stop button, so a long test suite
 never blocks the window.
+
+The action menu and the palette also list the scripts the project already
+has, under the file they come from:
+
+- `scripts` in `package.json`, run with the package manager its lockfile
+  names (pnpm, yarn, bun, else npm);
+- `scripts` in `composer.json`, run with `composer run-script`;
+- targets in the `Makefile`, run with `make`;
+- recipes in the `justfile`, run with `just`.
+
+Pick one to run it once, with its output in the progress view. To keep one,
+press its Save button in the palette, which opens with `Ctrl+Shift+P` or the
+menu's "Save as Action…". Roost adds it to the project's `.roost/actions.json`
+and leaves the rest of that file as it was. A saved test script sends failures to the
+agent. Once an action runs a script, the script leaves the list. Scripts that
+run by themselves are left out: npm and Composer hooks, Make's special and
+file targets, private just recipes, and recipes that need arguments. A script
+you haven't saved runs only when you pick it: `roost run` and the agent see
+only your actions.
 
 Output for the agent waits until the agent is free. While it works or asks
 you something, the pane's header shows how many texts are waiting. When it

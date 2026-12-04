@@ -44,6 +44,7 @@ const control = @import("core/control.zig");
 const resume_core = @import("core/resume.zig");
 const held_text = @import("core/held_text.zig");
 const reload_wait = @import("core/reload_wait.zig");
+const project_scripts = @import("core/project_scripts.zig");
 const editor_remote = @import("editor_remote.zig");
 const services = @import("services.zig");
 const shell_env = @import("shell_env.zig");
@@ -79,6 +80,16 @@ const AppContext = struct {
     /// Wired actions (global + per-repo, merged) for the current project. Owned;
     /// reloaded on project switch (`reloadActions`). Empty until first load.
     actions: []actions.Action = &.{},
+    /// Every action and service from the actions files, which the suggestions
+    /// are checked against. Owned; replaced by `loadActions`.
+    saved: []actions.Action = &.{},
+    /// The project's scripts that no saved action runs yet
+    /// (`core/project_scripts.zig`), offered in the action menu and palette.
+    /// Never runnable by label: `roost run` sees only `actions`. Lives in
+    /// `suggest_arena`, and is read again whenever the menu or palette opens,
+    /// since nothing watches the files.
+    suggestions: []const project_scripts.Script = &.{},
+    suggest_arena: std.heap.ArenaAllocator = .{ .child_allocator = std.heap.c_allocator, .state = .{} },
     /// The header-bar dropdown (menu button) listing the actions by label. Held
     /// so a project switch can rebuild its menu. null until the bar is installed.
     actions_menu: ?*gtk.MenuButton = null,
@@ -481,6 +492,8 @@ pub fn run() !void {
     };
     defer if (app_ctx.current.path.len > 0) app_ctx.current.deinit();
     defer actions.freeActions(app_ctx.alloc, app_ctx.actions);
+    defer actions.freeActions(app_ctx.alloc, app_ctx.saved);
+    defer app_ctx.suggest_arena.deinit();
 
     // Name this window's project in its agent notifications. Wired here rather
     // than at `server.init` (above) because the AppContext doesn't exist yet at
@@ -762,6 +775,7 @@ fn installHeaderBar(a: *AppContext) void {
     actions_btn.setAlwaysShowArrow(1);
     actions_btn.as(gtk.Widget).setTooltipText("Run action (Ctrl+Shift+P)");
     a.actions_menu = actions_btn;
+    actions_btn.setCreatePopupFunc(onActionMenuPopup, a, null);
     bar.packStart(actions_btn.as(gtk.Widget));
     rebuildActionMenu(a);
 
@@ -1588,6 +1602,12 @@ fn setupShortcuts(
         defer ra.unref();
         _ = gio.SimpleAction.signals.activate.connect(ra, *AppContext, onRunAction, app_ctx, .{});
         map.addAction(ra.as(gio.Action));
+        // A project script not saved as an action: int32 = index into
+        // `app_ctx.suggestions`.
+        const rs = gio.SimpleAction.new("run-suggestion", vt);
+        defer rs.unref();
+        _ = gio.SimpleAction.signals.activate.connect(rs, *AppContext, onRunSuggestion, app_ctx, .{});
+        map.addAction(rs.as(gio.Action));
     }
     addAction(map, "show-actions", onShowActions, app_ctx);
 
@@ -2515,13 +2535,15 @@ fn onShowHelp(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(
 fn loadActions(a: *AppContext) void {
     actions.freeActions(a.alloc, a.actions);
     a.actions = &.{};
+    actions.freeActions(a.alloc, a.saved);
+    a.saved = &.{};
+    defer loadSuggestions(a);
     const cfg_dir = internal_os.xdg.config(a.alloc, .{ .subdir = "roost" }) catch null;
     defer if (cfg_dir) |d| a.alloc.free(d);
-    const all = actions.load(a.alloc, cfg_dir, a.current.path);
-    defer actions.freeActions(a.alloc, all);
+    a.saved = actions.load(a.alloc, cfg_dir, a.current.path);
     // Services keep running instead of running once, so they go to the
     // Services menu, not the action menu.
-    const split = actions.partition(a.alloc, all) catch {
+    const split = actions.partition(a.alloc, a.saved) catch {
         log.warn("out of memory loading actions", .{});
         return;
     };
@@ -2529,6 +2551,20 @@ fn loadActions(a: *AppContext) void {
     a.actions = split.actions;
     services.load(a.current.path, split.services);
     log.info("loaded {d} wired action(s) and {d} service(s)", .{ a.actions.len, split.services.len });
+}
+
+/// (Re)read the project's scripts and keep those no saved action runs, by
+/// command. Cheap (a few small files), so the menu and palette call it each
+/// time they open.
+fn loadSuggestions(a: *AppContext) void {
+    _ = a.suggest_arena.reset(.free_all);
+    a.suggestions = &.{};
+    const ar = a.suggest_arena.allocator();
+    const found = project_scripts.find(ar, a.current.path);
+    if (found.len == 0) return;
+    const commands = ar.alloc([]const u8, a.saved.len) catch return;
+    for (a.saved, commands) |s, *c| c.* = s.command;
+    a.suggestions = project_scripts.unsaved(ar, found, commands) catch &.{};
 }
 
 /// Reload the action list AND rebuild the header dropdown. Used on project switch
@@ -2540,30 +2576,92 @@ fn reloadActions(a: *AppContext) void {
     services.startReady();
 }
 
-/// (Re)build the header dropdown's menu from `a.actions` — one item per action,
-/// labeled by its title, each activating `win.run-action(i)`. Hidden when there
-/// are no actions. No-op before the header bar exists.
+/// (Re)build the header dropdown's menu: one item per action, labeled by its
+/// title, each activating `win.run-action(i)`, then the project's scripts not
+/// saved as actions yet, each activating `win.run-suggestion(i)`. With saved
+/// actions too, the scripts sit in a "Project Scripts" submenu, so your own
+/// stay up front. Hidden when there's nothing to list. No-op before the
+/// header bar exists.
 fn rebuildActionMenu(a: *AppContext) void {
     const button = a.actions_menu orelse return;
-    if (a.actions.len == 0) {
+    if (a.actions.len == 0 and a.suggestions.len == 0) {
         button.setMenuModel(null);
         button.as(gtk.Widget).setVisible(0);
         return;
     }
     const menu = gio.Menu.new();
     defer menu.unref(); // setMenuModel takes its own ref
-    for (a.actions, 0..) |action, i| {
-        const label_z = a.alloc.dupeZ(u8, action.label) catch continue;
-        defer a.alloc.free(label_z);
-        const item = gio.MenuItem.new(label_z, null);
-        defer item.unref();
-        // Explicit int32 target so it matches `win.run-action`'s "i" param type
-        // (a bare `win.run-action(2)` detailed name could parse a different type).
-        item.setActionAndTargetValue("win.run-action", glib.Variant.newInt32(@intCast(i)));
-        menu.appendItem(item);
+    for (a.actions, 0..) |action, i| appendMenuItem(a, menu, action.label, "win.run-action", i);
+    if (a.suggestions.len > 0 and a.actions.len == 0) {
+        appendScriptSections(a, menu);
+    } else if (a.suggestions.len > 0) {
+        const scripts = gio.Menu.new();
+        defer scripts.unref();
+        appendScriptSections(a, scripts);
+        const section = gio.Menu.new();
+        defer section.unref();
+        section.appendSubmenu("Project Scripts", scripts.as(gio.MenuModel));
+        menu.appendSection(null, section.as(gio.MenuModel));
     }
     button.setMenuModel(menu.as(gio.MenuModel));
     button.as(gtk.Widget).setVisible(1);
+}
+
+/// One menu item activating `action` with int32 target `i`.
+fn appendMenuItem(a: *AppContext, menu: *gio.Menu, label: []const u8, action: [:0]const u8, i: usize) void {
+    // Menu labels read `_` as a mnemonic mark, so double it to show one.
+    const escaped = std.mem.replaceOwned(u8, a.alloc, label, "_", "__") catch return;
+    defer a.alloc.free(escaped);
+    const label_z = a.alloc.dupeZ(u8, escaped) catch return;
+    defer a.alloc.free(label_z);
+    const item = gio.MenuItem.new(label_z, null);
+    defer item.unref();
+    // Explicit int32 target so it matches the action's "i" param type (a bare
+    // `win.run-action(2)` detailed name could parse a different type).
+    item.setActionAndTargetValue(action, glib.Variant.newInt32(@intCast(i)));
+    menu.appendItem(item);
+}
+
+/// A file with more scripts than this gets a submenu instead of a section,
+/// so a long list doesn't run off the screen.
+const script_section_max = 10;
+
+/// The project's scripts, a section per file headed by its name, then "Save
+/// as Action…", which opens the palette, where each script has a Save button.
+fn appendScriptSections(a: *AppContext, menu: *gio.Menu) void {
+    var start: usize = 0;
+    while (start < a.suggestions.len) {
+        const file = a.suggestions[start].file;
+        var end = start;
+        while (end < a.suggestions.len and std.mem.eql(u8, a.suggestions[end].file, file)) end += 1;
+        defer start = end;
+        const group = gio.Menu.new();
+        defer group.unref();
+        for (a.suggestions[start..end], start..) |script, i| appendMenuItem(a, group, script.name, "win.run-suggestion", i);
+        const file_z = a.alloc.dupeZ(u8, file) catch continue;
+        defer a.alloc.free(file_z);
+        if (end - start > script_section_max) {
+            const holder = gio.Menu.new();
+            defer holder.unref();
+            holder.appendSubmenu(file_z, group.as(gio.MenuModel));
+            menu.appendSection(null, holder.as(gio.MenuModel));
+        } else menu.appendSection(file_z, group.as(gio.MenuModel));
+    }
+    const save = gio.Menu.new();
+    defer save.unref();
+    save.append("Save as Action…", "win.show-actions");
+    menu.appendSection(null, save.as(gio.MenuModel));
+}
+
+/// The action menu is opening: read the project's scripts again first, so
+/// it lists what the files hold now.
+fn onActionMenuPopup(button: *gtk.MenuButton, data: ?*anyopaque) callconv(.c) void {
+    const a: *AppContext = @ptrCast(@alignCast(data orelse return));
+    if (button.getActive() == 0) return;
+    loadSuggestions(a);
+    rebuildActionMenu(a);
+    // Nothing left to list hides the button; don't leave it pressed.
+    if (button.as(gtk.Widget).getVisible() == 0) button.setActive(0);
 }
 
 /// `win.run-action(i)` handler: run `app_ctx.actions[i]`.
@@ -2574,6 +2672,47 @@ fn onRunAction(_: *gio.SimpleAction, param: ?*glib.Variant, a: *AppContext) call
     const idx: usize = @intCast(idx_i);
     if (idx >= a.actions.len) return;
     runAction(a, a.actions[idx], null);
+}
+
+/// `win.run-suggestion(i)` handler: run `app_ctx.suggestions[i]`.
+fn onRunSuggestion(_: *gio.SimpleAction, param: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    const v = param orelse return;
+    const idx_i = v.getInt32();
+    if (idx_i < 0) return;
+    const idx: usize = @intCast(idx_i);
+    if (idx >= a.suggestions.len) return;
+    runSuggestion(a, a.suggestions[idx]);
+}
+
+/// Run a project script that isn't saved as an action. It's labeled by its
+/// command, which can't be taken for one of your actions, and it notifies,
+/// so its output opens in the Action Output view.
+fn runSuggestion(a: *AppContext, script: project_scripts.Script) void {
+    runAction(a, .{ .label = script.command, .command = script.command }, null);
+}
+
+/// Save `script` as an action in the project's `.roost/actions.json`, then
+/// load the actions again, so it moves from the scripts to your actions.
+/// Returns why it couldn't, written in `buf` or static, or null.
+fn saveSuggestion(a: *AppContext, script: project_scripts.Script, buf: []u8) ?[]const u8 {
+    if (a.current.path.len == 0) return "This window has no project folder to save the action in.";
+    var arena = std.heap.ArenaAllocator.init(a.alloc);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const labels = ar.alloc([]const u8, a.saved.len) catch return "Roost ran out of memory.";
+    for (a.saved, labels) |saved, *l| l.* = saved.label;
+    const entry = (project_scripts.entryFor(ar, script, labels) catch return "Roost ran out of memory.") orelse
+        return std.fmt.bufPrint(buf, "Actions named \"{s}\" and \"{s} ({s})\" exist already. Rename one in .roost/actions.json, then save again.", .{ script.name, script.name, script.file }) catch "Actions with this script's name exist already.";
+    project_scripts.save(a.alloc, a.current.path, entry) catch |err| return switch (err) {
+        error.InvalidActionsFile => "The project's .roost/actions.json isn't a JSON object with an \"actions\" list, so Roost left it alone. Fix it, then save again.",
+        else => std.fmt.bufPrint(buf, "Roost couldn't write the project's .roost/actions.json: {s}.", .{@errorName(err)}) catch "Roost couldn't write the project's .roost/actions.json.",
+    };
+    log.info("saved script '{s}' as action '{s}'", .{ script.command, entry.label });
+    // Reads the files again: the new action joins `actions`, and its script
+    // leaves `suggestions`. Services are unchanged, so they carry on.
+    loadActions(a);
+    rebuildActionMenu(a);
+    return null;
 }
 
 /// One live wired-action run. Created on the main thread; the worker thread
@@ -3059,7 +3198,7 @@ fn findAction(a: *AppContext, label: []const u8) ?actions.Action {
 /// Say there's no such action, and name the ones there are.
 fn finishNoAction(a: *AppContext, label: []const u8, reply: *ipc.Server.Pending) void {
     if (a.actions.len == 0)
-        return reply.finish(.{ .@"error" = "This window has no wired actions. Define them in .roost/actions.json in the project, or in ~/.config/roost/actions.json." });
+        return reply.finish(.{ .@"error" = "This window has no wired actions. Define them in .roost/actions.json in the project, or in ~/.config/roost/actions.json. The user can also save the project's scripts as actions from the window's action menu." });
     var msg: std.Io.Writer.Allocating = .init(a.alloc);
     defer msg.deinit();
     msg.writer.print("There's no action named \"{s}\". This window's actions: ", .{label}) catch {};
@@ -3435,14 +3574,44 @@ fn onActivityClosed(_: *adw.Dialog, act: *Activity) callconv(.c) void {
 
 /// Heap state for the action palette, freed when its dialog closes. Holds the
 /// live search query so the filter func and the Enter-runs-first-match handler
-/// agree on what's visible.
+/// agree on what's visible. Row i is `a.actions[i]`, then
+/// `a.suggestions[i - a.actions.len]` (`fillPalette`).
 const Palette = struct {
     a: *AppContext,
     list: *gtk.ListBox,
+    search: *gtk.SearchEntry,
     dialog: *adw.AlertDialog,
     query: [128]u8 = undefined,
     query_len: usize = 0,
 };
+
+/// What a palette row runs.
+const PaletteItem = union(enum) {
+    action: actions.Action,
+    script: project_scripts.Script,
+
+    fn label(self: PaletteItem) []const u8 {
+        return switch (self) {
+            .action => |act| act.label,
+            .script => |script| script.name,
+        };
+    }
+};
+
+fn paletteItem(a: *AppContext, row_index: c_int) ?PaletteItem {
+    if (row_index < 0) return null;
+    const i: usize = @intCast(row_index);
+    if (i < a.actions.len) return .{ .action = a.actions[i] };
+    if (i - a.actions.len < a.suggestions.len) return .{ .script = a.suggestions[i - a.actions.len] };
+    return null;
+}
+
+fn runPaletteItem(a: *AppContext, item: PaletteItem) void {
+    switch (item) {
+        .action => |act| runAction(a, act, null),
+        .script => |script| runSuggestion(a, script),
+    }
+}
 
 fn onShowActions(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
     presentActionPalette(a);
@@ -3455,8 +3624,10 @@ fn paletteMatches(query: []const u8, label: []const u8) bool {
 }
 
 fn presentActionPalette(a: *AppContext) void {
-    if (a.actions.len == 0) {
-        const d = adw.AlertDialog.new("No actions configured", "Define actions in ~/.config/roost/actions.json or <project>/.roost/actions.json.");
+    // The files may have changed since the menu last read them.
+    loadSuggestions(a);
+    if (a.actions.len == 0 and a.suggestions.len == 0) {
+        const d = adw.AlertDialog.new("No actions configured", "Define actions in ~/.config/roost/actions.json or <project>/.roost/actions.json. Scripts in a project's package.json, composer.json, Makefile or justfile show up here too.");
         d.addResponse("close", "Close");
         d.setDefaultResponse("close");
         d.setCloseResponse("close");
@@ -3468,40 +3639,14 @@ fn presentActionPalette(a: *AppContext) void {
 
     const list = gtk.ListBox.new();
     list.setSelectionMode(.single);
-    palette.* = .{ .a = a, .list = list, .dialog = undefined };
-
-    for (a.actions) |action| {
-        const row_box = gtk.Box.new(.vertical, 0);
-
-        const name = gtk.Label.new(null);
-        var nbuf: [256]u8 = undefined;
-        name.setMarkup(std.fmt.bufPrintZ(&nbuf, "<b>{s}</b>", .{action.label}) catch "<b>action</b>");
-        name.setXalign(0.0);
-        name.as(gtk.Widget).setHalign(.start);
-        row_box.append(name.as(gtk.Widget));
-
-        const cmd = gtk.Label.new(null);
-        var cbuf: [512]u8 = undefined;
-        cmd.setMarkup(std.fmt.bufPrintZ(&cbuf, "<small><tt>{s}</tt></small>", .{action.command}) catch "");
-        cmd.setXalign(0.0);
-        cmd.as(gtk.Widget).setHalign(.start);
-        cmd.as(gtk.Widget).setOpacity(0.65);
-        row_box.append(cmd.as(gtk.Widget));
-
-        const row = gtk.ListBoxRow.new();
-        row.setChild(row_box.as(gtk.Widget));
-        const rw = row.as(gtk.Widget);
-        rw.setMarginTop(4);
-        rw.setMarginBottom(4);
-        rw.setMarginStart(8);
-        rw.setMarginEnd(8);
-        list.append(row.as(gtk.Widget));
-    }
+    const search = gtk.SearchEntry.new();
+    palette.* = .{ .a = a, .list = list, .search = search, .dialog = undefined };
+    fillPalette(palette);
 
     list.setFilterFunc(paletteFilter, palette, null);
+    list.setHeaderFunc(paletteHeader, palette, null);
     _ = gtk.ListBox.signals.row_activated.connect(list, *Palette, onPaletteRowActivated, palette, .{});
 
-    const search = gtk.SearchEntry.new();
     search.as(gtk.Widget).setHexpand(1);
     _ = gtk.SearchEntry.signals.search_changed.connect(search, *Palette, onPaletteSearchChanged, palette, .{});
     _ = gtk.SearchEntry.signals.activate.connect(search, *Palette, onPaletteSearchActivate, palette, .{});
@@ -3531,12 +3676,79 @@ fn presentActionPalette(a: *AppContext) void {
     _ = search.as(gtk.Widget).grabFocus();
 }
 
+/// (Re)fill the palette's rows: your actions, then the project's scripts not
+/// saved yet, each with a Save button.
+fn fillPalette(palette: *Palette) void {
+    const a = palette.a;
+    palette.list.removeAll();
+    for (a.actions) |act| palette.list.append(paletteRow(palette, act.label, act.command, false));
+    for (a.suggestions) |script| palette.list.append(paletteRow(palette, script.name, script.command, true));
+}
+
+/// A row: the name over its command, and a Save button for a script.
+fn paletteRow(palette: *Palette, name: []const u8, command: []const u8, savable: bool) *gtk.Widget {
+    const text = gtk.Box.new(.vertical, 0);
+    text.as(gtk.Widget).setHexpand(1);
+    for ([_][]const u8{ name, command }, 0..) |part, i| {
+        const z = palette.a.alloc.dupeZ(u8, part) catch continue;
+        defer palette.a.alloc.free(z);
+        const label = gtk.Label.new(z);
+        label.setXalign(0.0);
+        label.setEllipsize(.end);
+        const lw = label.as(gtk.Widget);
+        lw.setHalign(.start);
+        if (i == 0) {
+            lw.addCssClass("heading");
+        } else {
+            lw.addCssClass("caption");
+            lw.addCssClass("monospace");
+            lw.addCssClass("dim-label");
+        }
+        text.append(lw);
+    }
+
+    const row_box = gtk.Box.new(.horizontal, 8);
+    row_box.append(text.as(gtk.Widget));
+    if (savable) {
+        const save = gtk.Button.newWithLabel("Save");
+        save.as(gtk.Widget).setValign(.center);
+        save.as(gtk.Widget).setTooltipText("Save as an action in the project's .roost/actions.json");
+        _ = gtk.Button.signals.clicked.connect(save, *Palette, onPaletteSave, palette, .{});
+        row_box.append(save.as(gtk.Widget));
+    }
+
+    const row = gtk.ListBoxRow.new();
+    row.setChild(row_box.as(gtk.Widget));
+    const rw = row.as(gtk.Widget);
+    rw.setMarginTop(4);
+    rw.setMarginBottom(4);
+    rw.setMarginStart(8);
+    rw.setMarginEnd(8);
+    return rw;
+}
+
 fn paletteFilter(row: *gtk.ListBoxRow, data: ?*anyopaque) callconv(.c) c_int {
     const palette: *Palette = @ptrCast(@alignCast(data orelse return 1));
-    const idx = row.getIndex();
-    if (idx < 0 or @as(usize, @intCast(idx)) >= palette.a.actions.len) return 1;
-    const label = palette.a.actions[@intCast(idx)].label;
-    return @intFromBool(paletteMatches(palette.query[0..palette.query_len], label));
+    const item = paletteItem(palette.a, row.getIndex()) orelse return 1;
+    return @intFromBool(paletteMatches(palette.query[0..palette.query_len], item.label()));
+}
+
+/// Head the scripts with what they are, above the first one showing.
+fn paletteHeader(row: *gtk.ListBoxRow, before: ?*gtk.ListBoxRow, data: ?*anyopaque) callconv(.c) void {
+    const palette: *Palette = @ptrCast(@alignCast(data orelse return));
+    const is_script = (paletteItem(palette.a, row.getIndex()) orelse return) == .script;
+    const after_action = if (before) |b| (paletteItem(palette.a, b.getIndex()) orelse return) == .action else true;
+    if (!is_script or !after_action) return row.setHeader(null);
+    if (row.getHeader() != null) return;
+    const label = gtk.Label.new("Project scripts: run one, or save it as an action");
+    label.setXalign(0.0);
+    const lw = label.as(gtk.Widget);
+    lw.addCssClass("heading");
+    lw.addCssClass("dim-label");
+    lw.setMarginTop(if (before == null) 4 else 12);
+    lw.setMarginBottom(4);
+    lw.setMarginStart(8);
+    row.setHeader(lw);
 }
 
 fn onPaletteSearchChanged(search: *gtk.SearchEntry, palette: *Palette) callconv(.c) void {
@@ -3545,28 +3757,51 @@ fn onPaletteSearchChanged(search: *gtk.SearchEntry, palette: *Palette) callconv(
     @memcpy(palette.query[0..n], text[0..n]);
     palette.query_len = n;
     palette.list.invalidateFilter();
+    palette.list.invalidateHeaders();
 }
 
 fn onPaletteSearchActivate(_: *gtk.SearchEntry, palette: *Palette) callconv(.c) void {
-    // Enter runs the first action matching the current query.
+    // Enter runs the first row matching the current query.
     const a = palette.a;
     const q = palette.query[0..palette.query_len];
-    for (a.actions) |action| {
-        if (paletteMatches(q, action.label)) {
-            _ = palette.dialog.as(adw.Dialog).close();
-            runAction(a, action, null);
-            return;
-        }
+    var i: c_int = 0;
+    while (paletteItem(a, i)) |item| : (i += 1) {
+        if (!paletteMatches(q, item.label())) continue;
+        _ = palette.dialog.as(adw.Dialog).close();
+        return runPaletteItem(a, item);
     }
 }
 
 fn onPaletteRowActivated(_: *gtk.ListBox, row: *gtk.ListBoxRow, palette: *Palette) callconv(.c) void {
-    const idx = row.getIndex();
-    if (idx < 0 or @as(usize, @intCast(idx)) >= palette.a.actions.len) return;
     const a = palette.a;
-    const action = a.actions[@intCast(idx)];
+    const item = paletteItem(a, row.getIndex()) orelse return;
     _ = palette.dialog.as(adw.Dialog).close();
-    runAction(a, action, null);
+    runPaletteItem(a, item);
+}
+
+/// A script's Save button: save it, then refill the rows, where it now
+/// shows among your actions.
+fn onPaletteSave(button: *gtk.Button, palette: *Palette) callconv(.c) void {
+    const a = palette.a;
+    const row_w = button.as(gtk.Widget).getAncestor(gtk.ListBoxRow.getGObjectType()) orelse return;
+    const row: *gtk.ListBoxRow = @ptrCast(@alignCast(row_w));
+    const script = switch (paletteItem(a, row.getIndex()) orelse return) {
+        .script => |script| script,
+        .action => return,
+    };
+    var buf: [512]u8 = undefined;
+    if (saveSuggestion(a, script, &buf)) |why| {
+        const why_z = a.alloc.dupeZ(u8, why) catch return;
+        defer a.alloc.free(why_z);
+        const d = adw.AlertDialog.new("Couldn't Save the Action", why_z);
+        d.addResponse("close", "Close");
+        d.setDefaultResponse("close");
+        d.setCloseResponse("close");
+        d.choose(palette.dialog.as(gtk.Widget), null, null, null);
+        return;
+    }
+    fillPalette(palette);
+    _ = palette.search.as(gtk.Widget).grabFocus();
 }
 
 fn onPaletteClosed(_: *adw.Dialog, palette: *Palette) callconv(.c) void {

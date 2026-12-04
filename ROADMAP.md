@@ -5,18 +5,6 @@ things work lives in [docs/architecture.md](docs/architecture.md).
 
 Last updated 2026-12-04.
 
-## Now: ideas from Solo
-
-[Solo](https://soloterm.com) is a desktop app that runs coding agents next to
-a project's dev servers. This idea from it fits Roost's aim of wiring tools
-into the agent. Each new `roost` command gets a line in the agent's note
-(`agent_note` in `src/roost/core/control.zig`), and its message format goes in
-`src/roost/core/`, so the Mac app can reuse it.
-
-- **Suggest actions from the project's scripts.** When a project has no
-  `actions.json`, list the scripts in its `composer.json`, `package.json`,
-  `Makefile` or `justfile` in the action menu, ready to run or save.
-
 ## Now: ideas from Rex
 
 [Rex](https://www.superlogical.com/rex) is a terminal and session manager

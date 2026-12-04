@@ -448,7 +448,7 @@ fn runAction(
         const r = askWindow(a, "run", sock, .actions, answer_timeout_ms * 4, err) orelse return 1;
         const labels = r.labels orelse &.{};
         if (labels.len == 0) {
-            out.writeAll("This window has no wired actions. Define them in .roost/actions.json in the project, or in ~/.config/roost/actions.json.\n") catch return 1;
+            out.writeAll("This window has no wired actions. Define them in .roost/actions.json in the project, or in ~/.config/roost/actions.json. The user can also save the project's scripts as actions from the window's action menu.\n") catch return 1;
             return 0;
         }
         for (labels) |l| out.print("{s}\n", .{l}) catch return 1;
