@@ -109,6 +109,10 @@ A good isolated instance:
   pid) must `unset ROOST_PROJECT`. Otherwise the test opens a real window on
   the user's project, and the window rule, which matches the test title,
   doesn't hide it.
+- **Runs its `roost` commands against the test window.** An agent's shell
+  inherits `ROOST_SOCK` and `ROOST_PANE` from its pane, so a bare
+  `roost send` or `roost status` in a test talks to the window you're
+  working in. Set both for the test window, or unset them.
 - **Never pops up a dialog.** Roost's dialogs open as their own windows, class
   `GTK Application`, which the test window's rule doesn't catch. A dialog a
   test triggers (through `org.gtk.Actions` on the private bus, say) shows on

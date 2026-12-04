@@ -21,6 +21,7 @@ const gtk = @import("gtk");
 const tree = @import("tree.zig");
 const reload_wait = @import("core/reload_wait.zig");
 const shell_run = @import("core/shell_run.zig");
+const agent_msg = @import("core/agent_msg.zig");
 const TerminalPane = @import("terminal_pane.zig").TerminalPane;
 const Tree = tree.Tree;
 const Surface = @import("../apprt/gtk/class/surface.zig").Surface;
@@ -263,6 +264,21 @@ pub const Workspace = struct {
     /// `source`. See `Tree.routeToRole`.
     pub fn routeToRole(self: *Workspace, role: tree.Role, source: []const u8, bytes: []const u8) tree.Tree.Routed {
         return self.t.routeToRole(role, source, bytes);
+    }
+
+    /// Every pane, for `roost send` to pick from. See `Tree.sendCandidates`.
+    pub fn sendCandidates(self: *Workspace, buf: []agent_msg.Candidate) []agent_msg.Candidate {
+        return self.t.sendCandidates(buf);
+    }
+
+    /// The pane a message comes from. See `Tree.senderPane`.
+    pub fn senderPane(self: *Workspace, id: u32) ?tree.Tree.SenderPane {
+        return self.t.senderPane(id);
+    }
+
+    /// Hold a message for an Agent pane. See `Tree.holdMessage`.
+    pub fn holdMessage(self: *Workspace, id: u32, text: []const u8, hops: u8) error{ Full, Gone, OutOfMemory }!agent_msg.Queued {
+        return self.t.holdMessage(id, text, hops);
     }
 
     /// Send held text to agents that are free. See `Tree.deliverHeld`.

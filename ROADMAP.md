@@ -11,13 +11,6 @@ Last updated 2026-12-04.
 built on libghostty, from the company of Ghostty's creator. It isn't a coding
 workspace, but these parts of it fit Roost.
 
-- **Let one agent message another.** `roost send <pane> "<text>"` types into
-  another pane, such as a second Agent pane. It waits the way action output
-  for the agent does (`core/held_text.zig`): never paste into an agent that
-  is busy or showing a prompt. Follow Moe's rules for messages between sessions (its D42): the
-  text starts with a label saying which pane sent it and that it isn't from
-  you, and agents may pass only a few messages back and forth (Moe allows 6)
-  before you write again.
 - **Resume agents besides Claude.** A reload brings back only Claude's
   conversation. Rex has resume rules for Codex, opencode, Gemini CLI and
   others. Most of these CLIs can continue the last session in a folder, so

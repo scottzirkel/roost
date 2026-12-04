@@ -1,9 +1,10 @@
 //! Text Roost holds for an Agent pane until the agent can take it.
 //!
-//! A wired action can send its output to the agent. Pasting it while the
-//! agent works leaves it unsent in the input box, and pasting it at a
-//! permission prompt loses it: Claude Code drops pastes there. So the text
-//! waits in the pane's queue and goes in once the agent is done or idle.
+//! A wired action can send its output to the agent, and another agent can
+//! send it a message (`agent_msg.zig`). Pasting either while the agent works
+//! leaves it unsent in the input box, and pasting it at a permission prompt
+//! loses it: Claude Code drops pastes there. So the text waits in the pane's
+//! queue and goes in once the agent is done or idle.
 //!
 //! When the agent's state comes from its hooks, Roost also presses Enter, so
 //! the agent starts on the text. Hooks say for sure when a permission prompt
@@ -24,6 +25,9 @@
 //!     your draft is enough.
 //!   - Texts still waiting when the pane closes or the window reloads are
 //!     reported as not sent. They aren't replayed later.
+//!
+//! The queue also counts the messages between agents behind the agent's
+//! latest turn (`hops`), so two agents can't keep each other busy forever.
 //!
 //! Plain std, so a Mac Roost can use it too.
 
@@ -54,6 +58,9 @@ pub const Entry = struct {
     /// The source's key, then the text, in one allocation.
     bytes: []u8,
     key_len: usize,
+    /// For a message from another agent, the messages between agents behind
+    /// it, its own included; null for anything else.
+    hops: ?u8 = null,
 
     pub fn key(self: Entry) []const u8 {
         return self.bytes[0..self.key_len];
@@ -80,17 +87,21 @@ pub const Queue = struct {
     /// You typed into the pane since you last pressed Enter there, so the
     /// agent's input box may hold your draft.
     drafting: bool = false,
+    /// Messages between agents behind the agent's latest turn: the count the
+    /// message that started it carried, or 0 once you pressed Enter here. A
+    /// message the agent sends carries one more (`agent_msg.hopsAfter`).
+    hops: u8 = 0,
 
     /// Hold a copy of `text` from source `key`, owned by `alloc`. A text
     /// already waiting from the same non-empty `key` is replaced, even when
-    /// the queue is full.
-    pub fn push(self: *Queue, alloc: Allocator, key: []const u8, text: []const u8) error{ Full, OutOfMemory }!Pushed {
+    /// the queue is full. `hops` is set for a message from another agent.
+    pub fn push(self: *Queue, alloc: Allocator, key: []const u8, text: []const u8, hops: ?u8) error{ Full, OutOfMemory }!Pushed {
         const same: ?*Entry = if (key.len == 0) null else for (self.entries[0..self.len]) |*e| {
             if (std.mem.eql(u8, e.key(), key)) break e;
         } else null;
         if (same == null and self.len == max_waiting) return error.Full;
         const bytes = try std.mem.concat(alloc, u8, &.{ key, text });
-        const entry: Entry = .{ .bytes = bytes, .key_len = key.len };
+        const entry: Entry = .{ .bytes = bytes, .key_len = key.len, .hops = hops };
         if (same) |e| {
             e.deinit(alloc);
             e.* = entry;
@@ -130,6 +141,12 @@ pub const Queue = struct {
         self.drafting = false;
     }
 
+    /// Roost typed `e` into the agent's input box. A message from another
+    /// agent starts a turn that carries its hop count.
+    pub fn noteDelivered(self: *Queue, e: Entry) void {
+        if (e.hops) |h| self.hops = h;
+    }
+
     /// A key you pressed in the agent's pane. Only keys that can put text in
     /// the input box mark a draft; keys that move, delete or switch modes
     /// don't, since a box they leave with text already had some.
@@ -150,8 +167,13 @@ pub const Queue = struct {
         }
         switch (k.kind) {
             .char => self.noteTyping(),
-            // Shift+Enter adds a line to a draft; it doesn't send.
-            .enter => if (!k.shift) self.noteSent(),
+            // Shift+Enter adds a line to a draft; it doesn't send. Enter is
+            // you writing to the agent, or answering it, so messages between
+            // agents start counting again.
+            .enter => if (!k.shift) {
+                self.noteSent();
+                self.hops = 0;
+            },
             // Tab completes a path or takes a suggestion; Shift+Tab switches
             // Claude's mode.
             .tab => if (!k.shift) self.noteTyping(),
@@ -240,29 +262,29 @@ test "texts go oldest first, and past the limit are refused" {
     for (0..max_waiting) |i| {
         var b: [8]u8 = undefined;
         const t = try std.fmt.bufPrint(&b, "t{d}", .{i});
-        _ = try q.push(testing.allocator, t, t);
+        _ = try q.push(testing.allocator, t, t, null);
     }
-    try testing.expectError(error.Full, q.push(testing.allocator, "late", "late"));
+    try testing.expectError(error.Full, q.push(testing.allocator, "late", "late", null));
     const first = q.pop().?;
     defer first.deinit(testing.allocator);
     try testing.expectEqualStrings("t0", first.text());
     try testing.expectEqual(@as(usize, max_waiting - 1), q.len);
     // Room again for one.
-    _ = try q.push(testing.allocator, "late", "late");
+    _ = try q.push(testing.allocator, "late", "late", null);
     try testing.expectEqualStrings("late", q.entries[q.len - 1].text());
 }
 
 test "a new text from the same source replaces the waiting one in place" {
     var q: Queue = .{};
     defer _ = q.clear(testing.allocator);
-    try testing.expectEqual(Pushed.added, try q.push(testing.allocator, "test", "run 1"));
-    try testing.expectEqual(Pushed.added, try q.push(testing.allocator, "lint", "lint 1"));
-    try testing.expectEqual(Pushed.replaced, try q.push(testing.allocator, "test", "run 2"));
+    try testing.expectEqual(Pushed.added, try q.push(testing.allocator, "test", "run 1", null));
+    try testing.expectEqual(Pushed.added, try q.push(testing.allocator, "lint", "lint 1", null));
+    try testing.expectEqual(Pushed.replaced, try q.push(testing.allocator, "test", "run 2", null));
     try testing.expectEqual(@as(usize, 2), q.len);
     try testing.expectEqualStrings("run 2", q.entries[0].text());
     // No key, no replacing.
-    _ = try q.push(testing.allocator, "", "a");
-    try testing.expectEqual(Pushed.added, try q.push(testing.allocator, "", "b"));
+    _ = try q.push(testing.allocator, "", "a", null);
+    try testing.expectEqual(Pushed.added, try q.push(testing.allocator, "", "b", null));
     try testing.expectEqual(@as(usize, 4), q.len);
 }
 
@@ -272,16 +294,16 @@ test "a full queue still takes a newer run of a waiting source" {
     for (0..max_waiting) |i| {
         var b: [8]u8 = undefined;
         const t = try std.fmt.bufPrint(&b, "a{d}", .{i});
-        _ = try q.push(testing.allocator, t, t);
+        _ = try q.push(testing.allocator, t, t, null);
     }
-    try testing.expectEqual(Pushed.replaced, try q.push(testing.allocator, "a2", "newer"));
+    try testing.expectEqual(Pushed.replaced, try q.push(testing.allocator, "a2", "newer", null));
     try testing.expectEqualStrings("newer", q.entries[2].text());
 }
 
 test "clear frees everything and counts it" {
     var q: Queue = .{};
-    _ = try q.push(testing.allocator, "", "a");
-    _ = try q.push(testing.allocator, "", "b");
+    _ = try q.push(testing.allocator, "", "a", null);
+    _ = try q.push(testing.allocator, "", "b", null);
     try testing.expectEqual(@as(usize, 2), q.clear(testing.allocator));
     try testing.expectEqual(@as(?Entry, null), q.pop());
 }
@@ -289,13 +311,13 @@ test "clear frees everything and counts it" {
 test "a hooked agent gets the text once it has been done for a while" {
     var q: Queue = .{};
     defer _ = q.clear(testing.allocator);
-    _ = try q.push(testing.allocator, "", "out");
+    _ = try q.push(testing.allocator, "", "out", null);
     try testing.expectEqual(Step.wait, q.next(.working, true, 0));
     try testing.expectEqual(Step.wait, q.next(.done, true, 100));
     try testing.expectEqual(Step.wait, q.next(.done, true, 100 + settle_ms - 1));
     try testing.expectEqual(Step.submit, q.next(.done, true, 100 + settle_ms));
     // One per turn: the next waits for the agent to be ready again.
-    _ = try q.push(testing.allocator, "", "more");
+    _ = try q.push(testing.allocator, "", "more", null);
     try testing.expectEqual(Step.wait, q.next(.done, true, 200 + settle_ms));
 }
 
@@ -304,14 +326,14 @@ test "an agent idle for a while takes a new text at once" {
     defer _ = q.clear(testing.allocator);
     try testing.expectEqual(Step.wait, q.next(.idle, true, 0));
     try testing.expectEqual(Step.wait, q.next(.idle, true, 60_000));
-    _ = try q.push(testing.allocator, "", "out");
+    _ = try q.push(testing.allocator, "", "out", null);
     try testing.expectEqual(Step.submit, q.next(.idle, true, 60_600));
 }
 
 test "nothing goes in while the agent works or asks" {
     var q: Queue = .{};
     defer _ = q.clear(testing.allocator);
-    _ = try q.push(testing.allocator, "", "out");
+    _ = try q.push(testing.allocator, "", "out", null);
     _ = q.next(.done, true, 0);
     // A permission prompt resets the wait.
     try testing.expectEqual(Step.wait, q.next(.blocked, true, settle_ms));
@@ -322,7 +344,7 @@ test "nothing goes in while the agent works or asks" {
 test "your typing holds the text until you press Enter" {
     var q: Queue = .{};
     defer _ = q.clear(testing.allocator);
-    _ = try q.push(testing.allocator, "", "out");
+    _ = try q.push(testing.allocator, "", "out", null);
     q.noteTyping();
     try testing.expectEqual(Step.wait, q.next(.done, true, 0));
     try testing.expectEqual(Step.wait, q.next(.done, true, 10 * settle_ms));
@@ -334,7 +356,7 @@ test "your typing holds the text until you press Enter" {
 test "an agent read from the screen gets a paste without Enter" {
     var q: Queue = .{};
     defer _ = q.clear(testing.allocator);
-    _ = try q.push(testing.allocator, "", "out");
+    _ = try q.push(testing.allocator, "", "out", null);
     _ = q.next(.idle, false, 0);
     try testing.expectEqual(Step.paste, q.next(.idle, false, settle_ms));
 }
@@ -374,6 +396,28 @@ test "only keys that add text mark a draft" {
         q.noteKey(k);
         try testing.expect(q.drafting);
     }
+}
+
+test "a message sets the turn's hop count, and your Enter clears it" {
+    var q: Queue = .{};
+    defer _ = q.clear(testing.allocator);
+    _ = try q.push(testing.allocator, "", "message", 3);
+    _ = try q.push(testing.allocator, "test", "action output", null);
+    const msg = q.pop().?;
+    defer msg.deinit(testing.allocator);
+    q.noteDelivered(msg);
+    try testing.expectEqual(@as(u8, 3), q.hops);
+    // Action output is no one writing: the count stays.
+    const out = q.pop().?;
+    defer out.deinit(testing.allocator);
+    q.noteDelivered(out);
+    try testing.expectEqual(@as(u8, 3), q.hops);
+    // Shift+Enter and Ctrl+C aren't you sending anything.
+    q.noteKey(.{ .kind = .enter, .shift = true });
+    q.noteKey(.{ .kind = .char, .char = 'c', .ctrl = true });
+    try testing.expectEqual(@as(u8, 3), q.hops);
+    q.noteKey(.{ .kind = .enter });
+    try testing.expectEqual(@as(u8, 0), q.hops);
 }
 
 test "Enter and Ctrl+C end a draft" {

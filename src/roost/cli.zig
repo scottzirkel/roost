@@ -14,6 +14,7 @@
 //!     roost run <action> [--wait]  run one, and with --wait report how it went
 //!     roost open <file>[:line[:col]] show a file in the Editor pane
 //!     roost shell "<command>" [--wait] run a command in the Shell pane
+//!     roost send <to> "<message>"  message another agent, here or in another window
 //!     roost close --all            close every window, saving them for reopen
 //!     roost reopen                 bring back the windows close --all closed
 //!     roost reload [--all]         restart into the latest build, once free
@@ -29,6 +30,7 @@
 const std = @import("std");
 const posix = std.posix;
 const control = @import("core/control.zig");
+const agent_msg = @import("core/agent_msg.zig");
 const resume_core = @import("core/resume.zig");
 const hypr = @import("hypr.zig");
 
@@ -106,6 +108,26 @@ const shell_usage =
     \\to bash, zsh and fish.
     \\
 ;
+
+const send_usage = std.fmt.comptimePrint(
+    \\usage: roost send <to> [message...]
+    \\
+    \\Sends a message to another agent. Roost types it into that agent's pane
+    \\once the agent is free, and presses Enter. The message is the
+    \\arguments, or stdin when there are none.
+    \\
+    \\  <to>  which agent:
+    \\          agent    the other Agent pane in this window
+    \\          2        pane 2 of this window, counted like Alt+1...9
+    \\          myapp    the Agent pane of the Roost window for project myapp
+    \\          myapp:2  pane 2 of that window
+    \\        A window can also be named by its project's full path.
+    \\
+    \\The message starts with a label saying which pane sent it and that it
+    \\isn't from the user. Agents may pass {d} messages back and forth before
+    \\the user writes to one of them again.
+    \\
+, .{agent_msg.max_hops});
 
 const close_usage =
     \\usage: roost close --all [--reopen] [--yes]
@@ -188,7 +210,7 @@ pub fn command() ?u8 {
 /// Keep in sync with the list in `scripts/roost-launch`, which passes these
 /// straight through instead of opening a window.
 fn isCommand(word: []const u8) bool {
-    const words = [_][]const u8{ "status", "scratch", "output", "run", "open", "shell", "close", "reopen", "reload" };
+    const words = [_][]const u8{ "status", "scratch", "output", "run", "open", "shell", "send", "close", "reopen", "reload" };
     for (words) |w| if (std.mem.eql(u8, word, w)) return true;
     return false;
 }
@@ -219,6 +241,13 @@ pub fn run(args: []const [:0]const u8) u8 {
         open(a, rest, paneSocket(), cwdOrRoot(a), &out.interface, &err.interface)
     else if (std.mem.eql(u8, cmd, "shell"))
         shell(a, rest, paneSocket(), &out.interface, &err.interface)
+    else if (std.mem.eql(u8, cmd, "send")) code: {
+        const stdin = std.fs.File.stdin();
+        var in_buf: [4096]u8 = undefined;
+        var in = stdin.reader(&in_buf);
+        const piped = if (stdin.isTty()) null else &in.interface;
+        break :code send(a, rest, paneSocket(), paneId(), socketDir(), piped, &out.interface, &err.interface);
+    }
     else if (std.mem.eql(u8, cmd, "close")) code: {
         const stdin = std.fs.File.stdin();
         var in_buf: [256]u8 = undefined;
@@ -365,6 +394,8 @@ fn askWindow(
             err.print("roost {s}: the window closed before the action finished, or it's an older Roost build that needs a reload.\n", .{name}) catch {}
         else if (req == .shell and req.shell.wait)
             err.print("roost {s}: the window closed before the command finished, or it's an older Roost build that needs a reload.\n", .{name}) catch {}
+        else if (req == .sender)
+            err.print("roost {s}: the window this pane is in didn't say who's sending. If it's an older Roost build, reload it to update.\n", .{name}) catch {}
         else
             err.print("roost {s}: the window didn't answer. If it's an older Roost build, reload it to update.\n", .{name}) catch {};
         return null;
@@ -585,6 +616,131 @@ fn shell(
     };
     if (code != 0) err.print("roost shell: it failed (exit {d}).\n", .{code}) catch {};
     return code;
+}
+
+/// `roost send <to> [message...]`. The message's words are joined, or with
+/// none it's read from stdin. The CLI asks its own window who's sending
+/// (`sender`), then sends `send` to the window the message is for.
+fn send(
+    a: std.mem.Allocator,
+    args: []const [:0]const u8,
+    sock: ?[]const u8,
+    pane: u32,
+    dir: []const u8,
+    stdin: ?*std.Io.Reader,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+) u8 {
+    var to: ?[]const u8 = null;
+    var words: std.ArrayListUnmanaged([]const u8) = .empty;
+    var options = true;
+    for (args) |arg| {
+        if (options and std.mem.eql(u8, arg, "--")) {
+            options = false;
+        } else if (options and to == null and isHelp(arg)) {
+            out.writeAll(send_usage) catch {};
+            return 0;
+        } else if (options and to == null and std.mem.startsWith(u8, arg, "-")) {
+            err.print("roost send: unknown option '{s}'\n\n", .{arg}) catch {};
+            err.writeAll(send_usage) catch {};
+            return 2;
+        } else if (to == null) {
+            to = arg;
+        } else {
+            words.append(a, arg) catch return 1;
+        }
+    }
+    const target = to orelse {
+        err.writeAll("roost send: say which agent to send it to.\n\n") catch {};
+        err.writeAll(send_usage) catch {};
+        return 2;
+    };
+    const addr = agent_msg.Address.parse(target) orelse {
+        err.print("roost send: '{s}' isn't a pane or a window. Panes are numbered from 1.\n\n", .{target}) catch {};
+        err.writeAll(send_usage) catch {};
+        return 2;
+    };
+    const raw = if (words.items.len > 0)
+        std.mem.join(a, " ", words.items) catch return 1
+    else if (stdin) |in|
+        in.allocRemaining(a, .limited(agent_msg.max_bytes * 2)) catch |e| {
+            if (e == error.StreamTooLong)
+                err.print("roost send: {s}\n", .{agent_msg.cleanRefusal(error.TooLong)}) catch {}
+            else
+                err.writeAll("roost send: couldn't read stdin.\n") catch {};
+            return 1;
+        }
+    else {
+        err.writeAll("roost send: give the message after the agent, or pipe it in.\n\n") catch {};
+        err.writeAll(send_usage) catch {};
+        return 2;
+    };
+    const text = agent_msg.clean(raw) catch |e| {
+        err.print("roost send: {s}\n", .{agent_msg.cleanRefusal(e)}) catch {};
+        return 1;
+    };
+
+    // Who's sending: the pane this runs in, as its window describes it.
+    const from: agent_msg.From = if (sock) |own| from: {
+        const r = askWindow(a, "send", own, .{ .sender = pane }, answer_timeout_ms * 4, err) orelse return 1;
+        break :from r.from orelse {
+            err.writeAll("roost send: the window this pane is in didn't say who's sending. If it's an older Roost build, reload it to update.\n") catch {};
+            return 1;
+        };
+    } else .{};
+
+    const dest = if (addr.window.len == 0) sock orelse {
+        err.writeAll("roost send: not in a Roost pane, so name the window: roost send <project>.\n") catch {};
+        return 2;
+    } else findWindow(a, dir, addr.window, err) orelse return 1;
+
+    const r = askWindow(a, "send", dest, .{ .send = .{ .to = addr.pane, .text = text, .from = from } }, answer_timeout_ms * 4, err) orelse return 1;
+    err.print("roost send: {s}\n", .{r.text orelse "Roost holds the message until that agent is free."}) catch {};
+    return 0;
+}
+
+/// The socket of the window whose project is `want`: its name, without
+/// case, or its full path. Says why on `err` and returns null when no
+/// window, or more than one, matches.
+fn findWindow(a: std.mem.Allocator, dir: []const u8, want: []const u8, err: *std.Io.Writer) ?[]const u8 {
+    const windows = collect(a, dir) catch &.{};
+    const by_path = std.mem.indexOfScalar(u8, want, '/') != null;
+    const path_want = std.mem.trimRight(u8, want, "/");
+    var found: ?control.Status = null;
+    var count: usize = 0;
+    for (windows) |w| {
+        const hit = if (by_path)
+            w.project.len > 0 and std.mem.eql(u8, std.mem.trimRight(u8, w.project, "/"), path_want)
+        else
+            w.name.len > 0 and std.ascii.eqlIgnoreCase(w.name, want);
+        if (!hit) continue;
+        count += 1;
+        if (found == null) found = w;
+    }
+    if (count > 1) {
+        err.print("roost send: {d} windows have the project {s}:", .{ count, want }) catch {};
+        for (windows) |w| if (std.ascii.eqlIgnoreCase(w.name, want)) err.print(" {s}", .{w.project}) catch {};
+        err.writeAll(". Name one by its path.\n") catch {};
+        return null;
+    }
+    const w = found orelse {
+        err.print("roost send: no Roost window has the project {s}.", .{want}) catch {};
+        var first = true;
+        for (windows) |o| {
+            if (o.name.len == 0) continue;
+            err.print("{s}{s}", .{ if (first) " Open: " else ", ", o.name }) catch {};
+            first = false;
+        }
+        err.writeAll(if (first) " No other window answers.\n" else ".\n") catch {};
+        return null;
+    };
+    return std.fmt.allocPrint(a, "{s}/roost-{d}.sock", .{ dir, w.pid }) catch null;
+}
+
+/// This pane's `ROOST_PANE`, or 0 outside a pane.
+fn paneId() u32 {
+    const s = posix.getenv("ROOST_PANE") orelse return 0;
+    return std.fmt.parseInt(u32, s, 10) catch 0;
 }
 
 fn exists(path: []const u8) bool {
@@ -1322,6 +1478,7 @@ test "options: flags, help, and mistakes" {
     try testing.expect(isCommand("run"));
     try testing.expect(isCommand("open"));
     try testing.expect(isCommand("shell"));
+    try testing.expect(isCommand("send"));
     try testing.expect(!isCommand("--class=dev.scottzirkel.Roost"));
 }
 
@@ -1355,7 +1512,7 @@ test "text: glyphs, branches, tasks, and a window that didn't say" {
 fn fakeWindow(fd: posix.socket_t, want: []const u8, reply: []const u8) void {
     const conn = posix.accept(fd, null, null, posix.SOCK.CLOEXEC) catch return;
     defer posix.close(conn);
-    var buf: [256]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     var n: usize = 0;
     while (n < buf.len and std.mem.indexOfScalar(u8, buf[0..n], '\n') == null) {
         const got = posix.read(conn, buf[n..]) catch return;
@@ -2078,4 +2235,166 @@ test "reopen: opens what isn't open, skips what's gone, then forgets the list" {
     out.end = 0;
     try testing.expectEqual(@as(u8, 1), reopen(a, &.{}, dir, file, &out, &err, fakeLaunch, null));
     try testing.expect(std.mem.startsWith(u8, out.buffered(), "Nothing to reopen."));
+}
+
+/// Pretend windows with pids 11, 22, ..., each answering its own turns in
+/// order (see `fakeWindowSeq`).
+const FakeWindows = struct {
+    tmp: std.testing.TmpDir,
+    dir: []const u8,
+    fds: []posix.socket_t,
+    threads: []std.Thread,
+
+    fn start(a: std.mem.Allocator, turns: []const []const [2][]const u8) !FakeWindows {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = try a.dupe(u8, try tmp.dir.realpath(".", &dir_buf));
+        if (dir.len + "/roost-1234.sock".len >= 108) return error.SkipZigTest;
+        var w: FakeWindows = .{ .tmp = tmp, .dir = dir, .fds = try a.alloc(posix.socket_t, turns.len), .threads = try a.alloc(std.Thread, turns.len) };
+        for (turns, 0..) |t, i| {
+            w.fds[i] = try listen(try std.fmt.allocPrint(a, "{s}/roost-{d}.sock", .{ dir, (i + 1) * 11 }));
+            w.threads[i] = try .spawn(.{}, fakeWindowSeq, .{ w.fds[i], t });
+        }
+        return w;
+    }
+
+    fn sock(w: FakeWindows, a: std.mem.Allocator, i: usize) []const u8 {
+        return std.fmt.allocPrint(a, "{s}/roost-{d}.sock", .{ w.dir, (i + 1) * 11 }) catch unreachable;
+    }
+
+    fn stop(w: *FakeWindows) void {
+        for (w.threads) |th| th.join();
+        for (w.fds) |fd| posix.close(fd);
+        w.tmp.cleanup();
+    }
+};
+
+const app_status = "{\"pid\":11,\"project\":\"/p/app\",\"name\":\"app\",\"branch\":\"main\",\"state\":\"working\"}\n";
+const zed_status = "{\"pid\":22,\"project\":\"/p/zed\",\"name\":\"zed\",\"branch\":\"\",\"state\":\"idle\"}\n";
+const app_sender = "{\"from\":{\"pid\":11,\"name\":\"app\",\"pane\":3,\"number\":1,\"role\":\"agent\",\"hops\":2}}\n";
+
+test "send: to a pane in this window, after asking who's sending" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try FakeWindows.start(a, &.{&.{
+        .{ "sender {\"pane\":3}\n", app_sender },
+        .{
+            \\send {"to":2,"text":"The API moved to /v2.","from":{"pid":11,"name":"app","pane":3,"number":1,"role":"agent","hops":2}}
+            \\
+            ,
+            "{\"ok\":true,\"text\":\"It goes to the agent in pane 2 in a moment.\"}\n",
+        },
+    }});
+    defer w.stop();
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    try testing.expectEqual(@as(u8, 0), send(a, &.{ "2", "The", "API", "moved", "to", "/v2." }, w.sock(a, 0), 3, w.dir, null, &out, &err));
+    try testing.expectEqualStrings("roost send: It goes to the agent in pane 2 in a moment.\n", err.buffered());
+}
+
+test "send: to another window by its project, with the message on stdin" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try FakeWindows.start(a, &.{
+        &.{ .{ "sender {\"pane\":3}\n", app_sender }, .{ "status\n", app_status } },
+        &.{
+            .{ "status\n", zed_status },
+            .{
+                \\send {"to":0,"text":"line one\n  line two","from":{"pid":11,"name":"app","pane":3,"number":1,"role":"agent","hops":2}}
+                \\
+                ,
+                "{\"ok\":true,\"text\":\"It goes to the agent in pane 1 of the Roost window for zed in a moment.\"}\n",
+            },
+        },
+    });
+    defer w.stop();
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var stdin: std.Io.Reader = .fixed("line one\n  line two\n");
+    try testing.expectEqual(@as(u8, 0), send(a, &.{"ZED"}, w.sock(a, 0), 3, w.dir, &stdin, &out, &err));
+    try testing.expectEqualStrings("roost send: It goes to the agent in pane 1 of the Roost window for zed in a moment.\n", err.buffered());
+}
+
+test "send: from outside Roost, by path, with no sender" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try FakeWindows.start(a, &.{
+        &.{.{ "status\n", app_status }},
+        &.{
+            .{ "status\n", zed_status },
+            .{
+                \\send {"to":2,"text":"hi","from":{"pid":0,"name":"","pane":0,"number":0,"role":"","hops":0}}
+                \\
+                ,
+                "{\"error\":\"Pane 2 is a Shell pane. roost send only messages agents.\"}\n",
+            },
+        },
+    });
+    defer w.stop();
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    try testing.expectEqual(@as(u8, 1), send(a, &.{ "/p/zed/:2", "hi" }, null, 0, w.dir, null, &out, &err));
+    try testing.expectEqualStrings("roost send: Pane 2 is a Shell pane. roost send only messages agents.\n", err.buffered());
+}
+
+test "send: an older window can't say who's sending, so nothing goes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try FakeWindows.start(a, &.{&.{.{ "sender {\"pane\":3}\n", "" }}});
+    defer w.stop();
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    try testing.expectEqual(@as(u8, 1), send(a, &.{ "zed", "hi" }, w.sock(a, 0), 3, w.dir, null, &out, &err));
+    try testing.expectEqualStrings("roost send: the window this pane is in didn't say who's sending. If it's an older Roost build, reload it to update.\n", err.buffered());
+}
+
+test "send: a window no one has open, and mistakes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = try FakeWindows.start(a, &.{ &.{.{ "status\n", app_status }}, &.{.{ "status\n", zed_status }} });
+    defer w.stop();
+    var out_buf: [2048]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [2048]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    try testing.expectEqual(@as(u8, 1), send(a, &.{ "moe", "hi" }, null, 0, w.dir, null, &out, &err));
+    try testing.expectEqualStrings("roost send: no Roost window has the project moe. Open: app, zed.\n", err.buffered());
+
+    // These never reach a window.
+    const none = "/nonexistent";
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 2), send(a, &.{}, none, 0, w.dir, null, &out, &err));
+    try testing.expect(std.mem.startsWith(u8, err.buffered(), "roost send: say which agent"));
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 2), send(a, &.{ "0", "hi" }, none, 0, w.dir, null, &out, &err));
+    try testing.expect(std.mem.startsWith(u8, err.buffered(), "roost send: '0' isn't a pane or a window."));
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 2), send(a, &.{"agent"}, none, 0, w.dir, null, &out, &err));
+    try testing.expect(std.mem.startsWith(u8, err.buffered(), "roost send: give the message"));
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 1), send(a, &.{ "agent", "a\x1bb" }, none, 0, w.dir, null, &out, &err));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "control character") != null);
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 2), send(a, &.{ "--wait", "agent", "hi" }, none, 0, w.dir, null, &out, &err));
+    try testing.expect(std.mem.startsWith(u8, err.buffered(), "roost send: unknown option '--wait'"));
+    // A dash after the agent is part of the message; -- lets one start it.
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 2), send(a, &.{ "agent", "-v", "is", "verbose" }, null, 0, w.dir, null, &out, &err));
+    try testing.expect(std.mem.startsWith(u8, err.buffered(), "roost send: not in a Roost pane"));
+    try testing.expectEqual(@as(u8, 0), send(a, &.{"--help"}, null, 0, w.dir, null, &out, &err));
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), "6 messages back and forth") != null);
 }

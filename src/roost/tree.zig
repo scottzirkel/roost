@@ -37,6 +37,7 @@ const pane_tree = @import("core/pane_tree.zig");
 const held_text = @import("core/held_text.zig");
 const reload_wait = @import("core/reload_wait.zig");
 const shell_run = @import("core/shell_run.zig");
+const agent_msg = @import("core/agent_msg.zig");
 const resume_cmd = @import("core/resume.zig");
 const files_pane = @import("files_pane.zig");
 
@@ -882,7 +883,7 @@ pub const Tree = struct {
         }
         const target = self.firstTerminalLeafPreferringRole(role) orelse return .failed;
         if (target.leaf.role == .agent) {
-            const pushed = target.leaf.held.push(self.alloc, source, bytes) catch |err| return switch (err) {
+            const pushed = target.leaf.held.push(self.alloc, source, bytes, null) catch |err| return switch (err) {
                 error.Full => .full,
                 error.OutOfMemory => .failed,
             };
@@ -916,6 +917,7 @@ pub const Tree = struct {
                 .submit => {
                     const entry = leaf.held.pop() orelse continue;
                     defer entry.deinit(self.alloc);
+                    leaf.held.noteDelivered(entry);
                     self.pasteInto(term, entry.text());
                     // Enter sends it, as a person would.
                     term.sendInput("\r");
@@ -928,6 +930,7 @@ pub const Tree = struct {
                 .paste => {
                     while (leaf.held.pop()) |entry| {
                         defer entry.deinit(self.alloc);
+                        leaf.held.noteDelivered(entry);
                         self.pasteInto(term, entry.text());
                     }
                     log.info("held text: pasted into agent pane {d} (no hooks, so no Enter)", .{leaf.id});
@@ -1018,6 +1021,51 @@ pub const Tree = struct {
         if (added == before) return null;
         self.focusNode(before);
         return added.leaf.id;
+    }
+
+    /// Every pane in tree order, as `roost send` picks from them
+    /// (`agent_msg.pick`). Fills `buf`.
+    pub fn sendCandidates(self: *Tree, buf: []agent_msg.Candidate) []agent_msg.Candidate {
+        var n: usize = 0;
+        var it = self.panes.leaves();
+        while (it.next()) |node| {
+            if (n == buf.len) break;
+            buf[n] = .{ .id = node.leaf.id, .role = node.leaf.role };
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    /// The pane whose id is `id`, as a message it sends names it: its
+    /// number from 1, its role, and for an Agent pane the messages between
+    /// agents behind its latest turn. Null once it's closed.
+    pub const SenderPane = struct { number: u32, role: Role, hops: u8 };
+
+    pub fn senderPane(self: *Tree, id: u32) ?SenderPane {
+        var it = self.panes.leaves();
+        var i: u32 = 0;
+        while (it.next()) |node| : (i += 1) {
+            if (node.leaf.id != id) continue;
+            return .{ .number = i + 1, .role = node.leaf.role, .hops = if (node.leaf.role == .agent) node.leaf.held.hops else 0 };
+        }
+        return null;
+    }
+
+    /// Hold a message from another agent (`agent_msg`) for the Agent pane
+    /// whose id is `id`, carrying `hops`. Says where it stands in the queue.
+    pub fn holdMessage(self: *Tree, id: u32, text: []const u8, hops: u8) error{ Full, Gone, OutOfMemory }!agent_msg.Queued {
+        var it = self.panes.leaves();
+        var i: u32 = 0;
+        const node = while (it.next()) |n| : (i += 1) {
+            if (n.leaf.id == id) break n;
+        } else return error.Gone;
+        const leaf = &node.leaf;
+        if (leaf.role != .agent or leaf.view.pane != .terminal) return error.Gone;
+        const ahead = leaf.held.len;
+        _ = try leaf.held.push(self.alloc, "", text, hops);
+        refreshAgentLabel(leaf);
+        log.info("roost send: holding {d} bytes for agent pane {d} (hops {d}, {d} ahead)", .{ text.len, leaf.id, hops, ahead });
+        return .{ .number = i + 1, .ahead = ahead, .state = leaf.agent.state, .hooked = leaf.agent.hooked };
     }
 
     /// How many texts wait across every Agent pane.
@@ -1759,7 +1807,7 @@ fn refreshAgentLabel(leaf: *Leaf) void {
     label.as(gtk.Widget).setTooltipText(if (leaf.held.len == 0)
         null
     else
-        "Output from your actions, waiting until the agent is free. Roost sends it when the agent finishes, after you press Enter on anything you're typing to it.");
+        "Messages from other agents and output from your actions, waiting until the agent is free. Roost sends them one per turn when the agent finishes, after you press Enter on anything you're typing to it.");
 }
 
 /// Wrap a pane's content widget in a vertical box with a small role header.

@@ -89,7 +89,8 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   `roost open` and `roost shell` let the agent read another pane (that dev
   server error), run one of your wired actions and get its exit code, show
   you a line of code in the Editor pane, or run a command in your Shell pane
-  where you can watch it.
+  where you can watch it. With `roost send`, it can message another agent,
+  in the same window or in another project's window.
 - **Scratchpad ↔ Agent** — select text (or just a line) in the Scratchpad and
   `Ctrl+Enter` sends it straight to the Agent pane; `Ctrl+Shift+Y` captures the
   Agent pane's output back into the Scratchpad. With `roost scratch`, the agent
@@ -294,6 +295,8 @@ roost run "Run tests" --wait   # run one, print its output, exit with its code
 roost open src/app.zig:42      # show line 42 in the Editor pane
 roost shell "make test"        # type a command into the Shell pane and run it
 roost shell --wait "make test" # the same, then print its output and exit with its code
+roost send agent "The API is on /v2 now."  # message the other Agent pane in this window
+roost send myapp "Is the build green?"     # message the agent in myapp's Roost window
 ```
 
 So you can ask Claude about "the error in the shell", or to "run the tests
@@ -314,6 +317,15 @@ something you're typing; it says why instead. With no Shell pane, it opens
 one beside the focused pane, leaving your focus where it is. It needs the
 shell integration Ghostty adds to bash, zsh and fish, which is on by
 default.
+
+`roost send` lets one agent message another: the other Agent pane in this
+window, a pane by its number, or the agent in another Roost window, named by
+its project (`myapp`, or `myapp:2` for its second pane). Roost holds the
+message until that agent is free, then types it in and presses Enter, the
+way action output waits. The message starts with a label saying which pane
+sent it, that it isn't from you, and how to answer. Agents may pass 6
+messages back and forth; after that, `roost send` refuses until you write to
+one of them, which means pressing Enter in its pane.
 
 ### On the Omarchy bar
 

@@ -86,7 +86,7 @@ touching layout or app code.
 | File | What it does |
 | --- | --- |
 | `src/main_roost.zig` | Entry point: runs a `roost` command, or starts the window. |
-| `src/roost/cli.zig` | The `roost` commands (`status`, `scratch`, `output`, `run`, `open`, `shell`, `close`, `reopen`, `reload`): find the window's socket, ask, and print. |
+| `src/roost/cli.zig` | The `roost` commands (`status`, `scratch`, `output`, `run`, `open`, `shell`, `send`, `close`, `reopen`, `reload`): find the window's socket, ask, and print. |
 | `src/roost/app.zig` | Startup, the window, the main loop, actions, dialogs, settings, and the wired-actions runner. |
 | `src/roost/tree.zig` | The GTK side of the pane tree: a paned per split, a header box per pane, the widget moves for split, close and swap, and agent polling. |
 | `src/roost/layout.zig` | `Workspace`, the thin layer between the app and the tree. |
@@ -114,6 +114,7 @@ touching layout or app code.
 | `src/roost/core/services.zig` | Services' approvals, log paths, restart backoff, and what a reload hands over. |
 | `src/roost/core/shell_run.zig` | `roost shell`: which Shell pane takes a command, and following it from typed to ended. |
 | `src/roost/core/held_text.zig` | Output waiting for an Agent pane's agent to be free: the queue, its limit, and when to paste and press Enter. |
+| `src/roost/core/agent_msg.zig` | `roost send`: where a message goes, its label, and the limit on messages back and forth. |
 | `src/roost/core/reload_wait.zig` | When a window asked to reload by `roost reload` may go ahead, and what it's waiting for, in words. |
 | `src/roost/core/shell_env.zig` | Your login shell's environment, as services and actions get it: the script the shell runs, and reading its output. |
 | `src/roost/core/resume.zig` | Starting an Agent pane with its saved conversation (resume, or ask first), and the list `roost close --all` saves. |
@@ -418,6 +419,34 @@ The window replies with one line of JSON and closes.
   it: with some prompt themes, zsh's integration marks a continuation prompt
   like a fresh one (its line-init fallback, `133;P;k=i`), so the pane would
   look empty. One you leave that way yourself can't be told apart.
+- **`send` messages another agent** (`roost send`, rules in
+  `core/agent_msg.zig`). The CLI first asks its own window `sender`, with
+  its `ROOST_PANE`, and gets back the pane's number, role and hop count.
+  Then it sends `send`, with that sender, to the window the message is for:
+  its own for `agent` or a pane number, or the window whose project name or
+  path matches, found the way `status --all` finds windows. That window
+  picks the pane (the first Agent pane that isn't the sender's, or the
+  numbered one, which has to be an Agent pane), labels the text and holds
+  it in the pane's queue like action output. So it waits until the agent is
+  free and goes in with Enter. A message never replaces another one, and
+  past 5 waiting the sender is refused. Like a `roost shell` command, a
+  message may hold tabs and newlines but no other control character, so it
+  can't break out of the paste.
+- **The label follows Moe's rules (its D42).** It says who sent the message,
+  that it isn't from the user, that it changes nothing about what the agent
+  may do, and how to answer: `roost send 2`, or `roost send app:1` from
+  another window. The text sits between two lines with a random marker, so
+  it can't pretend the message has ended.
+- **Six messages back and forth, then the user.** Each Agent pane keeps the
+  hop count of the message that started its latest turn
+  (`held_text.Queue.hops`). A message it sends carries one more, and the
+  receiving window refuses one past 6. Enter pressed in the pane, a message
+  or an answer to a prompt, sets the count back to 0. Action output leaves
+  it alone. It isn't a security boundary, since anything running as the
+  user can write to the socket; it stops two agents keeping each other busy.
+- **The sender's window has to answer `sender`.** An older build doesn't,
+  and `roost send` stops there rather than send a message whose label says
+  it came from outside Roost.
 - **The agent learns the commands when its conversation starts.** The
   SessionStart hook runs `roost-notify session`, which asks the window for
   `agent-note` and prints the reply. Claude Code adds a SessionStart hook's

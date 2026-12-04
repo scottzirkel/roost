@@ -56,6 +56,8 @@ const hook_msg = @import("core/hook_msg.zig");
 const claude_hooks = @import("core/claude_hooks.zig");
 const control = @import("core/control.zig");
 const git_head = @import("core/git_head.zig");
+const agent_msg = @import("core/agent_msg.zig");
+const held_text = @import("core/held_text.zig");
 
 const log = std.log.scoped(.roost_ipc);
 
@@ -411,9 +413,50 @@ pub const Server = struct {
                 try (control.Reply{ .ok = true, .backup = saved }).write(w);
             },
             .agent_note => try (control.Reply{ .text = control.agent_note }).write(w),
+            .sender => |pane| {
+                const p = self.workspace.senderPane(pane);
+                try (control.Reply{ .from = .{
+                    .pid = std.os.linux.getpid(),
+                    .name = if (self.project) |proj| proj.displayName() else "",
+                    .pane = pane,
+                    .number = if (p) |s| s.number else 0,
+                    .role = if (p) |s| s.role.key() else "",
+                    .hops = if (p) |s| s.hops else 0,
+                } }).write(w);
+            },
+            .send => |s| try self.replySend(s, w),
             .invalid => |why| try (control.Reply{ .@"error" = why }).write(w),
             .output, .actions, .run, .open, .shell, .close, .reload => unreachable, // answered by the host
         }
+    }
+
+    /// `roost send`: hold a message for one of this window's agents
+    /// (`core/agent_msg.zig`), and tell the sender when it goes in.
+    fn replySend(self: *Server, s: control.Request.Send, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const same = s.from.pid == std.os.linux.getpid();
+        const hops = agent_msg.hopsAfter(s.from) orelse
+            return (control.Reply{ .@"error" = agent_msg.too_many_hops }).write(w);
+        var panes_buf: [64]agent_msg.Candidate = undefined;
+        const panes = self.workspace.sendCandidates(&panes_buf);
+        var why_buf: [256]u8 = undefined;
+        const id = switch (agent_msg.pick(&why_buf, panes, s.to, if (same) s.from.pane else null)) {
+            .refused => |why| return (control.Reply{ .@"error" = why }).write(w),
+            .pane => |id| id,
+        };
+        const framed = agent_msg.frame(self.alloc, s.text, s.from, same, std.crypto.random.int(u32)) catch
+            return (control.Reply{ .@"error" = "Roost ran out of memory." }).write(w);
+        defer self.alloc.free(framed);
+        // Named from the sender's side: "" when it's in this window.
+        const here = if (same) "" else if (self.project) |p| p.displayName() else "";
+        var note_buf: [512]u8 = undefined;
+        const number = if (self.workspace.senderPane(id)) |p| p.number else 0;
+        var q = self.workspace.holdMessage(id, framed, hops) catch |e| return (control.Reply{ .@"error" = switch (e) {
+            error.Full => agent_msg.fullNote(&note_buf, number, here, held_text.max_waiting),
+            error.Gone => "That pane closed.",
+            error.OutOfMemory => "Roost ran out of memory.",
+        } }).write(w);
+        q.window = here;
+        try (control.Reply{ .ok = true, .text = agent_msg.queuedNote(&note_buf, q) }).write(w);
     }
 
     /// This window's answer to `status`. The branch lives in `branch_buf`,
