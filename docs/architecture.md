@@ -77,7 +77,7 @@ touching layout or app code.
 | `src/main_roost.zig` | Entry point: runs a `roost` command, or starts the window. |
 | `src/roost/cli.zig` | The `roost` commands (`status`, `scratch`, `output`, `run`, `open`): find the window's socket, ask, and print. |
 | `src/roost/app.zig` | Startup, the window, the main loop, actions, dialogs, settings, and the wired-actions runner. |
-| `src/roost/tree.zig` | The pane tree: split, add, close, swap, resize, focus, persistence, agent polling. |
+| `src/roost/tree.zig` | The GTK side of the pane tree: a paned per split, a header box per pane, the widget moves for split, close and swap, and agent polling. |
 | `src/roost/layout.zig` | `Workspace`, the thin layer between the app and the tree. |
 | `src/roost/terminal_pane.zig` | The `TerminalPane` interface and its Ghostty backend. |
 | `src/roost/scratchpad_pane.zig` | The Markdown scratchpad: live styling, autosave, and a GIO watch on its file for outside changes. |
@@ -92,6 +92,7 @@ touching layout or app code.
 | `src/roost/actions.zig` | The wired-actions data model and JSON loading. |
 | `src/roost/md.zig` | The Markdown scanner behind scratchpad styling. |
 | `src/roost/ansi.zig` | Strips escape sequences from action output. |
+| `src/roost/core/pane_tree.zig` | The pane layout as plain data: the split tree, focus, which pane lies in a direction, closing and swapping, agent badges and sessions, and saving and reading layouts. |
 | `src/roost/core/agent_detect.zig` | Agent-state detection from screen and title. |
 | `src/roost/core/hook_msg.zig` | Parses the hook socket's messages. |
 | `src/roost/core/control.zig` | Requests a client sends a window, the replies, and the agent's note on them. |
@@ -117,12 +118,20 @@ on every build. The reason is macOS: a Mac Roost needs a native shell, but it
 shouldn't need a second copy of the logic. Anything that works on plain data
 belongs in `core/`; anything that touches a widget stays outside it.
 
+The pane layout is the biggest piece. `core/pane_tree.zig` holds the tree and
+makes its decisions; `tree.zig` gives each node its GTK widgets and moves them
+to match. `PaneTree(LeafView, SplitView)` makes the tree type, and each node
+carries the platform's own data in its `view` field (GTK keeps a pane's
+widgets there), so one allocation holds both. Where a decision depends on a
+divider the user can drag, the model asks the platform through a `RatioFn`:
+GTK answers from the live `GtkPaned`.
+
 ## Panes and layout
 
-- **A binary tree of `GtkPaned` splits.** Each leaf is a role-typed pane: Agent,
-  Shell, Git, Editor, Files or Scratchpad. Git runs lazygit and Files runs
-  yazi when they're on PATH, else the shell. The default is a 2×2 of Agent, Git, Shell
-  and Scratchpad.
+- **A binary tree of splits,** shown as nested `GtkPaned`s. Each leaf is a
+  role-typed pane: Agent, Shell, Git, Editor, Files or Scratchpad. Git runs
+  lazygit and Files runs yazi when they're on PATH, else the shell. The default
+  is a 2×2 of Agent, Git, Shell and Scratchpad.
 - **Group splits.** A tree's outer divider is shared by everything on each
   side, so "split this whole column or row" (`Ctrl+Shift+Alt+R`/`D`) is what
   lets you build grids with independent dividers.
@@ -479,9 +488,20 @@ libghostty. So a Mac Roost would be a Swift/AppKit shell, plus libghostty, plus
 that pattern (`include/ghostty.h` and a module map).
 
 Measured in July: about half the code can be shared. Roughly 1,700 lines were
-already portable, about 600 more need light surgery, `tree.zig` can split into a
-model and its widgets, and about 4,000 lines are genuinely platform shell. The
-plan is in the [roadmap](../ROADMAP.md#later-macos).
+already portable, about 600 more need light surgery, and about 4,000 lines are
+genuinely platform shell. The pane layout model is already in `core/`. The plan
+is in the [roadmap](../ROADMAP.md#later-macos).
+
+The shell is Swift, not Zig (decided 2026-12-03). AppKit is an Objective-C
+API, so a Zig shell would call the Objective-C runtime by hand for every
+window, menu and split, with no type checks. Ghostty itself does that only for
+small pieces inside libghostty; its Mac app is Swift. `core/` stays Zig and
+reaches Swift through a C header, the way libghostty does.
+
+On a Mac, Roost gets only libghostty's public C API (`include/ghostty.h`), not
+the Ghostty internals it uses on Linux. That API covers what a pane needs: a
+surface config carries the command, working directory and environment
+variables, so `ROOST_PANE` still reaches each pane.
 
 ## Accepted limitations
 

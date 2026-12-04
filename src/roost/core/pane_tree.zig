@@ -1,0 +1,1213 @@
+//! The pane layout as plain data: a binary tree of splits and role-typed
+//! panes, and the decisions Roost makes about it. Which pane lies in a
+//! direction, where a closed pane's neighbor moves, which Agent pane a hook
+//! means, and how a layout is saved and read back. A window only shows the
+//! tree: `tree.zig` with GTK widgets, and the Mac app with AppKit views.
+//!
+//! `PaneTree(LeafView, SplitView)` makes the tree type. Each node carries the
+//! platform's own data in `view` (GTK keeps a pane's widgets there), so one
+//! allocation holds both. The platform allocates and frees nodes; the tree
+//! only links them.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const detect = @import("agent_detect.zig");
+const hook_msg = @import("hook_msg.zig");
+
+/// The roles a pane can have. To add one, add a variant and its `title`;
+/// the platform decides what the pane runs.
+pub const Role = enum {
+    agent,
+    shell,
+    git,
+    editor,
+    /// A file manager: yazi, like the Git pane runs lazygit.
+    files,
+    scratchpad,
+
+    pub fn title(self: Role) [:0]const u8 {
+        return switch (self) {
+            .agent => "Agent",
+            .shell => "Shell",
+            .git => "Git",
+            .editor => "Editor",
+            .files => "Files",
+            .scratchpad => "Scratchpad",
+        };
+    }
+
+    /// Stable string key used in the saved layout JSON.
+    pub fn key(self: Role) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromKey(s: []const u8) ?Role {
+        return std.meta.stringToEnum(Role, s);
+    }
+};
+
+/// The agent's state as an Agent pane's header shows it. `idle` is the resting
+/// state (plain "Agent"); hooks and screen reading drive the others.
+pub const AgentStatus = enum {
+    idle,
+    working,
+    needs_input,
+    done,
+
+    /// The header text for this status.
+    pub fn badge(self: AgentStatus) [:0]const u8 {
+        return switch (self) {
+            .idle => "Agent",
+            .working => "Agent — ● working",
+            .needs_input => "Agent — 🔔 needs you",
+            .done => "Agent — ✓ done",
+        };
+    }
+
+    /// The status for a detected state, or null when detection was
+    /// inconclusive (`.unknown`) and the badge should be left alone.
+    pub fn fromDetect(s: detect.State) ?AgentStatus {
+        return switch (s) {
+            .unknown => null,
+            .idle => .idle,
+            .working => .working,
+            .blocked => .needs_input,
+            .done => .done,
+        };
+    }
+
+    /// The detected state this status stands for, so hook events feed the
+    /// same per-pane tracker that screen reading drives.
+    pub fn toDetect(self: AgentStatus) detect.State {
+        return switch (self) {
+            .idle => .idle,
+            .working => .working,
+            .needs_input => .blocked,
+            .done => .done,
+        };
+    }
+};
+
+/// Which way a split divides its space. `horizontal` puts its panes side by
+/// side, `vertical` one above the other, as GTK and AppKit both use the words.
+pub const Orientation = enum {
+    horizontal,
+    vertical,
+
+    pub fn key(self: Orientation) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromKey(s: []const u8) ?Orientation {
+        return std.meta.stringToEnum(Orientation, s);
+    }
+
+    pub fn flipped(self: Orientation) Orientation {
+        return if (self == .horizontal) .vertical else .horizontal;
+    }
+
+    /// How to split a pane of this size for a new one: beside it when it's
+    /// wider than tall, else below, the way Hyprland's dwindle layout does.
+    pub fn longerSide(width: i64, height: i64) Orientation {
+        return if (width > height) .horizontal else .vertical;
+    }
+};
+
+/// A direction for moving focus, swapping and resizing.
+pub const Direction = enum {
+    left,
+    right,
+    up,
+    down,
+
+    /// The split orientation whose divider moves along this direction.
+    pub fn axis(self: Direction) Orientation {
+        return switch (self) {
+            .left, .right => .horizontal,
+            .up, .down => .vertical,
+        };
+    }
+
+    /// Whether this direction points toward a split's end child (right or
+    /// down), which is where the divider moves when resizing.
+    pub fn towardEnd(self: Direction) bool {
+        return self == .right or self == .down;
+    }
+};
+
+/// A Claude Code session id, kept inline so a leaf needs no extra freeing.
+pub const Session = struct {
+    buf: [hook_msg.max_session_len]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn get(self: *const Session) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    /// Ignores an id that isn't one (see `hook_msg.validSession`).
+    pub fn set(self: *Session, id: []const u8) void {
+        if (!hook_msg.validSession(id)) return;
+        @memcpy(self.buf[0..id.len], id);
+        self.len = @intCast(id.len);
+    }
+};
+
+/// A Neovim listen address, kept inline like `Session`. A Unix socket path is
+/// at most 108 bytes.
+pub const NvimAddr = struct {
+    buf: [108]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn get(self: *const NvimAddr) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    /// An address holding `addr`, or an empty one when it won't fit.
+    pub fn of(addr: []const u8) NvimAddr {
+        var self: NvimAddr = .{};
+        if (addr.len > self.buf.len) return self;
+        @memcpy(self.buf[0..addr.len], addr);
+        self.len = @intCast(addr.len);
+        return self;
+    }
+};
+
+// --- Saved layouts ----------------------------------------------------------
+
+/// A saved layout as read from JSON. Recursive via heap pointers. Strings are
+/// kept as read; `PaneTree.build` checks the role and orientation names.
+pub const SerNode = union(enum) {
+    leaf: struct {
+        role: []const u8,
+        /// An Agent pane's last Claude session, or "". Offered for resuming
+        /// when the project opens (see `core/resume.zig`).
+        session: []const u8 = "",
+    },
+    split: struct {
+        orientation: []const u8, // "horizontal" | "vertical"
+        ratio: f64, // start child's share, 0..1
+        start: *SerNode,
+        end: *SerNode,
+    },
+};
+
+pub const ParseError = error{Invalid} || Allocator.Error;
+
+/// Parse layout JSON into a `SerNode` allocated in `arena`, which the caller
+/// owns. Walks a generic JSON value, so a malformed file is only an error,
+/// never a crash, and the caller falls back to the default layout.
+pub fn parse(arena: Allocator, bytes: []const u8) ParseError!*SerNode {
+    const value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        bytes,
+        .{ .allocate = .alloc_if_needed },
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Invalid,
+    };
+    return serFromValue(arena, value);
+}
+
+fn serFromValue(arena: Allocator, value: std.json.Value) ParseError!*SerNode {
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return error.Invalid,
+    };
+    const type_str = stringField(obj, "type") orelse return error.Invalid;
+
+    const node = try arena.create(SerNode);
+    if (std.mem.eql(u8, type_str, "leaf")) {
+        const role_str = stringField(obj, "role") orelse return error.Invalid;
+        // Check the role now so a bad one fails the parse (-> default).
+        _ = Role.fromKey(role_str) orelse return error.Invalid;
+        // A session that isn't one is dropped, not an error: the layout is
+        // still good.
+        const session: []const u8 = if (stringField(obj, "session")) |s|
+            (if (hook_msg.validSession(s)) try arena.dupe(u8, s) else "")
+        else
+            "";
+        node.* = .{ .leaf = .{ .role = try arena.dupe(u8, role_str), .session = session } };
+        return node;
+    }
+    if (std.mem.eql(u8, type_str, "split")) {
+        const orient_str = stringField(obj, "orientation") orelse return error.Invalid;
+        _ = Orientation.fromKey(orient_str) orelse return error.Invalid;
+        const ratio: f64 = switch (obj.get("ratio") orelse std.json.Value{ .float = 0.5 }) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => 0.5,
+        };
+        const start = try serFromValue(arena, obj.get("start") orelse return error.Invalid);
+        const end = try serFromValue(arena, obj.get("end") orelse return error.Invalid);
+        node.* = .{ .split = .{
+            .orientation = try arena.dupe(u8, orient_str),
+            .ratio = ratio,
+            .start = start,
+            .end = end,
+        } };
+        return node;
+    }
+    return error.Invalid;
+}
+
+fn stringField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    return switch (obj.get(name) orelse return null) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+/// Forget a parsed layout's sessions, for a layout that isn't the project's
+/// own (the user's default layout): its sessions belong to another project.
+pub fn dropSessions(node: *SerNode) void {
+    switch (node.*) {
+        .leaf => |*l| l.session = "",
+        .split => |*sp| {
+            dropSessions(sp.start);
+            dropSessions(sp.end);
+        },
+    }
+}
+
+/// A parsed layout's Agent sessions, comma-separated in tree order, with an
+/// empty slot for an Agent pane that has none. The format a reload queues, so
+/// `roost reopen` can resume them without asking.
+pub fn savedSessions(node: *const SerNode, buf: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    var first = true;
+    savedSessionsWalk(node, &w, &first) catch return "";
+    return w.buffered();
+}
+
+fn savedSessionsWalk(node: *const SerNode, w: *std.Io.Writer, first: *bool) std.Io.Writer.Error!void {
+    switch (node.*) {
+        .leaf => |l| {
+            if (!std.mem.eql(u8, l.role, "agent")) return;
+            if (!first.*) try w.writeByte(',');
+            first.* = false;
+            try w.writeAll(l.session);
+        },
+        .split => |sp| {
+            try savedSessionsWalk(sp.start, w, first);
+            try savedSessionsWalk(sp.end, w, first);
+        },
+    }
+}
+
+// --- Geometry ---------------------------------------------------------------
+
+/// A rectangle in the unit square, the whole window being 0..1 on each axis
+/// (x right, y down).
+pub const Rect = struct {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+
+    pub const unit: Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
+
+    fn cx(r: Rect) f64 {
+        return r.x + r.w / 2.0;
+    }
+    fn cy(r: Rect) f64 {
+        return r.y + r.h / 2.0;
+    }
+
+    /// The (start, end) halves of `rect` for a split with `orientation`,
+    /// giving the start child `ratio` of the space.
+    pub fn divide(rect: Rect, orientation: Orientation, ratio: f64) struct { Rect, Rect } {
+        if (orientation == .horizontal) {
+            const lw = rect.w * ratio;
+            return .{
+                .{ .x = rect.x, .y = rect.y, .w = lw, .h = rect.h },
+                .{ .x = rect.x + lw, .y = rect.y, .w = rect.w - lw, .h = rect.h },
+            };
+        }
+        const th = rect.h * ratio;
+        return .{
+            .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = th },
+            .{ .x = rect.x, .y = rect.y + th, .w = rect.w, .h = rect.h - th },
+        };
+    }
+};
+
+fn overlapLen(a0: f64, a1: f64, b0: f64, b1: f64) f64 {
+    return @max(0.0, @min(a1, b1) - @max(a0, b0));
+}
+
+// --- The tree ---------------------------------------------------------------
+
+pub const BuildError = error{Invalid} || Allocator.Error;
+
+pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
+    return struct {
+        const Self = @This();
+
+        pub const Node = union(enum) {
+            leaf: Leaf,
+            split: Split,
+        };
+
+        pub const Leaf = struct {
+            role: Role,
+            /// The pane's `ROOST_PANE`, exported into its terminal so an
+            /// agent's hooks can say which pane they came from. Unique within
+            /// the process; the platform hands them out.
+            id: u32,
+            /// Agent-state tracking. Per leaf, so several agents can run side
+            /// by side, each with its own badge. Left at its default for every
+            /// other role.
+            agent: detect.Tracker = .{},
+            /// The rules for reading this pane's screen, chosen from its
+            /// launch command, so panes running different agent CLIs coexist.
+            manifest: *const detect.Manifest = &detect.generic,
+            /// The Claude Code session in an Agent pane, from its hooks, so a
+            /// reload can resume it. Empty until a hook reports one.
+            session: Session = .{},
+            /// Where an Editor pane's Neovim listens, so `roost open` can
+            /// steer it. Empty for other roles, and when the editor isn't
+            /// Neovim.
+            nvim: NvimAddr = .{},
+            view: LeafView,
+        };
+
+        pub const Split = struct {
+            orientation: Orientation,
+            /// The start child's share it was made with. A platform whose
+            /// divider moves on its own reads the live share with a `RatioFn`.
+            ratio: f64 = 0.5,
+            start: *Node,
+            end: *Node,
+            view: SplitView,
+        };
+
+        /// Where a node hangs: the root, or one side of a split.
+        pub const Slot = union(enum) {
+            root,
+            start: *Node,
+            end: *Node,
+        };
+
+        /// Reads a split's divider as the start child's share, 0..1. Lets the
+        /// platform answer with its live divider, which the user may have
+        /// dragged since the split was made.
+        pub const RatioFn = *const fn (*const Split) f64;
+
+        /// The stored share, for a platform that keeps `ratio` current.
+        pub fn storedRatio(split: *const Split) f64 {
+            return split.ratio;
+        }
+
+        root: *Node,
+        /// The focused leaf. Always a leaf in the tree.
+        focused: *Node,
+        /// Set when an Agent pane's session changes, so the platform saves the
+        /// layout and a crash can't lose it. Cleared by `takeSessionsChanged`.
+        sessions_changed: bool = false,
+
+        /// A tree of `root`, focused on its first leaf.
+        pub fn init(root: *Node) Self {
+            return .{ .root = root, .focused = firstLeaf(root) };
+        }
+
+        // --- Building ---------------------------------------------------
+
+        /// Build the nodes of a saved layout, depth first, start before end.
+        /// `factory` makes them, with these methods:
+        ///   `leaf(Role, saved_session: []const u8) Allocator.Error!*Node`
+        ///   `split(Orientation, start: *Node, end: *Node, ratio: f64) Allocator.Error!*Node`
+        ///   `discard(*Node) void`, for a subtree built before a later part
+        ///   failed.
+        /// Returns error.Invalid for a role or orientation it doesn't know.
+        pub fn build(ser: *const SerNode, factory: anytype) BuildError!*Node {
+            switch (ser.*) {
+                .leaf => |l| {
+                    const role = Role.fromKey(l.role) orelse return error.Invalid;
+                    return factory.leaf(role, l.session);
+                },
+                .split => |s| {
+                    const orientation = Orientation.fromKey(s.orientation) orelse return error.Invalid;
+                    const start = try build(s.start, factory);
+                    errdefer factory.discard(start);
+                    const end = try build(s.end, factory);
+                    errdefer factory.discard(end);
+                    return factory.split(orientation, start, end, std.math.clamp(s.ratio, 0.05, 0.95));
+                },
+            }
+        }
+
+        /// The first-run layout: Agent over Shell beside Git over Scratchpad,
+        /// all halves. Its first leaf is the Agent pane.
+        pub fn buildDefault(factory: anytype) BuildError!*Node {
+            var agent: SerNode = .{ .leaf = .{ .role = "agent" } };
+            var shell: SerNode = .{ .leaf = .{ .role = "shell" } };
+            var git: SerNode = .{ .leaf = .{ .role = "git" } };
+            var scratch: SerNode = .{ .leaf = .{ .role = "scratchpad" } };
+            var left: SerNode = .{ .split = .{ .orientation = "vertical", .ratio = 0.5, .start = &agent, .end = &shell } };
+            var right: SerNode = .{ .split = .{ .orientation = "vertical", .ratio = 0.5, .start = &git, .end = &scratch } };
+            const outer: SerNode = .{ .split = .{ .orientation = "horizontal", .ratio = 0.5, .start = &left, .end = &right } };
+            return build(&outer, factory);
+        }
+
+        // --- Finding nodes ----------------------------------------------
+
+        /// The split holding `target`, or null when `target` is the root.
+        pub fn parentOf(self: *const Self, target: *const Node) ?*Node {
+            return parentIn(self.root, target);
+        }
+
+        fn parentIn(node: *Node, target: *const Node) ?*Node {
+            switch (node.*) {
+                .leaf => return null,
+                .split => |*s| {
+                    if (s.start == target or s.end == target) return node;
+                    return parentIn(s.start, target) orelse parentIn(s.end, target);
+                },
+            }
+        }
+
+        /// Where `node` hangs in the tree.
+        pub fn slotOf(self: *const Self, node: *const Node) Slot {
+            const parent = self.parentOf(node) orelse return .root;
+            return if (parent.split.start == node) .{ .start = parent } else .{ .end = parent };
+        }
+
+        /// The node hanging in `slot`.
+        pub fn atSlot(self: *const Self, slot: Slot) *Node {
+            return switch (slot) {
+                .root => self.root,
+                .start => |p| p.split.start,
+                .end => |p| p.split.end,
+            };
+        }
+
+        /// Hang `node` in `slot`, replacing what was there. Only links: the
+        /// caller frees whatever it replaced.
+        pub fn place(self: *Self, slot: Slot, node: *Node) void {
+            switch (slot) {
+                .root => self.root = node,
+                .start => |p| p.split.start = node,
+                .end => |p| p.split.end = node,
+            }
+        }
+
+        /// Whether `target` is in the tree. Guards against a reference to a
+        /// pane that has since closed.
+        pub fn contains(self: *const Self, target: *const Node) bool {
+            return containsIn(self.root, target);
+        }
+
+        fn containsIn(node: *Node, target: *const Node) bool {
+            if (node == target) return true;
+            return switch (node.*) {
+                .leaf => false,
+                .split => |*s| containsIn(s.start, target) or containsIn(s.end, target),
+            };
+        }
+
+        /// The first leaf in tree order under `node`.
+        pub fn firstLeaf(node: *Node) *Node {
+            var cur = node;
+            while (cur.* == .split) cur = cur.split.start;
+            return cur;
+        }
+
+        /// The last leaf in tree order under `node`.
+        pub fn lastLeaf(node: *Node) *Node {
+            var cur = node;
+            while (cur.* == .split) cur = cur.split.end;
+            return cur;
+        }
+
+        /// Walks the leaves in tree order: left to right, top to bottom, the
+        /// order Alt+1..9 numbers them. Don't change the tree while walking.
+        pub const LeafIterator = struct {
+            tree: *const Self,
+            next_leaf: ?*Node,
+
+            pub fn next(it: *LeafIterator) ?*Node {
+                const cur = it.next_leaf orelse return null;
+                it.next_leaf = it.tree.leafAfter(cur);
+                return cur;
+            }
+        };
+
+        pub fn leaves(self: *const Self) LeafIterator {
+            return .{ .tree = self, .next_leaf = firstLeaf(self.root) };
+        }
+
+        /// The leaf after `leaf` in tree order, or null at the end. Climbs to
+        /// the nearest split `leaf` is a start child of. Pane trees are small,
+        /// so finding each parent from the root costs nothing worth keeping
+        /// parent links for.
+        fn leafAfter(self: *const Self, leaf: *const Node) ?*Node {
+            var child = leaf;
+            while (self.parentOf(child)) |p| {
+                if (p.split.start == child) return firstLeaf(p.split.end);
+                child = p;
+            }
+            return null;
+        }
+
+        /// The leaf at `index` in tree order (0-based), or null past the end.
+        pub fn leafAt(self: *const Self, index: usize) ?*Node {
+            var it = self.leaves();
+            var i: usize = 0;
+            while (it.next()) |n| : (i += 1) {
+                if (i == index) return n;
+            }
+            return null;
+        }
+
+        pub fn leafCount(self: *const Self) usize {
+            var it = self.leaves();
+            var n: usize = 0;
+            while (it.next()) |_| n += 1;
+            return n;
+        }
+
+        /// The first leaf in tree order with `role`, or null.
+        pub fn firstOfRole(self: *const Self, role: Role) ?*Node {
+            var it = self.leaves();
+            while (it.next()) |n| {
+                if (n.leaf.role == role) return n;
+            }
+            return null;
+        }
+
+        /// The leaf whose `id` is `id`, or null.
+        pub fn byId(self: *const Self, id: u32) ?*Node {
+            var it = self.leaves();
+            while (it.next()) |n| {
+                if (n.leaf.id == id) return n;
+            }
+            return null;
+        }
+
+        // --- Agents -----------------------------------------------------
+
+        /// The Agent pane a hook's `ROOST_PANE` names. Null when that pane is
+        /// gone, or isn't an Agent pane (an agent run in a Shell pane): those
+        /// panes have no badge, and guessing would repaint some other agent's.
+        /// A null `pane`, from a pane an older Roost build spawned, means the
+        /// first Agent pane.
+        pub fn agentFor(self: *const Self, pane: ?u32) ?*Node {
+            const node = if (pane) |id| self.byId(id) else self.firstOfRole(.agent);
+            const n = node orelse return null;
+            return if (n.leaf.role == .agent) n else null;
+        }
+
+        /// Record a status an agent's hook reported, on the pane it came from
+        /// (see `agentFor`). Returns that pane, for the platform to repaint
+        /// its badge, or null when no badge changes. Marks the pane as hook
+        /// driven, which stops screen reading from second-guessing it: an
+        /// agent that says what it's doing outranks us reading its footer.
+        pub fn reportStatus(self: *Self, pane: ?u32, status: AgentStatus) ?*Node {
+            const node = self.agentFor(pane) orelse return null;
+            node.leaf.agent.report(status.toDetect());
+            return node;
+        }
+
+        /// Remember the Claude session an Agent pane's hooks reported. The
+        /// latest wins: `/clear` starts a new one.
+        pub fn setAgentSession(self: *Self, pane: ?u32, session: []const u8) void {
+            const node = self.agentFor(pane) orelse return;
+            if (std.mem.eql(u8, node.leaf.session.get(), session)) return;
+            node.leaf.session.set(session);
+            self.sessions_changed = true;
+        }
+
+        /// Whether an Agent pane's session changed since the last call.
+        pub fn takeSessionsChanged(self: *Self) bool {
+            defer self.sessions_changed = false;
+            return self.sessions_changed;
+        }
+
+        /// Every Agent pane's session in tree order, comma-separated, for a
+        /// reload to resume. Empty entries for panes without one; "" when no
+        /// pane has one.
+        pub fn agentSessions(self: *const Self, buf: []u8) []const u8 {
+            var w: std.Io.Writer = .fixed(buf);
+            var first = true;
+            var any = false;
+            var it = self.leaves();
+            while (it.next()) |n| {
+                const l = &n.leaf;
+                if (l.role != .agent) continue;
+                if (!first) w.writeByte(',') catch return "";
+                first = false;
+                w.writeAll(l.session.get()) catch return "";
+                any = any or l.session.len > 0;
+            }
+            return if (any) w.buffered() else "";
+        }
+
+        /// The state across all Agent panes that most wants the user
+        /// (blocked > done > working > idle), or `.unknown` with no Agent
+        /// pane. Drives the window title's rollup.
+        pub fn agentAttention(self: *const Self) detect.State {
+            var best: detect.State = .unknown;
+            var it = self.leaves();
+            while (it.next()) |n| {
+                const l = &n.leaf;
+                if (l.role != .agent) continue;
+                if (l.agent.state.attention() > best.attention()) best = l.agent.state;
+            }
+            return best;
+        }
+
+        // --- Direction --------------------------------------------------
+
+        /// Where `target` sits in the window, from each split's share as
+        /// `ratio` reads it. Null when it isn't in the tree.
+        pub fn rectOf(self: *const Self, target: *const Node, ratio: RatioFn) ?Rect {
+            return rectIn(self.root, target, Rect.unit, ratio);
+        }
+
+        fn rectIn(node: *Node, target: *const Node, rect: Rect, ratio: RatioFn) ?Rect {
+            if (node == target) return rect;
+            switch (node.*) {
+                .leaf => return null,
+                .split => |*s| {
+                    const a, const b = rect.divide(s.orientation, ratio(s));
+                    return rectIn(s.start, target, a, ratio) orelse rectIn(s.end, target, b, ratio);
+                },
+            }
+        }
+
+        /// The pane `dir` points at from the focused one, Hyprland style, or
+        /// null at an edge. Of the panes whose center lies past the focused
+        /// pane's center in `dir`, it picks the one overlapping it most on the
+        /// other axis, then the nearest. So moving right from the bottom-left
+        /// pane lands on the bottom-right one, not the top-right. Moving focus
+        /// and swapping both use it, so they agree on "the pane that way".
+        pub fn inDirection(self: *const Self, dir: Direction, ratio: RatioFn) ?*Node {
+            const from = self.focused;
+            if (from.* != .leaf) return null;
+            const from_rect = self.rectOf(from, ratio) orelse return null;
+            var search: Search = .{ .dir = dir, .from = from_rect, .from_node = from };
+            search.walk(self.root, Rect.unit, ratio);
+            return search.best;
+        }
+
+        /// The running pick for `inDirection`: the best leaf so far and the
+        /// scores that beat it.
+        const Search = struct {
+            dir: Direction,
+            from: Rect,
+            from_node: *const Node,
+            best: ?*Node = null,
+            best_overlap: f64 = -1,
+            best_axial: f64 = 0,
+            best_perp: f64 = 0,
+
+            fn walk(s: *Search, node: *Node, rect: Rect, ratio: RatioFn) void {
+                switch (node.*) {
+                    .leaf => s.consider(node, rect),
+                    .split => |*sp| {
+                        const a, const b = rect.divide(sp.orientation, ratio(sp));
+                        s.walk(sp.start, a, ratio);
+                        s.walk(sp.end, b, ratio);
+                    },
+                }
+            }
+
+            fn consider(s: *Search, node: *Node, r: Rect) void {
+                if (node == s.from_node) return;
+                const f = s.from;
+                const eps = 1e-6;
+
+                var axial: f64 = undefined;
+                var overlap: f64 = undefined;
+                var perp: f64 = undefined;
+                switch (s.dir) {
+                    .left, .right => {
+                        // Must be ahead on x; overlap counts on y.
+                        if (s.dir == .right) {
+                            if (r.cx() <= f.cx() + eps) return;
+                            axial = r.cx() - f.cx();
+                        } else {
+                            if (r.cx() >= f.cx() - eps) return;
+                            axial = f.cx() - r.cx();
+                        }
+                        overlap = overlapLen(f.y, f.y + f.h, r.y, r.y + r.h);
+                        perp = @abs(r.cy() - f.cy());
+                    },
+                    .up, .down => {
+                        // Must be ahead on y; overlap counts on x.
+                        if (s.dir == .down) {
+                            if (r.cy() <= f.cy() + eps) return;
+                            axial = r.cy() - f.cy();
+                        } else {
+                            if (r.cy() >= f.cy() - eps) return;
+                            axial = f.cy() - r.cy();
+                        }
+                        overlap = overlapLen(f.x, f.x + f.w, r.x, r.x + r.w);
+                        perp = @abs(r.cx() - f.cx());
+                    },
+                }
+
+                // Most overlap on the other axis wins, then the nearest along
+                // the axis, then the nearest center across it.
+                const better = if (s.best == null)
+                    true
+                else if (overlap > s.best_overlap + eps)
+                    true
+                else if (overlap < s.best_overlap - eps)
+                    false
+                else if (axial < s.best_axial - eps)
+                    true
+                else if (axial > s.best_axial + eps)
+                    false
+                else
+                    perp < s.best_perp;
+
+                if (better) {
+                    s.best = node;
+                    s.best_overlap = overlap;
+                    s.best_axial = axial;
+                    s.best_perp = perp;
+                }
+            }
+        };
+
+        /// The nearest split above `node` with `orientation`: the divider a
+        /// keyboard resize moves. Null when the pane already spans that axis.
+        pub fn ancestorSplit(self: *const Self, node: *const Node, orientation: Orientation) ?*Node {
+            var child = node;
+            while (self.parentOf(child)) |p| {
+                if (p.split.orientation == orientation) return p;
+                child = p;
+            }
+            return null;
+        }
+
+        // --- Changing the tree ------------------------------------------
+
+        /// What closing a leaf did. The platform frees `leaf` and `parent`
+        /// and shows `sibling` in `slot`, where `parent` used to hang.
+        pub const Removed = struct {
+            parent: *Node,
+            sibling: *Node,
+            slot: Slot,
+            /// Whether the closed leaf had focus. If so, focus moved to the
+            /// first leaf of `sibling`, and the platform should focus it.
+            refocus: bool,
+        };
+
+        /// Take `leaf` out: its sibling takes the parent split's place. Null
+        /// when `leaf` is the last pane, which leaves the tree as it was.
+        /// Focus moves only if `leaf` had it, so a background pane closing
+        /// never pulls focus away from where the user is typing.
+        pub fn removeLeaf(self: *Self, leaf: *Node) ?Removed {
+            const parent = self.parentOf(leaf) orelse return null;
+            const sibling = if (parent.split.start == leaf) parent.split.end else parent.split.start;
+            const slot = self.slotOf(parent);
+            self.place(slot, sibling);
+            const refocus = self.focused == leaf;
+            if (refocus) self.focused = firstLeaf(sibling);
+            return .{ .parent = parent, .sibling = sibling, .slot = slot, .refocus = refocus };
+        }
+
+        /// Swap two leaves' places. Leaves the focus pointer alone, so it
+        /// travels with the pane it was on.
+        pub fn swap(self: *Self, a: *Node, b: *Node) void {
+            if (a == b) return;
+            const slot_a = self.slotOf(a);
+            const slot_b = self.slotOf(b);
+            self.place(slot_a, b);
+            self.place(slot_b, a);
+        }
+
+        /// Turn `split` between side by side and one above the other.
+        pub fn flip(split: *Node) void {
+            split.split.orientation = split.split.orientation.flipped();
+        }
+
+        // --- Saving -----------------------------------------------------
+
+        /// Write the tree as layout JSON, with each split's share as `ratio`
+        /// reads it, so the saved layout matches what's on screen.
+        pub fn writeJson(self: *const Self, w: *std.Io.Writer, ratio: RatioFn) std.Io.Writer.Error!void {
+            try writeNode(w, self.root, ratio);
+        }
+
+        fn writeNode(w: *std.Io.Writer, node: *const Node, ratio: RatioFn) std.Io.Writer.Error!void {
+            switch (node.*) {
+                .leaf => |*l| {
+                    // A session id is letters, digits and dashes, so it needs
+                    // no JSON escaping.
+                    const session = l.session.get();
+                    if (l.role == .agent and session.len > 0)
+                        try w.print("{{\"type\":\"leaf\",\"role\":\"{s}\",\"session\":\"{s}\"}}", .{ l.role.key(), session })
+                    else
+                        try w.print("{{\"type\":\"leaf\",\"role\":\"{s}\"}}", .{l.role.key()});
+                },
+                .split => |*s| {
+                    try w.print(
+                        "{{\"type\":\"split\",\"orientation\":\"{s}\",\"ratio\":{d:.4},\"start\":",
+                        .{ s.orientation.key(), ratio(s) },
+                    );
+                    try writeNode(w, s.start, ratio);
+                    try w.writeAll(",\"end\":");
+                    try writeNode(w, s.end, ratio);
+                    try w.writeAll("}");
+                },
+            }
+        }
+    };
+}
+
+// --- Tests ------------------------------------------------------------------
+
+const testing = std.testing;
+const T = PaneTree(void, void);
+
+/// Makes plain nodes for tests, numbering leaves 1, 2, 3, ... as it goes.
+const TestFactory = struct {
+    alloc: Allocator,
+    next_id: u32 = 1,
+    /// Fail with OutOfMemory on this leaf number, to test cleanup.
+    fail_at: ?u32 = null,
+
+    fn leaf(f: *TestFactory, role: Role, saved: []const u8) Allocator.Error!*T.Node {
+        if (f.fail_at) |n| if (n == f.next_id) return error.OutOfMemory;
+        const n = try f.alloc.create(T.Node);
+        n.* = .{ .leaf = .{ .role = role, .id = f.next_id, .view = {} } };
+        n.leaf.session.set(saved);
+        f.next_id += 1;
+        return n;
+    }
+
+    fn split(f: *TestFactory, o: Orientation, start: *T.Node, end: *T.Node, ratio: f64) Allocator.Error!*T.Node {
+        const n = try f.alloc.create(T.Node);
+        n.* = .{ .split = .{ .orientation = o, .ratio = ratio, .start = start, .end = end, .view = {} } };
+        return n;
+    }
+
+    fn discard(f: *TestFactory, node: *T.Node) void {
+        freeTree(f.alloc, node);
+    }
+};
+
+fn freeTree(alloc: Allocator, node: *T.Node) void {
+    if (node.* == .split) {
+        freeTree(alloc, node.split.start);
+        freeTree(alloc, node.split.end);
+    }
+    alloc.destroy(node);
+}
+
+fn defaultTree(f: *TestFactory) !T {
+    return T.init(try T.buildDefault(f));
+}
+
+fn roles(t: *const T, buf: []Role) []Role {
+    var it = t.leaves();
+    var i: usize = 0;
+    while (it.next()) |n| : (i += 1) buf[i] = n.leaf.role;
+    return buf[0..i];
+}
+
+test "the default layout: Agent and Shell beside Git and Scratchpad, focus on Agent" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    var t = try defaultTree(&f);
+    defer freeTree(testing.allocator, t.root);
+
+    var buf: [8]Role = undefined;
+    try testing.expectEqualSlices(Role, &.{ .agent, .shell, .git, .scratchpad }, roles(&t, &buf));
+    try testing.expectEqual(Role.agent, t.focused.leaf.role);
+    try testing.expectEqual(@as(usize, 4), t.leafCount());
+    try testing.expectEqual(Orientation.horizontal, t.root.split.orientation);
+    // Leaves are made in tree order, so ids follow it.
+    try testing.expectEqual(@as(u32, 3), t.byId(3).?.leaf.id);
+    try testing.expectEqual(Role.git, t.byId(3).?.leaf.role);
+    try testing.expectEqual(Role.git, t.leafAt(2).?.leaf.role);
+    try testing.expect(t.leafAt(4) == null);
+}
+
+test "moving focus keeps the position on the other axis" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    var t = try defaultTree(&f);
+    defer freeTree(testing.allocator, t.root);
+    const ratio = T.storedRatio;
+
+    // Agent (top left): right is Git, down is Shell, nothing left or up.
+    try testing.expectEqual(Role.git, t.inDirection(.right, ratio).?.leaf.role);
+    try testing.expectEqual(Role.shell, t.inDirection(.down, ratio).?.leaf.role);
+    try testing.expect(t.inDirection(.left, ratio) == null);
+    try testing.expect(t.inDirection(.up, ratio) == null);
+
+    // Shell (bottom left): right is the Scratchpad, not Git.
+    t.focused = t.firstOfRole(.shell).?;
+    try testing.expectEqual(Role.scratchpad, t.inDirection(.right, ratio).?.leaf.role);
+    try testing.expectEqual(Role.agent, t.inDirection(.up, ratio).?.leaf.role);
+}
+
+test "moving focus picks the pane overlapping most, then the nearest" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    // Agent fills the left half. The right half has a short Git pane on
+    // top (30%) and Editor | Files below it.
+    const agent = try f.leaf(.agent, "");
+    const git = try f.leaf(.git, "");
+    const editor = try f.leaf(.editor, "");
+    const files = try f.leaf(.files, "");
+    const bottom = try f.split(.horizontal, editor, files, 0.5);
+    const right = try f.split(.vertical, git, bottom, 0.3);
+    var t = T.init(try f.split(.horizontal, agent, right, 0.5));
+    defer freeTree(testing.allocator, t.root);
+
+    // From Agent, right: Editor and Files overlap it more than Git does,
+    // and Editor is nearer.
+    try testing.expectEqual(editor, t.inDirection(.right, T.storedRatio).?);
+    // From Files, left is Editor (nearest), not Agent.
+    t.focused = files;
+    try testing.expectEqual(editor, t.inDirection(.left, T.storedRatio).?);
+    // From Editor, up is Git.
+    t.focused = editor;
+    try testing.expectEqual(git, t.inDirection(.up, T.storedRatio).?);
+}
+
+test "a dragged divider changes what lies in a direction" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    // Agent fills the left half. The right column's divider sits at 0.9,
+    // so Shell is a thin strip below Git.
+    const agent = try f.leaf(.agent, "");
+    const git = try f.leaf(.git, "");
+    const shell = try f.leaf(.shell, "");
+    var t = T.init(try f.split(.horizontal, agent, try f.split(.vertical, git, shell, 0.9), 0.5));
+    defer freeTree(testing.allocator, t.root);
+
+    try testing.expectEqual(git, t.inDirection(.right, T.storedRatio).?);
+    t.focused = shell;
+    try testing.expectEqual(agent, t.inDirection(.left, T.storedRatio).?);
+    try testing.expectEqual(git, t.inDirection(.up, T.storedRatio).?);
+    const rect = t.rectOf(shell, T.storedRatio).?;
+    try testing.expectApproxEqAbs(@as(f64, 0.9), rect.y, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), rect.x, 1e-9);
+}
+
+test "closing a pane promotes its sibling and moves focus only if it had it" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    var t = try defaultTree(&f);
+    defer freeTree(testing.allocator, t.root);
+
+    // Close Shell while Agent has focus: Agent takes the left column's place,
+    // and focus stays put.
+    const shell = t.firstOfRole(.shell).?;
+    const agent = t.firstOfRole(.agent).?;
+    const r = t.removeLeaf(shell).?;
+    try testing.expect(!r.refocus);
+    try testing.expectEqual(agent, r.sibling);
+    try testing.expectEqual(agent, t.root.split.start);
+    try testing.expectEqual(agent, t.focused);
+    testing.allocator.destroy(r.parent);
+    testing.allocator.destroy(shell);
+
+    // Close the focused Agent: the right column becomes the root, and focus
+    // moves to its first leaf, Git.
+    const r2 = t.removeLeaf(agent).?;
+    try testing.expect(r2.refocus);
+    try testing.expect(r2.slot == .root);
+    try testing.expectEqual(r2.sibling, t.root);
+    try testing.expectEqual(Role.git, t.focused.leaf.role);
+    testing.allocator.destroy(r2.parent);
+    testing.allocator.destroy(agent);
+
+    var buf: [8]Role = undefined;
+    try testing.expectEqualSlices(Role, &.{ .git, .scratchpad }, roles(&t, &buf));
+
+    // Down to one pane, which can't close.
+    const scratch = t.firstOfRole(.scratchpad).?;
+    const r3 = t.removeLeaf(scratch).?;
+    testing.allocator.destroy(r3.parent);
+    testing.allocator.destroy(scratch);
+    try testing.expect(t.removeLeaf(t.root) == null);
+    try testing.expectEqual(@as(usize, 1), t.leafCount());
+}
+
+test "swapping panes, as siblings and across columns" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    var t = try defaultTree(&f);
+    defer freeTree(testing.allocator, t.root);
+    var buf: [8]Role = undefined;
+
+    const agent = t.firstOfRole(.agent).?;
+    const shell = t.firstOfRole(.shell).?;
+    t.swap(agent, shell);
+    try testing.expectEqualSlices(Role, &.{ .shell, .agent, .git, .scratchpad }, roles(&t, &buf));
+    try testing.expectEqual(agent, t.focused);
+
+    const scratch = t.firstOfRole(.scratchpad).?;
+    t.swap(agent, scratch);
+    try testing.expectEqualSlices(Role, &.{ .shell, .scratchpad, .git, .agent }, roles(&t, &buf));
+    try testing.expectEqual(Role.agent, t.leafAt(3).?.leaf.role);
+}
+
+test "a split put in a pane's slot wraps it" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    var t = try defaultTree(&f);
+    defer freeTree(testing.allocator, t.root);
+
+    const git = t.firstOfRole(.git).?;
+    const slot = t.slotOf(git);
+    const editor = try f.leaf(.editor, "");
+    t.place(slot, try f.split(.horizontal, git, editor, 0.5));
+    var buf: [8]Role = undefined;
+    try testing.expectEqualSlices(Role, &.{ .agent, .shell, .git, .editor, .scratchpad }, roles(&t, &buf));
+    try testing.expectEqual(editor, t.atSlot(slot).split.end);
+}
+
+test "resizing finds the nearest divider on the axis" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    var t = try defaultTree(&f);
+    defer freeTree(testing.allocator, t.root);
+
+    const shell = t.firstOfRole(.shell).?;
+    const left = t.parentOf(shell).?;
+    try testing.expectEqual(left, t.ancestorSplit(shell, Direction.up.axis()).?);
+    try testing.expectEqual(t.root, t.ancestorSplit(shell, Direction.right.axis()).?);
+    try testing.expect(t.ancestorSplit(t.root, .horizontal) == null);
+
+    T.flip(left);
+    try testing.expectEqual(Orientation.horizontal, left.split.orientation);
+    try testing.expectEqual(left, t.ancestorSplit(shell, .horizontal).?);
+    try testing.expect(t.ancestorSplit(shell, .vertical) == null);
+}
+
+test "hook events land on the Agent pane they name" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    const a1 = try f.leaf(.agent, "");
+    const shell = try f.leaf(.shell, "");
+    const a2 = try f.leaf(.agent, "");
+    var t = T.init(try f.split(.horizontal, a1, try f.split(.vertical, shell, a2, 0.5), 0.5));
+    defer freeTree(testing.allocator, t.root);
+
+    try testing.expectEqual(a2, t.reportStatus(a2.leaf.id, .needs_input).?);
+    try testing.expect(a2.leaf.agent.hooked);
+    try testing.expect(!a1.leaf.agent.hooked);
+    // A Shell pane, or one that's gone, changes no badge.
+    try testing.expect(t.reportStatus(shell.leaf.id, .working) == null);
+    try testing.expect(t.reportStatus(99, .working) == null);
+    // No pane id: the first Agent pane.
+    try testing.expectEqual(a1, t.agentFor(null).?);
+    try testing.expectEqual(detect.State.blocked, t.agentAttention());
+}
+
+test "Agent sessions: change flag, list in tree order" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    const a1 = try f.leaf(.agent, "");
+    const a2 = try f.leaf(.agent, "");
+    var t = T.init(try f.split(.horizontal, a1, a2, 0.5));
+    defer freeTree(testing.allocator, t.root);
+
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("", t.agentSessions(&buf));
+    t.setAgentSession(a2.leaf.id, "abc-123");
+    try testing.expect(t.takeSessionsChanged());
+    try testing.expect(!t.takeSessionsChanged());
+    t.setAgentSession(a2.leaf.id, "abc-123");
+    try testing.expect(!t.takeSessionsChanged());
+    try testing.expectEqualStrings(",abc-123", t.agentSessions(&buf));
+    // Not a session id: ignored.
+    t.setAgentSession(a1.leaf.id, "no spaces allowed");
+    try testing.expectEqualStrings(",abc-123", t.agentSessions(&buf));
+}
+
+test "a layout saves and reads back the same" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    var t = try defaultTree(&f);
+    defer freeTree(testing.allocator, t.root);
+    t.setAgentSession(null, "s-1");
+    t.root.split.start.split.ratio = 0.3;
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try t.writeJson(&aw.writer, T.storedRatio);
+    const json = aw.written();
+    try testing.expectEqualStrings(
+        "{\"type\":\"split\",\"orientation\":\"horizontal\",\"ratio\":0.5000,\"start\":" ++
+            "{\"type\":\"split\",\"orientation\":\"vertical\",\"ratio\":0.3000,\"start\":" ++
+            "{\"type\":\"leaf\",\"role\":\"agent\",\"session\":\"s-1\"},\"end\":{\"type\":\"leaf\",\"role\":\"shell\"}}," ++
+            "\"end\":{\"type\":\"split\",\"orientation\":\"vertical\",\"ratio\":0.5000,\"start\":" ++
+            "{\"type\":\"leaf\",\"role\":\"git\"},\"end\":{\"type\":\"leaf\",\"role\":\"scratchpad\"}}}",
+        json,
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ser = try parse(arena.allocator(), json);
+    var f2: TestFactory = .{ .alloc = testing.allocator };
+    var t2 = T.init(try T.build(ser, &f2));
+    defer freeTree(testing.allocator, t2.root);
+    var buf: [8]Role = undefined;
+    try testing.expectEqualSlices(Role, &.{ .agent, .shell, .git, .scratchpad }, roles(&t2, &buf));
+    try testing.expectEqualStrings("s-1", t2.firstOfRole(.agent).?.leaf.session.get());
+    try testing.expectApproxEqAbs(@as(f64, 0.3), t2.root.split.start.split.ratio, 1e-9);
+
+    var sbuf: [64]u8 = undefined;
+    try testing.expectEqualStrings("s-1", savedSessions(ser, &sbuf));
+    dropSessions(ser);
+    try testing.expectEqualStrings("", savedSessions(ser, &sbuf));
+}
+
+test "a broken layout fails to parse instead of crashing" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bad = [_][]const u8{
+        "",
+        "not json",
+        "[]",
+        "{\"type\":\"leaf\"}",
+        "{\"type\":\"leaf\",\"role\":\"wizard\"}",
+        "{\"type\":\"split\",\"orientation\":\"diagonal\",\"start\":{\"type\":\"leaf\",\"role\":\"shell\"},\"end\":{\"type\":\"leaf\",\"role\":\"shell\"}}",
+        "{\"type\":\"split\",\"orientation\":\"vertical\",\"start\":{\"type\":\"leaf\",\"role\":\"shell\"}}",
+        "{\"type\":\"tab\"}",
+    };
+    for (bad) |b| try testing.expectError(error.Invalid, parse(a, b));
+
+    // A bad session is dropped, and a missing ratio is a half.
+    const ser = try parse(a, "{\"type\":\"split\",\"orientation\":\"vertical\",\"start\":{\"type\":\"leaf\",\"role\":\"agent\",\"session\":\"has space\"},\"end\":{\"type\":\"leaf\",\"role\":\"shell\"}}");
+    try testing.expectEqualStrings("", ser.split.start.leaf.session);
+    try testing.expectEqual(@as(f64, 0.5), ser.split.ratio);
+}
+
+test "building clamps ratios and cleans up after a failure" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ser = try parse(arena.allocator(), "{\"type\":\"split\",\"orientation\":\"horizontal\",\"ratio\":2," ++
+        "\"start\":{\"type\":\"leaf\",\"role\":\"agent\"},\"end\":{\"type\":\"split\",\"orientation\":\"vertical\",\"ratio\":0.5," ++
+        "\"start\":{\"type\":\"leaf\",\"role\":\"shell\"},\"end\":{\"type\":\"leaf\",\"role\":\"git\"}}}");
+
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    const root = try T.build(ser, &f);
+    try testing.expectEqual(@as(f64, 0.95), root.split.ratio);
+    freeTree(testing.allocator, root);
+
+    // The third leaf fails: the two built before it are freed (the testing
+    // allocator reports a leak otherwise).
+    var failing: TestFactory = .{ .alloc = testing.allocator, .fail_at = 3 };
+    try testing.expectError(error.OutOfMemory, T.build(ser, &failing));
+}
+
+test "directions and orientations" {
+    try testing.expectEqual(Orientation.horizontal, Direction.left.axis());
+    try testing.expectEqual(Orientation.vertical, Direction.down.axis());
+    try testing.expect(Direction.right.towardEnd());
+    try testing.expect(!Direction.up.towardEnd());
+    try testing.expectEqual(Orientation.horizontal, Orientation.longerSide(1200, 800));
+    try testing.expectEqual(Orientation.vertical, Orientation.longerSide(800, 800));
+    try testing.expectEqual(@as(?Orientation, .vertical), Orientation.fromKey("vertical"));
+    try testing.expect(Orientation.fromKey("Vertical") == null);
+}
+
+test "agent status and detected state map both ways" {
+    inline for (std.meta.fields(AgentStatus)) |field| {
+        const s: AgentStatus = @enumFromInt(field.value);
+        try testing.expectEqual(s, AgentStatus.fromDetect(s.toDetect()).?);
+    }
+    try testing.expect(AgentStatus.fromDetect(.unknown) == null);
+}

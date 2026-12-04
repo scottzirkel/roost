@@ -28,6 +28,7 @@ const log = std.log.scoped(.roost_layout);
 /// ipc.zig) keep one import.
 pub const Role = tree.Role;
 pub const Direction = tree.Direction;
+pub const Orientation = tree.Orientation;
 pub const AgentStatus = tree.AgentStatus;
 pub const PaneRef = tree.Tree.PaneRef;
 
@@ -95,22 +96,7 @@ pub const Workspace = struct {
     /// Move focus to the first leaf whose role matches `role` (tree order), or
     /// no-op if none. Used by the app on present to focus an initial pane.
     pub fn focusRole(self: *Workspace, role: Role) void {
-        var found: ?*tree.Node = null;
-        focusRoleWalk(self.t.root, role, &found);
-        if (found) |n| self.t.focusNode(n);
-    }
-
-    fn focusRoleWalk(node: *tree.Node, role: Role, out: *?*tree.Node) void {
-        if (out.* != null) return;
-        switch (node.*) {
-            .leaf => |l| {
-                if (l.role == role) out.* = node;
-            },
-            .split => |*s| {
-                focusRoleWalk(s.start, role, out);
-                focusRoleWalk(s.end, role, out);
-            },
-        }
+        self.t.focusRole(role);
     }
 
     /// Focus the Nth (0-based) leaf in tree order (Alt+1..9).
@@ -156,7 +142,7 @@ pub const Workspace = struct {
     }
 
     /// Split the focused leaf; the new pane defaults to `shell`.
-    pub fn split(self: *Workspace, orientation: gtk.Orientation) void {
+    pub fn split(self: *Workspace, orientation: Orientation) void {
         if (self.window) |w| self.t.syncFocusFromWindow(w);
         self.t.splitFocused(orientation, .shell) catch |err| {
             log.warn("split failed err={}", .{err});
@@ -166,7 +152,7 @@ pub const Workspace = struct {
     /// Split the focused pane's whole containing column/row as a unit (so the
     /// new pane spans the group with its own divider); new pane defaults to
     /// `shell`. Lets the user build independent-divider grids.
-    pub fn splitGroup(self: *Workspace, orientation: gtk.Orientation) void {
+    pub fn splitGroup(self: *Workspace, orientation: Orientation) void {
         if (self.window) |w| self.t.syncFocusFromWindow(w);
         self.t.splitGroup(orientation, .shell) catch |err| {
             log.warn("split-group failed err={}", .{err});
@@ -312,18 +298,6 @@ pub const Workspace = struct {
 
     /// Re-apply the app theme to all terminal panes (best-effort).
     pub fn setTheme(self: *Workspace) void {
-        setThemeWalk(self.t.root);
-    }
-
-    fn setThemeWalk(node: *tree.Node) void {
-        switch (node.*) {
-            .leaf => |*l| if (l.pane == .terminal) {
-                l.pane.terminal.setTheme();
-            },
-            .split => |*s| {
-                setThemeWalk(s.start);
-                setThemeWalk(s.end);
-            },
-        }
+        self.t.setTheme();
     }
 };

@@ -3,7 +3,7 @@
 What's next for Roost, in order. Finished work lives in the git log, and how
 things work lives in [docs/architecture.md](docs/architecture.md).
 
-Last updated 2026-11-17.
+Last updated 2026-12-03.
 
 ## Now: ideas from Solo
 
@@ -44,16 +44,25 @@ core. GTK has no macOS path, so the shell has to be native; see
 [macOS](docs/architecture.md#macos). The Linux and Mac installs stay
 independent, with no session sync.
 
-- [ ] Split `tree.zig` into a portable layout model in `core/` and the GTK
-      widgets that show it.
+- [ ] Move what each pane runs into `core/`: the Agent pane's resume
+      command, the Editor pane's Neovim address, and the Files pane's yazi
+      config. They are plain data but still live in `tree.zig`.
 - [ ] Wrap `core/` in a C library (`roost.h`), the way Ghostty packages its
       terminal as libghostty.
 - [ ] Spike: one Mac window with a Ghostty terminal running Claude, plus hook
-      notifications.
+      notifications. Start from the terminal view in Ghostty's Mac app (MIT
+      licensed), which already handles keys, mouse and input methods. Check
+      that libghostty and Roost's core link into one app: two Zig-built
+      libraries may clash on Zig's runtime symbols, and the fallback is to
+      build them as one library.
 - [ ] Parity: splits and roles, the scratchpad, the worktree chooser, and
       actions.
+- [ ] Ship it as a Homebrew cask in a tap. The app is for one person, so it
+      stays unsigned: macOS quarantines a cask's download, and the user clears
+      that once per install.
 
-This needs a Mac in the loop for building and testing, or a macOS CI runner.
+GitHub's macOS runners can build it, free for this public repo. Testing still
+needs a Mac.
 
 ## Known issues
 
