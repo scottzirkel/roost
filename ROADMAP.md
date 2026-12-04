@@ -22,7 +22,10 @@ into the agent. Each new `roost` command gets a line in the agent's note
   on it until you press Enter. Hold the text until the agent is done or idle,
   then paste it and send Enter, and show in the header that it's waiting.
   Only send Enter when no prompt is showing: an Enter at a permission prompt
-  picks "Yes". Never hold your own typing.
+  picks "Yes". Never hold your own typing. Follow Moe's queue (its D24): held
+  texts go one at a time, oldest first; a few may wait (Moe allows 5) and
+  more are refused with a message, never dropped silently; texts still
+  waiting when the window reloads are reported as not sent, not replayed.
 - **Services see your shell's PATH.** A service runs with the window's
   environment, so a command in a folder your shell's startup files add to
   PATH, like `~/bin`, isn't found unless you give its full path. Read your
@@ -56,7 +59,10 @@ workspace, but these parts of it fit Roost.
 - **Let one agent message another.** `roost send <pane> "<text>"` types into
   another pane, such as a second Agent pane. It uses the same rule as the
   held text above: never paste into an agent that is busy or showing a
-  prompt.
+  prompt. Follow Moe's rules for messages between sessions (its D42): the
+  text starts with a label saying which pane sent it and that it isn't from
+  you, and agents may pass only a few messages back and forth (Moe allows 6)
+  before you write again.
 - **Resume agents besides Claude.** A reload brings back only Claude's
   conversation. Rex has resume rules for Codex, opencode, Gemini CLI and
   others. Most of these CLIs can continue the last session in a folder, so
@@ -65,6 +71,17 @@ workspace, but these parts of it fit Roost.
 - **Move what each pane runs into `core/`:** the Agent pane's resume command,
   the Editor pane's Neovim address, and the Files pane's yazi config. They
   are plain data but still live in `tree.zig`, and the Mac app needs them.
+
+## Now: ideas from Moe
+
+Moe (`~/projects/moe`) runs agents headless from a daemon and lets you steer
+them from any browser. Roost is the desk: the agent's own terminal beside your
+tools. These lessons from Moe fit Roost.
+
+- **A second agent in a folder gets its own worktree.** When you add an Agent
+  pane while another agent is running in the same checkout, offer a new
+  worktree and branch for it, as Moe does (its D38). One agent per project
+  keeps working in the folder itself.
 
 ## Next: Ghostty 1.4 and program status
 
@@ -95,6 +112,8 @@ left off.
       untouched. Decide before building the Mac shell, because the Mac app
       would become a client of that server. It doesn't affect the rule that
       the Linux and Mac installs don't sync: each machine has its own server.
+      Keep it local for now: Moe already reaches agents from a phone or
+      another computer.
 
 ## Later: macOS
 
