@@ -9,7 +9,7 @@
 //! FORMAT: the client sends one line: a request word, then for some requests
 //! a JSON object with the argument, so text with newlines still fits on one
 //! line. The window answers with one line of JSON and closes the connection.
-//!     status                         ->  {"pid":1234,"project":"/home/me/app","name":"app","branch":"main","state":"needs-input"}
+//!     status                         ->  {"pid":1234,"project":"/home/me/app","name":"app","branch":"main","state":"needs-input","task":"Fix login redirect"}
 //!     scratch-read                   ->  {"text":"# Notes\n..."}
 //!     scratch-append {"text":"..."}  ->  {"ok":true}
 //!     scratch-replace {"text":"..."} ->  {"ok":true,"backup":"/home/me/app/.roost/scratchpad-backups/..."}
@@ -38,7 +38,7 @@ const Allocator = std.mem.Allocator;
 
 /// What a client can ask, with its argument.
 pub const Request = union(enum) {
-    /// The window's project, branch and agent state, as one `Status`.
+    /// The window's project, branch, agent state and task, as one `Status`.
     status,
     /// The first Scratchpad pane's text, as `Reply.text`.
     scratch_read,
@@ -297,7 +297,7 @@ pub const agent_note =
     \\- `roost output <pane>` prints the end of another pane's screen: `roost output shell`, `roost output git`, or `roost output 3` for the third pane. `roost output "<action>"` prints a wired action's latest output, or a service's log (a service is an action that keeps running, like a dev server). Use it when the user points at something in another pane or a service, such as a dev server's error.
     \\- `roost run` lists the user's wired actions, commands they set up such as running the tests. `roost run "<action>" --wait` runs one, prints its output and exits with its exit code. Run one only when the user asks, since an action can do anything they set up.
     \\- `roost open <file>:<line>` shows that line in the Editor pane. Use it when the user asks to see code you mention.
-    \\- `roost status` prints this window's project, branch and agent state.
+    \\- `roost status` prints this window's project, branch, agent state and task.
     \\- `roost reload --all` restarts every Roost window into the latest build, each once it's free. Run it only when the user asks.
 ;
 
@@ -351,6 +351,10 @@ pub const Status = struct {
     /// The checked-out branch, a short commit id when detached, or "".
     branch: []const u8 = "",
     state: State = .unknown,
+    /// What the agent behind `state` says it's working on, from its terminal
+    /// title, such as "Fix login redirect", or "" when it doesn't say. Older
+    /// windows leave it out.
+    task: []const u8 = "",
 
     /// Write the reply line, newline included.
     pub fn write(self: Status, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -546,10 +550,10 @@ test "agent note: names every command it promises" {
 test "status: a reply round-trips" {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    const sent: Status = .{ .pid = 9691, .project = "/home/me/my \"app\"", .name = "my \"app\"", .branch = "feature/x", .state = .needs_input };
+    const sent: Status = .{ .pid = 9691, .project = "/home/me/my \"app\"", .name = "my \"app\"", .branch = "feature/x", .state = .needs_input, .task = "Fix \"login\" redirect" };
     try sent.write(&w);
     try testing.expectEqualStrings(
-        \\{"pid":9691,"project":"/home/me/my \"app\"","name":"my \"app\"","branch":"feature/x","state":"needs-input"}
+        \\{"pid":9691,"project":"/home/me/my \"app\"","name":"my \"app\"","branch":"feature/x","state":"needs-input","task":"Fix \"login\" redirect"}
         \\
     , w.buffered());
 
@@ -561,6 +565,7 @@ test "status: a reply round-trips" {
     try testing.expectEqualStrings(sent.name, got.name);
     try testing.expectEqualStrings(sent.branch, got.branch);
     try testing.expectEqual(sent.state, got.state);
+    try testing.expectEqualStrings(sent.task, got.task);
 }
 
 test "status: a newer window's fields and states don't break parsing" {
@@ -576,6 +581,8 @@ test "status: a newer window's fields and states don't break parsing" {
     const bare = try Status.parse(a, "{\"pid\":8}");
     try testing.expectEqual(State.unknown, bare.state);
     try testing.expectEqualStrings("", bare.project);
+    // An older window sends no task.
+    try testing.expectEqualStrings("", bare.task);
     try testing.expectError(error.MissingField, Status.parse(a, "{}"));
 }
 

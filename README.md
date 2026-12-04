@@ -75,8 +75,8 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   window title rolls up whichever one most wants you (`🔔` > `✓` > `●`), so a
   Roost window that needs you says so from the taskbar.
 - **Every window from the bar** — `roost status --all` lists every Roost
-  window's project, branch and agent state. On Omarchy, a bar widget shows the
-  counts and jumps to any window in one click.
+  window's project, branch, agent state and what its agent is working on. On
+  Omarchy, a bar widget shows the counts and jumps to any window in one click.
 - **Wired actions** — define commands like "run the tests" per project, run them
   from the header menu or `Ctrl+Shift+P`, and route the output by result:
   failures to the Agent pane, a passing run to a notification.
@@ -156,8 +156,8 @@ last project, or the project chooser if Roost is already running.
 
 ### Window status
 
-`roost status` shows a window's project, branch and agent state, without
-opening a window:
+`roost status` shows a window's project, branch and agent state, and what its
+agent is working on, without opening a window:
 
 ```sh
 roost status                 # the window this pane is in
@@ -167,9 +167,14 @@ roost status --all --watch   # JSON now and on every change, for a desktop bar
 ```
 
 ```text
-🔔 roost · main — needs you
-● my-app · fix-login — working
+🔔 roost · main — needs you: Add a status command
+● my-app · fix-login — working: Fix login redirect
 ```
+
+The task is the one Claude Code names in its terminal title. A window with
+several Agent panes shows the task of the one that wants you most, the same
+pane its state comes from. Other agents don't name a task there, so their
+windows show none.
 
 A window running an older build doesn't answer; it's listed until you reload
 it.
@@ -292,8 +297,8 @@ and moves it there without taking focus from the pane you're typing in.
 
 On Omarchy, Roost can add a widget to the bar: 󱗆, plus how many windows have
 an agent that needs you (󰂚), is working (●) or is done (✓). Left-click it to
-list every Roost window with its project, branch and state, then click one to
-jump to it. Right-click jumps straight to the window that needs you. The list
+list every Roost window with its project, branch, state and task, then click
+one to jump to it. Right-click jumps straight to the window that needs you. The list
 also has **Close all windows** (click twice) and **Reopen N closed windows**;
 after a close-all the widget shows ↺ and the count until you reopen.
 

@@ -663,6 +663,31 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             return best;
         }
 
+        /// What the agent behind `agentAttention` is working on, from its
+        /// title (`detect.titleTask`), or "" when it doesn't say. Of the
+        /// Agent panes in the most urgent state, the first that names a task,
+        /// so the task and the state describe the same agent. `titleOf` gives
+        /// a pane's current title; the task borrows from it.
+        pub fn agentTask(
+            self: *const Self,
+            ctx: anytype,
+            comptime titleOf: fn (@TypeOf(ctx), *Leaf) []const u8,
+        ) []const u8 {
+            var best: detect.State = .unknown;
+            var task: []const u8 = "";
+            var it = self.leaves();
+            while (it.next()) |n| {
+                const l = &n.leaf;
+                if (l.role != .agent) continue;
+                const rank = l.agent.state.attention();
+                if (rank < best.attention()) continue;
+                if (rank == best.attention() and task.len > 0) continue;
+                best = l.agent.state;
+                task = detect.titleTask(l.manifest, titleOf(ctx, l)) orelse "";
+            }
+            return task;
+        }
+
         // --- Direction --------------------------------------------------
 
         /// Where `target` sits in the window, from each split's share as
@@ -1099,6 +1124,41 @@ test "hook events land on the Agent pane they name" {
     // No pane id: the first Agent pane.
     try testing.expectEqual(a1, t.agentFor(null).?);
     try testing.expectEqual(detect.State.blocked, t.agentAttention());
+}
+
+test "the task shown is the most urgent agent's" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    const a1 = try f.leaf(.agent, "");
+    const a2 = try f.leaf(.agent, "");
+    const a3 = try f.leaf(.agent, "");
+    const shell = try f.leaf(.shell, "");
+    var t = T.init(try f.split(.horizontal, try f.split(.vertical, a1, a2, 0.5), try f.split(.vertical, a3, shell, 0.5), 0.5));
+    defer freeTree(testing.allocator, t.root);
+    for ([_]*T.Node{ a1, a2, a3 }) |a| a.leaf.manifest = &detect.claude;
+
+    const Titles = struct {
+        by_id: []const []const u8,
+        fn of(self: @This(), l: *T.Leaf) []const u8 {
+            return self.by_id[l.id];
+        }
+    };
+    const titles: Titles = .{ .by_id = &.{ "", "\u{25D0} Fix login redirect", "\u{2733} Claude Code", "\u{2733} Add tests", "\u{2733} a shell" } };
+
+    // Nothing reported yet: every pane ties, so the first that names a task.
+    try testing.expectEqualStrings("Fix login redirect", t.agentTask(titles, Titles.of));
+    // The pane that needs you wins, even though another names a task first.
+    a1.leaf.agent.state = .working;
+    a2.leaf.agent.state = .blocked;
+    a3.leaf.agent.state = .blocked;
+    try testing.expectEqualStrings("Add tests", t.agentTask(titles, Titles.of));
+    // When the urgent pane names none, the window shows none.
+    a3.leaf.agent.state = .idle;
+    try testing.expectEqualStrings("", t.agentTask(titles, Titles.of));
+    a2.leaf.agent.state = .idle;
+    try testing.expectEqualStrings("Fix login redirect", t.agentTask(titles, Titles.of));
+    // An agent whose title doesn't name tasks.
+    a1.leaf.manifest = &detect.codex;
+    try testing.expectEqualStrings("", t.agentTask(titles, Titles.of));
 }
 
 test "Agent sessions: change flag, list in tree order" {

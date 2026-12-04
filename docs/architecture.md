@@ -301,13 +301,23 @@ The same socket answers requests (`core/control.zig`). A client sends one
 line: a request word, then for some requests a JSON object with the argument.
 The window replies with one line of JSON and closes.
 
-- **`status`** returns the window's pid, project, branch and most urgent agent
-  state. `roost status --all` finds every window by its
+- **`status`** returns the window's pid, project, branch, most urgent agent
+  state and that agent's task. `roost status --all` finds every window by its
   `roost-<pid>.sock` file and asks each one; `--watch` asks again every
   second and prints only when something changed, so a bar runs one process
   instead of one per poll.
 - **The branch comes from `.git/HEAD`,** not from running git. Requests are
   answered on the main loop, and a bar asks every second.
+- **The task comes from the terminal title.** Claude Code names its task
+  there after a status mark: "◐ Fix login redirect" while working, and
+  "✳ Fix login redirect" while it asks and once it's done
+  (`agent_detect.titleTask`). Before the first prompt it shows "✳ Claude
+  Code", and before Claude sets a title the pane shows the shell's, so a
+  title without a mark, or Claude's own name, is no task. Only manifests that
+  set `title_names_task` are read: other agents put their directory or a
+  status word there. With several Agent panes, the task is from the first
+  pane in the most urgent state that names one (`PaneTree.agentTask`), so it
+  matches `state`. Older clients skip the field; older windows leave it out.
 - **The reply is written asynchronously,** like the read, so a client that
   asks and never reads can't stall the window.
 - **Request words never collide with hook events.** An older Roost reads a

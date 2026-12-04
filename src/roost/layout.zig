@@ -232,6 +232,12 @@ pub const Workspace = struct {
         return self.t.agentAttention();
     }
 
+    /// What that agent is working on, copied into `buf`. See
+    /// `Tree.agentTask`.
+    pub fn agentTask(self: *Workspace, buf: []u8) []const u8 {
+        return self.t.agentTask(buf);
+    }
+
     /// Route wired-action output into the first pane of `role` (agent/shell →
     /// terminal injection; scratchpad → append). An Agent pane holds it until
     /// its agent is free, in place of any text waiting from the same

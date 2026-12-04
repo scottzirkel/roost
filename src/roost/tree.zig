@@ -1189,6 +1189,23 @@ pub const Tree = struct {
         return self.panes.agentAttention();
     }
 
+    /// What the agent behind `agentAttention` says it's working on, copied
+    /// into `buf` (cut short to fit), or "" when it doesn't say. See
+    /// `Panes.agentTask`.
+    pub fn agentTask(self: *Tree, buf: []u8) []const u8 {
+        const task = detect.clipText(self.panes.agentTask({}, leafTitle), buf.len);
+        @memcpy(buf[0..task.len], task);
+        return buf[0..task.len];
+    }
+
+    /// A terminal pane's title, borrowed from its surface, or "" for none.
+    fn leafTitle(_: void, leaf: *Leaf) []const u8 {
+        return switch (leaf.view.pane) {
+            .terminal => |*t| t.title() orelse "",
+            .scratchpad => "",
+        };
+    }
+
     /// The first Scratchpad pane (tree order), which `roost scratch` reads
     /// and appends to, the way capture does. Null when the window has none.
     pub fn scratchpad(self: *Tree) ?*ScratchpadPane {

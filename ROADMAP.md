@@ -8,16 +8,11 @@ Last updated 2026-12-04.
 ## Now: ideas from Solo
 
 [Solo](https://soloterm.com) is a desktop app that runs coding agents next to
-a project's dev servers. These ideas from it fit Roost's aim of wiring tools
+a project's dev servers. This idea from it fits Roost's aim of wiring tools
 into the agent. Each new `roost` command gets a line in the agent's note
 (`agent_note` in `src/roost/core/control.zig`), and its message format goes in
 `src/roost/core/`, so the Mac app can reuse it.
 
-- **Show what each agent is working on.** Claude Code names the task in its
-  terminal title, such as "✳ Fix login redirect". Add that title to
-  `roost status` and the bar widget's list, so you can tell several windows
-  apart without opening each. Solo asks a model for a summary instead; the
-  title costs nothing.
 - **Suggest actions from the project's scripts.** When a project has no
   `actions.json`, list the scripts in its `composer.json`, `package.json`,
   `Makefile` or `justfile` in the action menu, ready to run or save.

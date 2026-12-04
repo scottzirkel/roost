@@ -379,7 +379,8 @@ pub const Server = struct {
         switch (req) {
             .status => {
                 var branch_buf: [256]u8 = undefined;
-                try self.statusReply(&branch_buf).write(w);
+                var task_buf: [256]u8 = undefined;
+                try self.statusReply(&branch_buf, &task_buf).write(w);
             },
             .scratch_read => {
                 const pad = self.workspace.scratchpad() orelse return no_pad.write(w);
@@ -414,8 +415,9 @@ pub const Server = struct {
         }
     }
 
-    /// This window's answer to `status`. The branch lives in `branch_buf`.
-    fn statusReply(self: *Server, branch_buf: []u8) control.Status {
+    /// This window's answer to `status`. The branch lives in `branch_buf`,
+    /// the task in `task_buf`.
+    fn statusReply(self: *Server, branch_buf: []u8, task_buf: []u8) control.Status {
         const proj = self.project;
         return .{
             .pid = std.os.linux.getpid(),
@@ -429,6 +431,7 @@ pub const Server = struct {
                 .idle => .idle,
                 .unknown => .unknown,
             },
+            .task = self.workspace.agentTask(task_buf),
         };
     }
 

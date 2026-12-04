@@ -5,9 +5,10 @@ import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
 
-// Roost on the Omarchy bar: every Roost window's agent state, and a click to
-// jump to one. Left click lists the windows; right click jumps to the one that
-// wants you most. The list also closes every window at once and reopens them
+// Roost on the Omarchy bar: every Roost window's agent state and what its
+// agent is working on, and a click to jump to one. Left click lists the
+// windows; right click jumps to the one that wants you most. The list also
+// closes every window at once and reopens them
 // (`roost close --all`, `roost reopen`), so the widget stays on the bar while
 // there are closed windows to bring back.
 //
@@ -19,7 +20,9 @@ BarWidget {
   id: root
   moduleName: "dev.scottzirkel.roost"
 
-  // [{ pid, project, name, branch, state }], sorted by name, from `roost`.
+  // [{ pid, project, name, branch, state, task }], sorted by name, from
+  // `roost`. `task` is the agent's own name for its work, or "" (or missing,
+  // from an older build) when it hasn't named one.
   property var windows: []
   // How many windows `roost close --all` saved for `roost reopen`.
   property int closed: 0
@@ -44,8 +47,8 @@ BarWidget {
     var lines = []
     for (var i = 0; i < windows.length; i++) {
       var w = windows[i]
-      var words = stateWords(w.state)
-      lines.push(title(w) + (w.branch ? " · " + w.branch : "") + (words ? " — " + words : ""))
+      var said = [stateWords(w.state), w.task || ""].filter(function(s) { return s !== "" }).join(": ")
+      lines.push(title(w) + (w.branch ? " · " + w.branch : "") + (said ? " — " + said : ""))
     }
     if (closed > 0) lines.push(closed + " closed " + (closed === 1 ? "window" : "windows") + " to reopen")
     return lines.join("\n")
@@ -239,6 +242,17 @@ BarWidget {
                 font.bold: true
                 elide: Text.ElideRight
                 width: parent.width
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: row.modelData.task || ""
+                color: row.fg
+                font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+                width: parent.width
+                visible: text !== ""
               }
 
               Text {

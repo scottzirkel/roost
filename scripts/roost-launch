@@ -33,7 +33,7 @@ case "${1-}" in
   -h|--help|help)
     cat <<'USAGE'
 usage: roost                 open a Roost window for the current folder
-       roost status ...      show a window's project, branch and agent state
+       roost status ...      show a window's project, branch, agent state and task
        roost scratch ...     read or change this window's Scratchpad
        roost output ...      print the end of a pane or an action's output
        roost run ...         list or run this window's wired actions

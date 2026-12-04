@@ -115,6 +115,10 @@ pub const Manifest = struct {
     /// Other command names that select this manifest.
     aliases: []const []const u8 = &.{},
     rules: []const Rule,
+    /// The title names the agent's task once its status mark is gone
+    /// (`titleTask`). Claude Code's does. Other agents put their directory or
+    /// a status word there, which says nothing new.
+    title_names_task: bool = false,
 };
 
 /// What the caller scraped out of the pane this frame.
@@ -305,6 +309,62 @@ pub fn classify(manifest: *const Manifest, in: Input) Verdict {
     return .{ .state = rule.state, .rule = rule.id };
 }
 
+// -- The task in the title ---------------------------------------------------
+
+/// What an agent shows in its title before it has a task.
+const no_task_titles = [_][]const u8{"Claude Code"};
+
+/// What the agent says it's working on, from its terminal title, or null when
+/// its manifest doesn't name tasks there or the title names none. Borrows from
+/// `title`.
+///
+/// VERIFIED on Claude Code 2.1.336 (2026-12-04): "✳ Claude Code" before the
+/// first prompt, "◐ <task>" / "◑ <task>" while working, and "✳ <task>" both
+/// while it asks for permission and after it's done. The mark says the state,
+/// which the rules above read, and the rest says the task. A title without a
+/// mark isn't Claude's: until Claude sets one, the pane's title is the
+/// shell's, such as "/bin/sh".
+pub fn titleTask(manifest: *const Manifest, title: []const u8) ?[]const u8 {
+    if (!manifest.title_names_task) return null;
+    const task = trim(afterStatusMark(trim(title)) orelse return null);
+    if (task.len == 0 or !isPlainText(task)) return null;
+    for (no_task_titles) |t| if (std.ascii.eqlIgnoreCase(task, t)) return null;
+    return task;
+}
+
+/// What follows the status mark that starts `title`: one symbol, then a space
+/// or nothing. Null when it doesn't start with one. Claude has changed its
+/// marks before (Braille, then ◐◑), so any symbol in U+2000–U+2BFF counts, and
+/// `·`.
+fn afterStatusMark(title: []const u8) ?[]const u8 {
+    if (title.len == 0) return null;
+    const len = std.unicode.utf8ByteSequenceLength(title[0]) catch return null;
+    if (title.len < len or (title.len > len and title[len] != ' ')) return null;
+    const cp = std.unicode.utf8Decode(title[0..len]) catch return null;
+    const mark = cp == 0xB7 or (cp >= 0x2000 and cp <= 0x2BFF);
+    return if (mark) title[len..] else null;
+}
+
+/// Valid UTF-8 with no control characters, so it prints in a terminal without
+/// moving the cursor or starting an escape sequence.
+fn isPlainText(s: []const u8) bool {
+    const view = std.unicode.Utf8View.init(s) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or (cp >= 0x7F and cp < 0xA0)) return false;
+    }
+    return true;
+}
+
+/// The longest start of `s` that fits in `max` bytes without splitting a
+/// character. `s` must be valid UTF-8.
+pub fn clipText(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var end = max;
+    while (end > 0 and s[end] & 0xC0 == 0x80) end -= 1;
+    return s[0..end];
+}
+
 // -- Lifecycle tracking ------------------------------------------------------
 
 /// Turns per-frame classifications into a lifecycle, per pane.
@@ -407,6 +467,7 @@ pub const Tracker = struct {
 pub const claude: Manifest = .{
     .id = "claude",
     .aliases = &.{ "claude-code", "claude.exe" },
+    .title_names_task = true,
     .rules = &.{
         // A transcript pager / help overlay covers the real footer. Hold
         // rather than misread the absence of a prompt as idle. UNVERIFIED.
@@ -1131,6 +1192,44 @@ test "generic fallback never fabricates idle" {
     try std.testing.expectEqual(State.working, t.state);
     try std.testing.expect(!t.observe(&generic, .{ .screen = "quiet", .title = "quiet" }));
     try std.testing.expectEqual(State.working, t.state); // held, not "done"
+}
+
+test "titleTask: the task Claude names, without its status mark" {
+    const cases = .{
+        // Captured from Claude Code 2.1.336: working, then asking or done.
+        .{ "\u{25D0} Touch probe.txt command", "Touch probe.txt command" },
+        .{ "\u{25D1} Touch probe.txt command", "Touch probe.txt command" },
+        .{ "\u{2733} Touch probe.txt command", "Touch probe.txt command" },
+        // The Braille spinner Claude used before.
+        .{ "\u{2802} Calculate basic arithmetic", "Calculate basic arithmetic" },
+        .{ "  \u{2733}  Fix login redirect  ", "Fix login redirect" },
+        .{ "\u{2733} R\u{00E9}parer la connexion", "R\u{00E9}parer la connexion" },
+    };
+    inline for (cases) |c| try std.testing.expectEqualStrings(c[1], titleTask(&claude, c[0]).?);
+
+    // Not a task: Claude's own name, before the first prompt, and nothing.
+    inline for (.{ "Claude Code", "\u{2733} Claude Code", "\u{25D0} claude code", "\u{2733} ", "", "   " }) |t| {
+        try std.testing.expectEqual(@as(?[]const u8, null), titleTask(&claude, t));
+    }
+    // No mark: the shell's title before Claude sets its own, or anyone else's.
+    inline for (.{ "/bin/sh", "Fix login redirect", "\u{2733}Fix", "\u{00E9}t\u{00E9} work" }) |t| {
+        try std.testing.expectEqual(@as(?[]const u8, null), titleTask(&claude, t));
+    }
+    // Control characters or bad UTF-8 never reach a terminal.
+    try std.testing.expectEqual(@as(?[]const u8, null), titleTask(&claude, "\u{2733} Fix \x1b[31mred"));
+    try std.testing.expectEqual(@as(?[]const u8, null), titleTask(&claude, "\u{2733} Fix \u{009B}1m"));
+    try std.testing.expectEqual(@as(?[]const u8, null), titleTask(&claude, "\u{2733} Fix \xff"));
+    // Other agents put a directory or a status word in the title.
+    try std.testing.expectEqual(@as(?[]const u8, null), titleTask(&codex, "\u{2826} roost"));
+    try std.testing.expectEqual(@as(?[]const u8, null), titleTask(&generic, "Fix login redirect"));
+}
+
+test "clipText: never splits a character" {
+    try std.testing.expectEqualStrings("abc", clipText("abc", 10));
+    try std.testing.expectEqualStrings("ab", clipText("abc", 2));
+    // "é" is two bytes; three bytes would cut the second one.
+    try std.testing.expectEqualStrings("\u{00E9}", clipText("\u{00E9}\u{00E9}", 3));
+    try std.testing.expectEqualStrings("", clipText("\u{2733}", 2));
 }
 
 test "attention ranking orders the rollup" {

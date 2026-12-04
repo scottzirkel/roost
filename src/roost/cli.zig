@@ -129,7 +129,7 @@ const reopen_usage =
 const usage =
     \\usage: roost status [--all] [--json] [--watch]
     \\
-    \\Shows a Roost window's project, branch and agent state.
+    \\Shows a Roost window's project, branch, agent state and task.
     \\
     \\  --all    every running window, not just the one this pane is in
     \\  --json   one line of JSON instead of text
@@ -1098,7 +1098,8 @@ fn writeTexts(out: *std.Io.Writer, windows: []const control.Status) std.Io.Write
     for (windows) |w| try writeText(out, w);
 }
 
-/// One window as a line of text, with the same glyphs as the window title.
+/// One window as a line of text, with the same glyphs as the window title,
+/// and its agent's task after the state.
 fn writeText(out: *std.Io.Writer, w: control.Status) std.Io.Writer.Error!void {
     if (w.name.len == 0) {
         return out.print("  Roost window {d}: no status. If it's an older build, reload it.\n", .{w.pid});
@@ -1111,13 +1112,17 @@ fn writeText(out: *std.Io.Writer, w: control.Status) std.Io.Writer.Error!void {
     };
     try out.print("{s} {s}", .{ glyph, w.name });
     if (w.branch.len > 0) try out.print(" · {s}", .{w.branch});
-    switch (w.state) {
-        .needs_input => try out.writeAll(" — needs you"),
-        .done => try out.writeAll(" — done"),
-        .working => try out.writeAll(" — working"),
-        .idle => try out.writeAll(" — idle"),
-        .unknown => {},
-    }
+    const words: []const u8 = switch (w.state) {
+        .needs_input => "needs you",
+        .done => "done",
+        .working => "working",
+        .idle => "idle",
+        .unknown => "",
+    };
+    if (words.len > 0 and w.task.len > 0)
+        try out.print(" — {s}: {s}", .{ words, w.task })
+    else if (words.len > 0 or w.task.len > 0)
+        try out.print(" — {s}{s}", .{ words, w.task });
     try out.writeByte('\n');
 }
 
@@ -1141,19 +1146,21 @@ test "options: flags, help, and mistakes" {
     try testing.expect(!isCommand("--class=dev.scottzirkel.Roost"));
 }
 
-test "text: glyphs, branches, and a window that didn't say" {
+test "text: glyphs, branches, tasks, and a window that didn't say" {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeTexts(&w, &.{
-        .{ .pid = 1, .name = "roost", .branch = "main", .state = .needs_input },
+        .{ .pid = 1, .name = "roost", .branch = "main", .state = .needs_input, .task = "Fix login redirect" },
         .{ .pid = 2, .name = "notes", .state = .idle },
         .{ .pid = 3, .name = "app", .branch = "fix", .state = .unknown },
+        .{ .pid = 5, .name = "site", .state = .unknown, .task = "Add tests" },
         .{ .pid = 4 },
     });
     try testing.expectEqualStrings(
-        \\🔔 roost · main — needs you
+        \\🔔 roost · main — needs you: Fix login redirect
         \\  notes — idle
         \\  app · fix
+        \\  site — Add tests
         \\  Roost window 4: no status. If it's an older build, reload it.
         \\
     , w.buffered());
@@ -1221,7 +1228,7 @@ test "collect: windows that answer, an older one, and dead sockets" {
     try tmp.dir.writeFile(.{ .sub_path = "roost-55.sock.txt", .data = "" });
 
     const threads = [_]std.Thread{
-        try .spawn(.{}, fakeWindow, .{ zed, "status\n", "{\"pid\":11,\"project\":\"/z/zed\",\"name\":\"zed\",\"branch\":\"main\",\"state\":\"working\"}\n" }),
+        try .spawn(.{}, fakeWindow, .{ zed, "status\n", "{\"pid\":11,\"project\":\"/z/zed\",\"name\":\"zed\",\"branch\":\"main\",\"state\":\"working\",\"task\":\"Fix login redirect\"}\n" }),
         try .spawn(.{}, fakeWindow, .{ app, "status\n", "{\"pid\":22,\"project\":\"/a/App\",\"name\":\"App\",\"branch\":\"\",\"state\":\"needs-input\"}\n" }),
         try .spawn(.{}, fakeWindow, .{ old, "status\n", "" }),
     };
@@ -1233,6 +1240,8 @@ test "collect: windows that answer, an older one, and dead sockets" {
     try testing.expectEqual(control.State.needs_input, windows[0].state);
     try testing.expectEqualStrings("zed", windows[1].name);
     try testing.expectEqualStrings("main", windows[1].branch);
+    try testing.expectEqualStrings("Fix login redirect", windows[1].task);
+    try testing.expectEqualStrings("", windows[0].task);
     try testing.expectEqual(@as(i32, 33), windows[2].pid);
     try testing.expectEqual(control.State.unknown, windows[2].state);
 
@@ -1240,7 +1249,7 @@ test "collect: windows that answer, an older one, and dead sockets" {
     var w: std.Io.Writer = .fixed(&buf);
     try writeJson(&w, windows[2..], 0);
     try testing.expectEqualStrings(
-        \\{"windows":[{"pid":33,"project":"","name":"","branch":"","state":"unknown"}]}
+        \\{"windows":[{"pid":33,"project":"","name":"","branch":"","state":"unknown","task":""}]}
         \\
     , w.buffered());
     var w2: std.Io.Writer = .fixed(&buf);
