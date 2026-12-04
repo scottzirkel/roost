@@ -215,8 +215,14 @@ roost reopen           # a window for each, resuming each conversation
 `roost close --all` saves each window's layout and conversations, and the
 list of projects, which survives a reboot. On Hyprland it notes each window's
 workspace too, and `roost reopen` puts each window back there without taking
-focus. `roost reopen` skips projects that already have a window. Add `--yes` to close without asking, for a script or a
-keybinding.
+focus. `roost reopen` skips projects that already have a window. Add `--yes`
+to close without asking, for a script or a keybinding.
+
+Run in a Roost pane, `roost close --all` closes that pane's window too, which
+ends its shell. So `roost close --all && roost reopen` never gets to the
+reopen: bring the windows back from the launcher or the bar instead. To move
+every window to a new build, use `roost reload --all` (below), which also
+works from inside a window.
 
 ### Reloading every window after an update
 

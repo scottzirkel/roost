@@ -618,7 +618,14 @@ fn closeAll(
     }
 
     const total = closed + @intFromBool(own != null);
-    out.print("Closing {d} Roost window{s}. Bring {s} back with roost reopen.\n", .{ total, if (total == 1) "" else "s", if (total == 1) "it" else "them" }) catch {};
+    const them = if (total == 1) "it" else "them";
+    out.print("Closing {d} Roost window{s}.", .{ total, if (total == 1) "" else "s" }) catch {};
+    // Our own window goes too, and with it this shell, so a command chained
+    // after this one never runs.
+    if (own != null)
+        out.print(" This one closes last, so bring {s} back by opening Roost from your launcher, or with roost reopen in another terminal.\n", .{them}) catch {}
+    else
+        out.print(" Bring {s} back with roost reopen.\n", .{them}) catch {};
     for (stuck.items) |w| {
         if (w.name.len > 0)
             err.print("roost close: {s} (window {d}) didn't close. If it's an older Roost build, reload it first, or close it by hand.\n", .{ w.name, w.pid }) catch {}
@@ -1548,6 +1555,8 @@ test "close --all: asks, saves the projects, and closes the caller's window last
     try testing.expectEqual(@as(u8, 0), closeAll(a, &.{"--all"}, dir, own, file, &tty, &out, &err, alwaysGone, fakeWhere));
     try testing.expect(std.mem.indexOf(u8, out.buffered(), "Close these windows?") != null);
     try testing.expect(std.mem.indexOf(u8, out.buffered(), "Closing 2 Roost windows.") != null);
+    // The caller's own window closes too, ending its shell, so reopen from elsewhere.
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), "opening Roost from your launcher") != null);
     try testing.expectEqualStrings("", err.buffered());
     const saved = try std.fs.cwd().readFileAlloc(a, file, 4096);
     try testing.expectEqualStrings("{\"windows\":[{\"project\":\"/p/app\",\"workspace\":\"3\"},{\"project\":\"/p/zed\",\"workspace\":\"\"}]}\n", saved);
