@@ -83,6 +83,7 @@ touching layout or app code.
 | `src/roost/scratchpad_pane.zig` | The Markdown scratchpad: live styling, autosave, and a GIO watch on its file for outside changes. |
 | `src/roost/ipc.zig` | The socket (hook messages and requests) and desktop notifications. |
 | `src/roost/files_pane.zig` | The Files pane's yazi command: the project's `files-dir` and `files-sort`, and the yazi config built for a sort. |
+| `src/roost/shell_env.zig` | Running your login shell once per window, off the main loop, to read its environment. |
 | `src/roost/services.zig` | Services: starting, watching and stopping them, picking them up after a reload, and the header's Services menu. |
 | `src/roost/editor_remote.zig` | `roost open`: moves the Editor pane's Neovim through `nvim --server`. |
 | `src/roost/config.zig` | `~/.config/roost/config`, a `key = value` file. |
@@ -102,6 +103,7 @@ touching layout or app code.
 | `src/roost/core/services.zig` | Services' approvals, log paths, restart backoff, and what a reload hands over. |
 | `src/roost/core/held_text.zig` | Output waiting for an Agent pane's agent to be free: the queue, its limit, and when to paste and press Enter. |
 | `src/roost/core/reload_wait.zig` | When a window asked to reload by `roost reload` may go ahead, and what it's waiting for, in words. |
+| `src/roost/core/shell_env.zig` | Your login shell's environment, as services and actions get it: the script the shell runs, and reading its output. |
 | `src/roost/core/resume.zig` | Starting an Agent pane with its saved conversation (resume, or ask first), and the list `roost close --all` saves. |
 | `src/roost/core/nvim.zig` | The Editor pane's Neovim: its listen address and the expression that opens a file at a line. |
 | `src/roost/core/git_head.zig` | Reads the checked-out branch from `.git/HEAD`, without running git. |
@@ -469,6 +471,16 @@ Services are wired actions with `"service": true` that keep running
   the mask before exec. Ghostty ignores SIGPIPE, and an ignored signal stays
   ignored through exec, where a shell can't even trap it. The service leads
   its own process group, so a signal reaches everything it started.
+- **Environment.** Services and actions run with your login shell's
+  environment, not the window's (`shell_env.zig`, parsing in
+  `core/shell_env.zig`). At startup, after the IPC server exports
+  `ROOST_SOCK`, a thread runs `$SHELL -l -i -c` with a script that prints a
+  marker and then `env -0`, in its own session (`setsid`), so an
+  interactive shell never meets the window's controlling terminal. Text
+  that startup files print before the marker is ignored. `startReady` waits
+  for it; past 5 s the thread kills the shell's group, and services and
+  actions keep the window's environment, with a line in each service's log.
+  It isn't cached on disk, since it can hold secrets.
 - **Watching.** A thread per service blocks in `waitpid` and posts the end to
   the main loop. A service that ends on its own restarts after a backoff
   (1 s doubling to 60 s, back to 1 s after a run of a minute or more).

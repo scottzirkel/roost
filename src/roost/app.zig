@@ -46,6 +46,7 @@ const held_text = @import("core/held_text.zig");
 const reload_wait = @import("core/reload_wait.zig");
 const editor_remote = @import("editor_remote.zig");
 const services = @import("services.zig");
+const shell_env = @import("shell_env.zig");
 const build_info = @import("build_info.zig");
 
 const log = std.log.scoped(.roost);
@@ -546,6 +547,9 @@ pub fn run() !void {
     registerBundledIcons(window);
     // Load the wired actions for this project BEFORE the header bar, which builds
     // the per-action buttons from them.
+    // Your login shell's environment, for services and actions. After the
+    // IPC server exports ROOST_SOCK, so they inherit it.
+    shell_env.start(services.shellEnvDone);
     services.init(gapp.as(gio.Application));
     loadActions(&app_ctx);
     installHeaderBar(&app_ctx);
@@ -2638,6 +2642,8 @@ fn actionWorker(ar: *ActionRun) void {
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Pipe;
     child.cwd = ar.cwd;
+    // Your shell's environment, once the window has read it (`shell_env`).
+    if (shell_env.envMap()) |m| child.env_map = m;
     // Own process group (pgid = child pid) so Stop can signal the whole tree —
     // the shell AND any commands it spawned — with one kill(-pid).
     child.pgid = 0;

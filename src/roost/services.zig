@@ -30,6 +30,7 @@ const gtk = @import("gtk");
 const actions = @import("actions.zig");
 const ipc = @import("ipc.zig");
 const core = @import("core/services.zig");
+const shell_env = @import("shell_env.zig");
 
 const log = std.log.scoped(.roost_services);
 const ca = std.heap.c_allocator;
@@ -274,8 +275,14 @@ pub fn adoptFromEnv() void {
 
 /// Start every service that may start and isn't running, unless a copy is
 /// already running: one a crashed window left, which this window takes
-/// over, or one another window runs.
+/// over, or one another window runs. While the window is still reading your
+/// shell's environment, this waits for it (`shellEnvDone`), so a service
+/// finds the commands your shell's PATH adds.
 pub fn startReady() void {
+    if (shell_env.current() == .pending) {
+        start_after_env = true;
+        return;
+    }
     for (list.items) |svc| {
         if (svc.retired or svc.held or svc.state != .stopped or !std.mem.eql(u8, svc.project, current_project)) continue;
         if (takeOverLeftover(svc)) continue;
@@ -421,6 +428,16 @@ fn start(svc: *Service, fresh: bool) void {
     refresh();
 }
 
+/// `startReady` was called before the shell's environment was read.
+var start_after_env = false;
+
+/// The window has your shell's environment, or gave up on it.
+pub fn shellEnvDone() void {
+    if (!start_after_env) return;
+    start_after_env = false;
+    startReady();
+}
+
 fn spawn(svc: *Service, fresh: bool) !void {
     const path_z = try ca.dupeZ(u8, svc.log_path);
     defer ca.free(path_z);
@@ -438,6 +455,8 @@ fn spawn(svc: *Service, fresh: bool) !void {
     else
         std.fmt.bufPrint(&head_buf, "--- roost: restarted after {s}: {s} ---\n", .{ svc.lastEnd(), svc.command })) catch "";
     _ = posix.write(fd, head) catch {};
+    if (shell_env.current() == .failed)
+        _ = posix.write(fd, "--- roost: couldn't read your shell's environment, so this runs with the window's PATH ---\n") catch {};
     const null_fd = try posix.openZ("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     defer posix.close(null_fd);
 
@@ -449,6 +468,8 @@ fn spawn(svc: *Service, fresh: bool) !void {
     const cwd_z = try ca.dupeZ(u8, cwd_src);
     defer ca.free(cwd_z);
     const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z.ptr };
+    // Your shell's environment when the window has it (`shell_env`).
+    const envp: [*:null]const ?[*:0]const u8 = shell_env.environ() orelse @ptrCast(std.c.environ);
 
     const pid = try posix.fork();
     if (pid == 0) {
@@ -468,7 +489,7 @@ fn spawn(svc: *Service, fresh: bool) !void {
         _ = linux.dup2(fd, 1);
         _ = linux.dup2(fd, 2);
         _ = linux.chdir(cwd_z.ptr);
-        _ = linux.execve("/bin/sh", &argv, @ptrCast(std.c.environ));
+        _ = linux.execve("/bin/sh", &argv, envp);
         linux.exit(127);
     }
     // Both sides set the group, so a signal sent right away still reaches it.

@@ -452,9 +452,12 @@ A service is an action that keeps running, such as a dev server. Add
   it to the first.
 - **Its output goes to a log** under `~/.local/state/roost/services/`, so the
   agent can read it with `roost output "Comfy Router"`.
-- **It runs with the window's environment,** not your shell's startup files.
-  A command your shell finds through a folder it adds to PATH, such as
-  `~/bin`, needs its full path: `/home/you/bin/comfy-router`.
+- **It runs with your shell's environment.** Each window starts your login
+  shell once, without a terminal, and asks it for its environment, so a
+  service or an action finds what your startup files add to PATH, such as
+  `~/bin` or mise's tools. If your shell takes over 5 seconds to start, the
+  window uses its own environment instead, and the service's log says so.
+  The environment stays in memory; nothing is written to disk.
 
 ## Configuration
 
@@ -490,9 +493,9 @@ More in [docs/architecture.md](docs/architecture.md).
 
 ## Status
 
-Roost is **early but usable**, and in daily use. What's next — holding text
-for a busy agent, long-running services, and a native macOS version — is in
-[ROADMAP.md](ROADMAP.md).
+Roost is **early but usable**, and in daily use. What's next — commands the
+agent can run in the Shell pane, pop-up panes, and a native macOS version — is
+in [ROADMAP.md](ROADMAP.md).
 
 ## Contributing
 
