@@ -14,7 +14,7 @@
 //! `[mgr]` table. The pane runs yazi with `YAZI_CONFIG_HOME` pointing there,
 //! so yazi elsewhere keeps your own sort.
 //!
-//! Std only, so it's unit-tested standalone.
+//! Plain std, so a Mac Roost can use it too.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -188,8 +188,63 @@ pub fn startDir(arena: Allocator, project: []const u8, dir: []const u8) []const 
     return path;
 }
 
+/// The environment `paneCommand` reads, passed in so it stays testable.
+pub const Env = struct {
+    /// `$XDG_STATE_HOME`, `$HOME`, `$YAZI_CONFIG_HOME` and `$XDG_CONFIG_HOME`.
+    state_home: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+    yazi_config_home: ?[]const u8 = null,
+    config_home: ?[]const u8 = null,
+
+    /// This process's environment.
+    pub fn fromProcess() Env {
+        return .{
+            .state_home = std.posix.getenv("XDG_STATE_HOME"),
+            .home = std.posix.getenv("HOME"),
+            .yazi_config_home = std.posix.getenv("YAZI_CONFIG_HOME"),
+            .config_home = std.posix.getenv("XDG_CONFIG_HOME"),
+        };
+    }
+};
+
+/// The Files pane's shell command: yazi (`program`) at `project`'s
+/// `files-dir`, sorted by its `files-sort`, read from its `.roost/config`.
+/// A sort builds a config folder under `$XDG_STATE_HOME/roost/yazi/<hash of
+/// the project>`, else under `~/.local/state`. Anything that fails falls
+/// back to less: the project folder, or yazi's own sort.
+pub fn paneCommand(arena: Allocator, program: [:0]const u8, project: []const u8, env: Env) [:0]const u8 {
+    if (project.len == 0) return program;
+    const cfg_path = std.fs.path.join(arena, &.{ project, ".roost", "config" }) catch return program;
+    const text = std.fs.cwd().readFileAlloc(arena, cfg_path, 64 * 1024) catch "";
+    const settings = Settings.parse(text);
+    const dir = startDir(arena, project, settings.dir);
+    var config_home: []const u8 = "";
+    if (settings.sort != .name) built: {
+        const out = sortConfigDir(arena, project, env) orelse break :built;
+        const user = userConfigDir(arena, env.yazi_config_home, env.config_home, env.home) orelse "";
+        buildConfig(arena, user, out, settings.sort) catch |e| {
+            log.warn("couldn't build the yazi config in {s}: {}", .{ out, e });
+            break :built;
+        };
+        config_home = out;
+    }
+    return command(arena, program, dir, config_home) catch program;
+}
+
+/// Where the config folder for `project`'s sort goes, or null when there's
+/// no state folder to put it in.
+fn sortConfigDir(arena: Allocator, project: []const u8, env: Env) ?[]const u8 {
+    const base = if (env.state_home != null and env.state_home.?.len > 0)
+        env.state_home.?
+    else
+        std.fs.path.join(arena, &.{ env.home orelse return null, ".local", "state" }) catch return null;
+    var hash_buf: [16]u8 = undefined;
+    const hash = std.fmt.bufPrint(&hash_buf, "{x:0>16}", .{std.hash.Wyhash.hash(0, project)}) catch return null;
+    return std.fs.path.join(arena, &.{ base, "roost", "yazi", hash }) catch null;
+}
+
 // ---------------------------------------------------------------------------
-// Tests (run with `zig test src/roost/files_pane.zig`)
+// Tests (run with `zig test src/roost/core/files_pane.zig`)
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -295,4 +350,32 @@ test "startDir: inside the project, absolute, or nothing when missing" {
     try testing.expectEqualStrings(want, startDir(a, "/elsewhere", want));
     try testing.expectEqualStrings("", startDir(a, root, "missing"));
     try testing.expectEqualStrings("", startDir(a, root, ""));
+}
+
+test "paneCommand: the project's folder and sort, or plain yazi" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.makePath("proj/.roost");
+    try tmp.dir.makePath("proj/out");
+    try tmp.dir.writeFile(.{ .sub_path = "proj/.roost/config", .data = "files-dir = out\nfiles-sort = newest\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmp.dir.realpath(".", &buf);
+    const project = try std.fs.path.join(a, &.{ root, "proj" });
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+
+    const cmd = paneCommand(a, "yazi", project, .{ .state_home = state, .yazi_config_home = "/nonexistent/yazi" });
+    try testing.expect(std.mem.startsWith(u8, cmd, "YAZI_CONFIG_HOME='"));
+    try testing.expect(std.mem.indexOf(u8, cmd, try std.fs.path.join(a, &.{ state, "roost", "yazi" })) != null);
+    try testing.expect(std.mem.endsWith(u8, cmd, try std.fmt.allocPrint(a, " yazi '{s}/out'", .{project})));
+
+    // No state folder: the folder, but yazi's own sort.
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(a, "yazi '{s}/out'", .{project}),
+        paneCommand(a, "yazi", project, .{}),
+    );
+    // No project: plain yazi.
+    try testing.expectEqualStrings("yazi", paneCommand(a, "yazi", "", .{ .state_home = state }));
 }

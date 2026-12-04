@@ -43,6 +43,28 @@ pub fn listenAddress(buf: []u8, runtime_dir: []const u8, pid: i32, pane: u32, no
     return std.fmt.bufPrint(buf, "{s}/roost-nvim-{d}-{d}-{x:0>8}", .{ runtime_dir, pid, pane, nonce }) catch null;
 }
 
+/// Where the Editor pane with id `pane` listens, or null when `editor` isn't
+/// Neovim (or the address won't fit). `runtime_dir` falls back to `/tmp`.
+pub fn paneAddress(buf: []u8, editor: []const u8, runtime_dir: ?[]const u8, pid: i32, pane: u32, nonce: u32) ?[]const u8 {
+    if (!isNeovim(editor)) return null;
+    return listenAddress(buf, runtime_dir orelse "/tmp", pid, pane, nonce);
+}
+
+/// The Editor pane's shell command: `$EDITOR`, else `$VISUAL`, else `nvim`,
+/// else `vi`, plus `--listen <addr>` when `addr` isn't empty. Neovim is the
+/// only editor that gets an address (`paneAddress`). Falls back to the
+/// plain command when `buf` is too small.
+pub fn paneCommand(buf: []u8, addr: []const u8) [:0]const u8 {
+    const plain = "${EDITOR:-${VISUAL:-nvim}} || vi";
+    if (addr.len == 0) return plain;
+    var w: std.Io.Writer = .fixed(buf);
+    w.writeAll("${EDITOR:-${VISUAL:-nvim}} --listen ") catch return plain;
+    shellQuote(&w, addr) catch return plain;
+    w.writeAll(" || vi\x00") catch return plain;
+    const out = w.buffered();
+    return out[0 .. out.len - 1 :0];
+}
+
 /// `s` as one shell word, in single quotes.
 pub fn shellQuote(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     try w.writeByte('\'');
@@ -127,6 +149,21 @@ test "listenAddress: per window and pane, never a window's socket name" {
     try testing.expect(!std.mem.endsWith(u8, addr, ".sock"));
     var tiny: [8]u8 = undefined;
     try testing.expectEqual(@as(?[]const u8, null), listenAddress(&tiny, "/run/user/1000", 1, 1, 1));
+}
+
+test "paneAddress: only for Neovim, in the runtime folder or /tmp" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("/run/u/roost-nvim-7-2-00000001", paneAddress(&buf, "nvim -u x", "/run/u", 7, 2, 1).?);
+    try testing.expectEqualStrings("/tmp/roost-nvim-7-2-00000001", paneAddress(&buf, "nvim", null, 7, 2, 1).?);
+    try testing.expectEqual(@as(?[]const u8, null), paneAddress(&buf, "hx", "/run/u", 7, 2, 1));
+}
+
+test "paneCommand: $EDITOR, listening when there's an address" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("${EDITOR:-${VISUAL:-nvim}} || vi", paneCommand(&buf, ""));
+    try testing.expectEqualStrings("${EDITOR:-${VISUAL:-nvim}} --listen '/run/it'\\''s' || vi", paneCommand(&buf, "/run/it's"));
+    var tiny: [16]u8 = undefined;
+    try testing.expectEqualStrings("${EDITOR:-${VISUAL:-nvim}} || vi", paneCommand(&tiny, "/run/x"));
 }
 
 test "shellQuote: one word, even with quotes" {

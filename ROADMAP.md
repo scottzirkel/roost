@@ -5,21 +5,6 @@ things work lives in [docs/architecture.md](docs/architecture.md).
 
 Last updated 2026-12-04.
 
-## Now: ideas from Rex
-
-[Rex](https://www.superlogical.com/rex) is a terminal and session manager
-built on libghostty, from the company of Ghostty's creator. It isn't a coding
-workspace, but these parts of it fit Roost.
-
-- **Resume agents besides Claude.** A reload brings back only Claude's
-  conversation. Rex has resume rules for Codex, opencode, Gemini CLI and
-  others. Most of these CLIs can continue the last session in a folder, so
-  Roost needs no session id for them. Probe each CLI's flag before adding
-  its rule. Do this with the next item.
-- **Move what each pane runs into `core/`:** the Agent pane's resume command,
-  the Editor pane's Neovim address, and the Files pane's yazi config. They
-  are plain data but still live in `tree.zig`, and the Mac app needs them.
-
 ## Now: ideas from Moe
 
 Moe (`~/projects/moe`) runs agents headless from a daemon and lets you steer
@@ -71,7 +56,7 @@ tools. These lessons from Moe fit Roost.
 ## Then: decide whether panes outlive the window
 
 A reload or crash ends every pane's process and loses its scrollback. Only
-Claude's conversation and services come back. Rex keeps every session in a
+the agent's conversation and services come back. Rex keeps every session in a
 server process, so nothing is lost and a reopened window picks up where it
 left off.
 

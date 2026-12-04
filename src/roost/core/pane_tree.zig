@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const detect = @import("agent_detect.zig");
 const held_text = @import("held_text.zig");
 const hook_msg = @import("hook_msg.zig");
+const resume_cmd = @import("resume.zig");
 
 /// The roles a pane can have. To add one, add a variant and its `title`;
 /// the platform decides what the pane runs.
@@ -137,7 +138,8 @@ pub const Direction = enum {
     }
 };
 
-/// A Claude Code session id, kept inline so a leaf needs no extra freeing.
+/// An Agent pane's session: a Claude Code session id, or `resume.last` for
+/// an agent without hooks. Kept inline so a leaf needs no extra freeing.
 pub const Session = struct {
     buf: [hook_msg.max_session_len]u8 = undefined,
     len: u8 = 0,
@@ -181,8 +183,8 @@ pub const NvimAddr = struct {
 pub const SerNode = union(enum) {
     leaf: struct {
         role: []const u8,
-        /// An Agent pane's last Claude session, or "". Offered for resuming
-        /// when the project opens (see `core/resume.zig`).
+        /// An Agent pane's last session (see `Session`), or "". Offered for
+        /// resuming when the project opens (see `core/resume.zig`).
         session: []const u8 = "",
     },
     split: struct {
@@ -621,6 +623,17 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             const node = self.agentFor(pane) orelse return;
             if (std.mem.eql(u8, node.leaf.session.get(), session)) return;
             node.leaf.session.set(session);
+            self.sessions_changed = true;
+        }
+
+        /// Mark an Agent pane as having a conversation to continue, for an
+        /// agent whose hooks don't name its session: the platform calls it
+        /// once screen reading sees the agent working. The pane then picks
+        /// the conversation up with the agent's continue-the-last flag
+        /// (`resume.last`). A session a hook names later replaces it.
+        pub fn noteConversation(self: *Self, node: *Node) void {
+            if (node.leaf.role != .agent or node.leaf.session.len > 0) return;
+            node.leaf.session.set(resume_cmd.last);
             self.sessions_changed = true;
         }
 
@@ -1179,6 +1192,27 @@ test "Agent sessions: change flag, list in tree order" {
     // Not a session id: ignored.
     t.setAgentSession(a1.leaf.id, "no spaces allowed");
     try testing.expectEqualStrings(",abc-123", t.agentSessions(&buf));
+}
+
+test "Agent sessions: a working agent without hooks saves the last one" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    const a1 = try f.leaf(.agent, "");
+    const a2 = try f.leaf(.agent, "");
+    var t = T.init(try f.split(.horizontal, a1, a2, 0.5));
+    defer freeTree(testing.allocator, t.root);
+
+    var buf: [256]u8 = undefined;
+    t.setAgentSession(a2.leaf.id, "abc-123");
+    _ = t.takeSessionsChanged();
+    t.noteConversation(a1);
+    t.noteConversation(a2); // a hook named its session: kept
+    try testing.expect(t.takeSessionsChanged());
+    try testing.expectEqualStrings("last,abc-123", t.agentSessions(&buf));
+    t.noteConversation(a1);
+    try testing.expect(!t.takeSessionsChanged());
+    // A hook naming one later wins.
+    t.setAgentSession(a1.leaf.id, "def-456");
+    try testing.expectEqualStrings("def-456,abc-123", t.agentSessions(&buf));
 }
 
 test "a layout saves and reads back the same" {

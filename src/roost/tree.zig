@@ -31,7 +31,6 @@ const TerminalPane = terminal_pane.TerminalPane;
 pub const ScratchpadPane = @import("scratchpad_pane.zig").ScratchpadPane;
 const Surface = @import("../apprt/gtk/class/surface.zig").Surface;
 const detect = @import("core/agent_detect.zig");
-const hook_msg = @import("core/hook_msg.zig");
 const nvim = @import("core/nvim.zig");
 const pane_tree = @import("core/pane_tree.zig");
 const held_text = @import("core/held_text.zig");
@@ -39,7 +38,7 @@ const reload_wait = @import("core/reload_wait.zig");
 const shell_run = @import("core/shell_run.zig");
 const agent_msg = @import("core/agent_msg.zig");
 const resume_cmd = @import("core/resume.zig");
-const files_pane = @import("files_pane.zig");
+const files_pane = @import("core/files_pane.zig");
 
 const log = std.log.scoped(.roost_tree);
 
@@ -61,33 +60,17 @@ pub const DetectState = detect.State;
 /// `ROOST_SOCK`, so it must never repeat within the process. Main thread only.
 var next_pane_id: u32 = 1;
 
-/// Claude sessions to resume, one per Agent pane in tree order, comma-separated
-/// (an empty entry for a pane that had none). A reload hands them to the new
-/// process in `ROOST_RESUME_SESSIONS`; app.zig queues them before restoring
-/// the layout, and each restored Agent pane takes the next. Cleared once the
-/// startup tree is built, so later panes start fresh. Main thread only.
-var resume_buf: [1024]u8 = undefined;
-var resume_rest: ?[]const u8 = null;
+/// Sessions for the Agent panes about to be built (see `resume_cmd.Queue`).
+/// app.zig queues them before restoring the layout. Main thread only.
+var resumes: resume_cmd.Queue = .{};
 
-/// Queue sessions for the next Agent panes to spawn (see `resume_buf`).
-/// Ignored when it doesn't fit, which only loses the resume.
+/// Queue sessions for the next Agent panes to spawn (see `resumes`).
 pub fn queueResumes(list: []const u8) void {
-    if (list.len > resume_buf.len) return;
-    @memcpy(resume_buf[0..list.len], list);
-    resume_rest = resume_buf[0..list.len];
+    resumes.set(list);
 }
 
 pub fn clearResumes() void {
-    resume_rest = null;
-}
-
-/// The next queued session, or null when there's none for this pane.
-fn nextResume() ?[]const u8 {
-    const rest = resume_rest orelse return null;
-    const comma = std.mem.indexOfScalar(u8, rest, ',');
-    const id = if (comma) |i| rest[0..i] else rest;
-    resume_rest = if (comma) |i| rest[i + 1 ..] else null;
-    return if (hook_msg.validSession(id)) id else null;
+    resumes.clear();
 }
 
 /// What the Files pane runs: yazi when it's on PATH, else null for the shell.
@@ -222,10 +205,9 @@ fn gtkOrientation(o: Orientation) gtk.Orientation {
 /// A new Neovim address for Editor pane `id`, or an empty one when the editor
 /// isn't Neovim or the path won't fit.
 fn nvimAddrFor(id: u32) NvimAddr {
-    if (!nvim.isNeovim(editorCommand())) return .{};
-    const dir = std.posix.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
     var buf: [108]u8 = undefined;
-    const addr = nvim.listenAddress(&buf, dir, std.os.linux.getpid(), id, std.crypto.random.int(u32)) orelse return .{};
+    const pid = std.os.linux.getpid();
+    const addr = nvim.paneAddress(&buf, editorCommand(), std.posix.getenv("XDG_RUNTIME_DIR"), pid, id, std.crypto.random.int(u32)) orelse return .{};
     return .of(addr);
 }
 
@@ -411,13 +393,7 @@ pub const Tree = struct {
 
         const id = next_pane_id;
         next_pane_id +%= 1;
-        const queued = if (role == .agent) nextResume() else null;
-        const start: AgentStart = if (queued) |q|
-            .{ .session = q, .mode = .resume_now }
-        else if (role == .agent and hook_msg.validSession(saved))
-            .{ .session = saved, .mode = .ask }
-        else
-            .{};
+        const start: resume_cmd.Start = if (role == .agent) .of(resumes.next(), saved) else .{};
         const nvim_addr: NvimAddr = if (role == .editor) nvimAddrFor(id) else .{};
         var pane = self.spawnPane(role, id, start, nvim_addr.get());
         // Wire the close-request no-op on terminal panes if we have a handler.
@@ -452,28 +428,26 @@ pub const Tree = struct {
         return node;
     }
 
-    /// How an Agent pane starts: fresh, or with a session to resume now or
-    /// to offer first.
-    const AgentStart = struct {
-        session: []const u8 = "",
-        mode: resume_cmd.Mode = .fresh,
-    };
-
     /// Construct the pane content for a role. `id` becomes the terminal's
     /// `ROOST_PANE`; `start` says how an Agent pane picks up its last session;
     /// `nvim_addr`, when not empty, is where an Editor pane's Neovim listens.
-    fn spawnPane(self: *Tree, role: Role, id: u32, start: AgentStart, nvim_addr: []const u8) Pane {
+    fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8) Pane {
         // Ghostty copies the command, so a stack buffer is enough.
         var cmd_buf: [1024]u8 = undefined;
         var files_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer files_arena.deinit();
-        const files_command: ?[:0]const u8 = if (role == .files) self.filesCommand(files_arena.allocator()) else null;
+        // yazi at the project's folder and sort (see `core/files_pane.zig`),
+        // or the shell when yazi isn't installed.
+        const files_command: ?[:0]const u8 = if (role == .files and files_cmd != null)
+            files_pane.paneCommand(files_arena.allocator(), files_cmd.?, self.cwd orelse "", .fromProcess())
+        else
+            null;
         if (files_command) |c| log.debug("files pane command: [{s}]", .{c});
         return switch (role) {
             // Agent runs the resolved agent command (e.g. `claude`) if we have
             // one; otherwise it falls back to the user's default shell (null).
             .agent => .{ .terminal = TerminalPane.initGhostty(.{
-                .command = if (self.agentCommand(&cmd_buf, start)) |c| .{ .shell = c } else null,
+                .command = if (self.agent_cmd) |c| .{ .shell = resume_cmd.command(&cmd_buf, c, start) orelse c } else null,
                 .cwd = self.cwd,
                 .title = role.title(),
                 .pane_id = id,
@@ -493,7 +467,7 @@ pub const Tree = struct {
             .editor => .{ .terminal = TerminalPane.initGhostty(.{
                 // $EDITOR via shell expansion, falling back to nvim then vi.
                 // Neovim also listens, for `roost open`.
-                .command = .{ .shell = editorShellCommand(&cmd_buf, nvim_addr) },
+                .command = .{ .shell = nvim.paneCommand(&cmd_buf, nvim_addr) },
                 .cwd = self.cwd,
                 .title = role.title(),
                 .pane_id = id,
@@ -506,62 +480,6 @@ pub const Tree = struct {
             }) },
             .scratchpad => .{ .scratchpad = ScratchpadPane.init(self.alloc, self.scratch_path, self.scratch_autosave) },
         };
-    }
-
-    /// The Files pane's command: yazi at the project's `files-dir`, sorted by
-    /// its `files-sort` (`.roost/config`; see `files_pane.zig`), or null for
-    /// the shell when yazi isn't installed.
-    fn filesCommand(self: *const Tree, arena: Allocator) ?[:0]const u8 {
-        const program = files_cmd orelse return null;
-        const project: []const u8 = self.cwd orelse "";
-        if (project.len == 0) return program;
-        const cfg_path = std.fs.path.join(arena, &.{ project, ".roost", "config" }) catch return program;
-        const text = std.fs.cwd().readFileAlloc(arena, cfg_path, 64 * 1024) catch "";
-        const settings = files_pane.Settings.parse(text);
-        const dir = files_pane.startDir(arena, project, settings.dir);
-        var config_home: []const u8 = "";
-        if (settings.sort != .name) built: {
-            const state = std.posix.getenv("XDG_STATE_HOME");
-            const base = if (state != null and state.?.len > 0)
-                state.?
-            else
-                std.fs.path.join(arena, &.{ std.posix.getenv("HOME") orelse break :built, ".local", "state" }) catch break :built;
-            var hash_buf: [16]u8 = undefined;
-            const hash = std.fmt.bufPrint(&hash_buf, "{x:0>16}", .{std.hash.Wyhash.hash(0, project)}) catch break :built;
-            const out = std.fs.path.join(arena, &.{ base, "roost", "yazi", hash }) catch break :built;
-            const user = files_pane.userConfigDir(arena, std.posix.getenv("YAZI_CONFIG_HOME"), std.posix.getenv("XDG_CONFIG_HOME"), std.posix.getenv("HOME")) orelse "";
-            files_pane.buildConfig(arena, user, out, settings.sort) catch |e| {
-                log.warn("files pane: couldn't build the yazi config in {s}: {}", .{ out, e });
-                break :built;
-            };
-            config_home = out;
-        }
-        return files_pane.command(arena, program, dir, config_home) catch program;
-    }
-
-    /// The Editor pane's command: `$EDITOR`, plus `--listen <addr>` when it's
-    /// Neovim and has an address.
-    fn editorShellCommand(buf: []u8, nvim_addr: []const u8) [:0]const u8 {
-        const plain = "${EDITOR:-${VISUAL:-nvim}} || vi";
-        if (nvim_addr.len == 0) return plain;
-        var w: std.Io.Writer = .fixed(buf);
-        w.writeAll("${EDITOR:-${VISUAL:-nvim}} --listen ") catch return plain;
-        nvim.shellQuote(&w, nvim_addr) catch return plain;
-        w.writeAll(" || vi\x00") catch return plain;
-        const out = w.buffered();
-        return out[0 .. out.len - 1 :0];
-    }
-
-    /// The Agent pane's command. With a session and a Claude agent, it
-    /// resumes it, or asks first (see `core/resume.zig`). A session Claude
-    /// can't find exits with an error, and the pane starts a fresh one
-    /// instead of closing. The id is letters, digits and dashes only, so it's
-    /// safe in the shell.
-    fn agentCommand(self: *const Tree, buf: []u8, start: AgentStart) ?[:0]const u8 {
-        const cmd = self.agent_cmd orelse return null;
-        if (start.mode == .fresh or start.session.len == 0) return cmd;
-        if (!std.mem.eql(u8, detect.manifestFor(cmd).id, "claude")) return cmd;
-        return resume_cmd.command(buf, cmd, start.session, start.mode) orelse cmd;
     }
 
     /// Allocate a split node wrapping two existing child nodes in a gtk.Paned.
@@ -1242,12 +1160,13 @@ pub const Tree = struct {
         var it = self.panes.leaves();
         // Poll every pane, whatever an earlier one returned.
         while (it.next()) |n| {
-            if (self.pollLeaf(&n.leaf)) any = true;
+            if (self.pollLeaf(n)) any = true;
         }
         return any;
     }
 
-    fn pollLeaf(self: *Tree, leaf: *Leaf) bool {
+    fn pollLeaf(self: *Tree, node: *Node) bool {
+        const leaf = &node.leaf;
         if (leaf.role != .agent) return false;
         // Hooks own this pane; scraping would only add flicker.
         if (leaf.agent.hooked) return false;
@@ -1272,6 +1191,9 @@ pub const Tree = struct {
             leaf.agent.rule orelse "(edge)",
         });
         refreshAgentLabel(leaf);
+        // An agent without hooks has started a conversation worth resuming.
+        if (leaf.agent.state == .working and resume_cmd.ruleFor(self.agent_cmd orelse "") != null)
+            self.panes.noteConversation(node);
         return leaf.agent.state == .done and std.mem.eql(u8, leaf.manifest.id, "claude");
     }
 

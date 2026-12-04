@@ -67,8 +67,9 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   gets a live badge from its spinner and prompts. Hooks always win when they're
   reporting — scraping only fills the silence.
 - **Conversations survive a restart** — each project remembers its Agent
-  pane's Claude conversation and offers to resume it when you open the
-  project. `roost close --all` and `roost reopen` close every window and bring
+  pane's conversation and offers to resume it when you open the project.
+  That works for Claude, Codex, opencode, Gemini CLI, Qwen Code, Crush,
+  Cursor's agent and Amp. `roost close --all` and `roost reopen` close every window and bring
   them all back, conversations included. `roost reload --all` moves every
   window to a new build, each once its agent is done.
 - **Many agents at once** — every Agent pane tracks its own state, and the
@@ -185,8 +186,8 @@ it.
 
 ### Picking a conversation back up
 
-Each project remembers its Agent pane's last Claude conversation, saved as
-soon as it starts, so it survives a quit or a crash. When you open the
+Each project remembers its Agent pane's last conversation, saved as soon as
+it starts, so it survives a quit or a crash. When you open the
 project again, the Agent pane asks first:
 
 ```text
@@ -194,8 +195,14 @@ Resume your last conversation in this pane? [Y/n]
 ```
 
 Enter resumes it; `n` starts a fresh one. A reload (`Ctrl+Shift+Q`) and
-`roost reopen` resume without asking. This needs Roost's Claude Code hooks,
-which report the conversation.
+`roost reopen` resume without asking.
+
+With Roost's Claude Code hooks, Roost knows exactly which conversation the
+pane had. Other agents, and Claude without the hooks, pick up the last
+conversation in the project folder with their own flag, such as `codex resume
+--last` or `opencode --continue`. Roost offers that once the agent has
+worked in the pane. Agents it supports: `claude`, `codex`, `opencode`,
+`gemini`, `qwen`, `crush`, `cursor-agent` and `amp`.
 
 ### Closing and reopening every window
 
@@ -371,7 +378,7 @@ Any other bar can run `roost status --all --watch` and read its JSON lines.
 | `Ctrl+Shift+M` | Toggle focus-follows-mouse |
 | `Ctrl+,` | Open Settings |
 | `Ctrl+Shift+/` | Show the keyboard cheat-sheet |
-| `Ctrl+Shift+Q` | Reload — restart into the latest build; Claude resumes its conversation |
+| `Ctrl+Shift+Q` | Reload — restart into the latest build; the agent resumes its conversation |
 | `Ctrl+Shift+Alt+Q` | Close every Roost window, saving them to reopen later |
 | `Ctrl+Q` | Quit (saves the layout) |
 
