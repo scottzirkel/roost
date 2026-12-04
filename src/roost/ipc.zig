@@ -26,9 +26,10 @@
 //! one line of JSON back with the window's project, branch and agent state.
 //! That's how `roost status` and the desktop bar see every window. The
 //! `scratch-*` requests are `roost scratch`, which lets the agent read, add to
-//! and, when asked, rewrite the Scratchpad. `output`, `actions`, `run` and
-//! `open` need the window's actions and editor, so the `Host` (app.zig)
-//! answers them, through a `Pending` reply it can finish later.
+//! and, when asked, rewrite the Scratchpad. `output`, `actions`, `run`,
+//! `open` and `shell` need the window's panes, actions and editor, so the
+//! `Host` (app.zig) answers them, through a `Pending` reply it can finish
+//! later.
 //!
 //! Hook names feed `claude_hooks.Liveness`: when the hooks that do run say one
 //! that's installed never has, the server warns once with a notification.
@@ -289,7 +290,7 @@ pub const Server = struct {
         reply: []u8,
     };
 
-    /// Who answers `output`, `actions`, `run` and `open`.
+    /// Who answers `output`, `actions`, `run`, `open` and `shell`.
     pub const Host = struct {
         ctx: *anyopaque,
         /// Must call `reply.finish` exactly once, now or later. `req`'s strings
@@ -321,7 +322,7 @@ pub const Server = struct {
     /// asks and never reads must not stall the window.
     fn answer(self: *Server, connection: *gio.SocketConnection, req: control.Request) void {
         switch (req) {
-            .output, .actions, .run, .open, .close, .reload => {
+            .output, .actions, .run, .open, .shell, .close, .reload => {
                 const host = self.host orelse {
                     var out: std.Io.Writer.Allocating = .init(self.alloc);
                     defer out.deinit();
@@ -411,7 +412,7 @@ pub const Server = struct {
             },
             .agent_note => try (control.Reply{ .text = control.agent_note }).write(w),
             .invalid => |why| try (control.Reply{ .@"error" = why }).write(w),
-            .output, .actions, .run, .open, .close, .reload => unreachable, // answered by the host
+            .output, .actions, .run, .open, .shell, .close, .reload => unreachable, // answered by the host
         }
     }
 

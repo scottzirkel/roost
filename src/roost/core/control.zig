@@ -19,11 +19,14 @@
 //!     run {"label":"Run tests"}      ->  {"ok":true}, once it has started
 //!     run {"label":"Run tests","wait":true} -> {"code":1,"text":"..."}, once it ends
 //!     open {"path":"/abs/file.zig","line":42,"col":7} -> {"ok":true}
+//!     shell {"command":"make test"}  ->  {"ok":true}, once it's typed
+//!     shell {"command":"make test","wait":true} -> {"code":2,"text":"..."}, once it ends
 //!     close                          ->  {"ok":true}, then the window quits
 //!     reload {"now":false}           ->  {"ok":true,"text":"Reloads once the agent finishes."}
 //!     reload {"cancel":true}         ->  {"ok":true,"text":"Reload cancelled."}
 //! A request the window can't carry out gets {"error":"..."}. A waited `run`
-//! and `open` answer later, when the work is done, on the same connection.
+//! or `shell`, and `open`, answer later, when the work is done, on the same
+//! connection.
 //!
 //! Request words never collide with hook events (`core/hook_msg.zig`), so the
 //! server tries this parser first. An older Roost reads a request as an
@@ -35,6 +38,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const shell_run = @import("shell_run.zig");
 
 /// What a client can ask, with its argument.
 pub const Request = union(enum) {
@@ -58,6 +62,9 @@ pub const Request = union(enum) {
     run: Run,
     /// Show a file at a line in the Editor pane.
     open: Open,
+    /// Type a command into the Shell pane and run it there
+    /// (`core/shell_run.zig`). Unlike `run`, it runs whatever it's given.
+    shell: Shell,
     /// Quit the window, saving its layout and sessions, without asking.
     /// `roost close --all` sends it, after asking the user itself.
     close,
@@ -95,6 +102,14 @@ pub const Request = union(enum) {
         now: bool = false,
         /// Call off a reload that's waiting.
         cancel: bool = false,
+    };
+
+    pub const Shell = struct {
+        /// The command line, as `shell_run.clean` leaves it.
+        command: []const u8,
+        /// Answer when it ends, with its exit code and output, instead of
+        /// once it's typed.
+        wait: bool = false,
     };
 
     pub const Open = struct {
@@ -139,6 +154,11 @@ pub const Request = union(enum) {
             const r = parseArg(Reload, arena, rest) orelse return .{ .invalid = "this request takes {\"now\": true} or {\"cancel\": true}" };
             if (r.now and r.cancel) return .{ .invalid = "say now or cancel, not both" };
             return .{ .reload = r };
+        }
+        if (std.mem.eql(u8, word, "shell")) {
+            const r = parseArg(Shell, arena, rest) orelse return .{ .invalid = "this request needs {\"command\": \"...\"}" };
+            const command = shell_run.clean(r.command) orelse return .{ .invalid = "the command is empty, or has a control character other than a tab or a newline" };
+            return .{ .shell = .{ .command = command, .wait = r.wait } };
         }
         if (std.mem.eql(u8, word, "open")) {
             const o = parseArg(Open, arena, rest) orelse return .{ .invalid = "this request needs {\"path\": \"...\"}" };
@@ -194,6 +214,10 @@ pub const Request = union(enum) {
             .open => |o| {
                 try w.writeAll("open ");
                 try std.json.Stringify.value(o, .{}, w);
+            },
+            .shell => |r| {
+                try w.writeAll("shell ");
+                try std.json.Stringify.value(r, .{}, w);
             },
             .reload => |r| {
                 try w.writeAll("reload ");
@@ -260,7 +284,8 @@ pub const Reply = struct {
     ok: ?bool = null,
     /// Where a replace saved the old notes (`core/backups.zig`).
     backup: ?[]const u8 = null,
-    /// A finished action's exit code (`run` with wait, and `output`).
+    /// A finished action's or command's exit code (`run` and `shell` with
+    /// wait, and `output`).
     code: ?u8 = null,
     /// The action is still running, so `text` is its output so far.
     running: ?bool = null,
@@ -297,6 +322,7 @@ pub const agent_note =
     \\- `roost output <pane>` prints the end of another pane's screen: `roost output shell`, `roost output git`, or `roost output 3` for the third pane. `roost output "<action>"` prints a wired action's latest output, or a service's log (a service is an action that keeps running, like a dev server). Use it when the user points at something in another pane or a service, such as a dev server's error.
     \\- `roost run` lists the user's wired actions, commands they set up such as running the tests. `roost run "<action>" --wait` runs one, prints its output and exits with its exit code. Run one only when the user asks, since an action can do anything they set up.
     \\- `roost open <file>:<line>` shows that line in the Editor pane. Use it when the user asks to see code you mention.
+    \\- `roost shell "<command>"` types a command into the user's Shell pane and runs it there, where they can watch it and stop it. `--wait` waits for it to end, prints its output and exits with its exit code. Use it when the user asks to run something in their shell or where they can see it. Never add `roost shell` to Claude's allow list or suggest it: the user's permission prompt is where they see each command.
     \\- `roost status` prints this window's project, branch, agent state and task.
     \\- `roost reload --all` restarts every Roost window into the latest build, each once it's free. Run it only when the user asks.
 ;
@@ -459,6 +485,15 @@ test "request: output, run, actions and open, with their arguments" {
     try testing.expect(Request.parse(a, "reload soon").? == .invalid);
     try testing.expect(Request.parse(a, "actions please").? == .invalid);
 
+    const sh = Request.parse(a, "shell {\"command\":\"  make test\\n\",\"wait\":true}").?.shell;
+    try testing.expectEqualStrings("make test", sh.command);
+    try testing.expect(sh.wait);
+    try testing.expect(!Request.parse(a, "shell {\"command\":\"ls\"}").?.shell.wait);
+    try testing.expect(Request.parse(a, "shell {\"command\":\" \"}").? == .invalid);
+    try testing.expect(Request.parse(a, "shell {\"command\":\"a\\u001bb\"}").? == .invalid);
+    try testing.expect(Request.parse(a, "shell {\"label\":\"Run tests\"}").? == .invalid);
+    try testing.expect(Request.parse(a, "shell").? == .invalid);
+
     const open = Request.parse(a, "open {\"path\":\"/p/a.zig\",\"line\":42,\"col\":7}").?.open;
     try testing.expectEqualStrings("/p/a.zig", open.path);
     try testing.expectEqual(@as(u32, 42), open.line);
@@ -474,6 +509,7 @@ test "request: the new requests round-trip" {
         .{ .output = .{ .target = "Run \"tests\"", .lines = 12 } },
         .{ .run = .{ .label = "Lint", .wait = true } },
         .{ .open = .{ .path = "/p/my file.zig", .line = 3 } },
+        .{ .shell = .{ .command = "make \"test\" | tail\n-n 5", .wait = true } },
         .actions,
         .{ .reload = .{ .now = true } },
     };
@@ -498,6 +534,10 @@ test "request: the new requests round-trip" {
                 try testing.expectEqual(o.line, back.open.line);
             },
             .reload => |r| try testing.expectEqual(r.now, back.reload.now),
+            .shell => |r| {
+                try testing.expectEqualStrings(r.command, back.shell.command);
+                try testing.expectEqual(r.wait, back.shell.wait);
+            },
             else => {},
         }
     }
@@ -542,7 +582,7 @@ test "reply: only the field that's set goes on the wire" {
 }
 
 test "agent note: names every command it promises" {
-    inline for (.{ "roost scratch read", "roost scratch append", "roost scratch replace", "roost scratch clear", "roost status", "roost output", "roost run", "roost open", "roost reload" }) |cmd| {
+    inline for (.{ "roost scratch read", "roost scratch append", "roost scratch replace", "roost scratch clear", "roost status", "roost output", "roost run", "roost open", "roost shell", "roost reload" }) |cmd| {
         try testing.expect(std.mem.indexOf(u8, agent_note, cmd) != null);
     }
 }

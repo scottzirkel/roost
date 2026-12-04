@@ -11,16 +11,6 @@ Last updated 2026-12-04.
 built on libghostty, from the company of Ghostty's creator. It isn't a coding
 workspace, but these parts of it fit Roost.
 
-- **Run a command in the Shell pane.** `roost shell "make test"` types a
-  command into the window's Shell pane and runs it there, where you can watch
-  it, scroll back through it and stop it. With no Shell pane, it opens one.
-  `--wait` returns when the command ends, with its exit status: Ghostty's
-  shell integration reports finished commands (`command_finished`), so check
-  whether Roost can hear that without patching Ghostty. Rex opens a new pane
-  below instead; using the Shell pane keeps your layout. Unlike `roost run`,
-  this runs whatever the agent writes. Claude Code's permission prompt still
-  shows the command, inside the `roost shell` call, so the agent's note
-  should say not to add `roost shell` to Claude's allow list.
 - **Let one agent message another.** `roost send <pane> "<text>"` types into
   another pane, such as a second Agent pane. It waits the way action output
   for the agent does (`core/held_text.zig`): never paste into an agent that
@@ -74,7 +64,10 @@ tools. These lessons from Moe fit Roost.
       instead of 0.15.2, so Roost's own Zig code moves to the newer standard
       library too. Recheck the "Command failed" workaround in
       [architecture.md](docs/architecture.md), the Arch linker patch, and
-      the NVIDIA pane-close crash below.
+      the NVIDIA pane-close crash below. Diff Ghostty's `App.drainMailbox`
+      against Roost's copy, `tickApp` in `terminal_pane.zig`, which
+      `roost shell --wait` uses to hear exit codes. If the new GTK surface
+      reports finished commands to the app, use that and drop the copy.
 - [ ] Read the program status protocol (OSC 7501). A program reports idle,
       working, waiting, finished or failed with an escape code, so nothing
       has to read its screen. Ghostty 1.4's terminal stores it but doesn't

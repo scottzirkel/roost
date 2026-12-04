@@ -13,6 +13,7 @@
 //!     roost run                    list this window's wired actions
 //!     roost run <action> [--wait]  run one, and with --wait report how it went
 //!     roost open <file>[:line[:col]] show a file in the Editor pane
+//!     roost shell "<command>" [--wait] run a command in the Shell pane
 //!     roost close --all            close every window, saving them for reopen
 //!     roost reopen                 bring back the windows close --all closed
 //!     roost reload [--all]         restart into the latest build, once free
@@ -89,6 +90,23 @@ const open_usage =
     \\
 ;
 
+const shell_usage =
+    \\usage: roost shell [--wait] "<command>"
+    \\
+    \\Types a command into the Shell pane of the Roost window this pane is in
+    \\and runs it there, where you can watch it, scroll back through it and
+    \\stop it with Ctrl+C. Quote the command to keep it in one piece.
+    \\
+    \\  --wait  wait for it to end, print its output, and exit with its exit
+    \\          code
+    \\
+    \\It types only into a Shell pane sitting at an empty prompt, so it never
+    \\types into a running program or onto something you're typing. With no
+    \\Shell pane, it opens one. It needs the shell integration Ghostty adds
+    \\to bash, zsh and fish.
+    \\
+;
+
 const close_usage =
     \\usage: roost close --all [--reopen] [--yes]
     \\
@@ -144,6 +162,10 @@ const usage =
 const answer_timeout_ms = 500;
 /// The same for `roost open`, which waits for Neovim to move.
 const open_timeout_ms = 8000;
+/// `roost shell` without --wait answers once the command is typed, which
+/// can mean waiting for a new Shell pane's shell to start
+/// (`shell_run.Run.open_timeout_ms`).
+const shell_timeout_ms = 20_000;
 /// No limit: `roost run --wait` waits as long as the action runs.
 const no_timeout = 0;
 /// The same for `roost scratch`, which moves more text and has one window
@@ -166,7 +188,7 @@ pub fn command() ?u8 {
 /// Keep in sync with the list in `scripts/roost-launch`, which passes these
 /// straight through instead of opening a window.
 fn isCommand(word: []const u8) bool {
-    const words = [_][]const u8{ "status", "scratch", "output", "run", "open", "close", "reopen", "reload" };
+    const words = [_][]const u8{ "status", "scratch", "output", "run", "open", "shell", "close", "reopen", "reload" };
     for (words) |w| if (std.mem.eql(u8, word, w)) return true;
     return false;
 }
@@ -195,6 +217,8 @@ pub fn run(args: []const [:0]const u8) u8 {
         runAction(a, rest, paneSocket(), &out.interface, &err.interface)
     else if (std.mem.eql(u8, cmd, "open"))
         open(a, rest, paneSocket(), cwdOrRoot(a), &out.interface, &err.interface)
+    else if (std.mem.eql(u8, cmd, "shell"))
+        shell(a, rest, paneSocket(), &out.interface, &err.interface)
     else if (std.mem.eql(u8, cmd, "close")) code: {
         const stdin = std.fs.File.stdin();
         var in_buf: [256]u8 = undefined;
@@ -339,6 +363,8 @@ fn askWindow(
     const r = reply orelse {
         if (req == .run and req.run.wait)
             err.print("roost {s}: the window closed before the action finished, or it's an older Roost build that needs a reload.\n", .{name}) catch {}
+        else if (req == .shell and req.shell.wait)
+            err.print("roost {s}: the window closed before the command finished, or it's an older Roost build that needs a reload.\n", .{name}) catch {}
         else
             err.print("roost {s}: the window didn't answer. If it's an older Roost build, reload it to update.\n", .{name}) catch {};
         return null;
@@ -507,6 +533,58 @@ fn open(
     }
     _ = askWindow(a, "open", sock, .{ .open = .{ .path = path, .line = loc.line, .col = loc.col } }, open_timeout_ms, err) orelse return 1;
     return 0;
+}
+
+/// `roost shell [--wait] <command>`. The command's words are joined, so
+/// `roost shell make test` works, but quoting keeps it exact. Options go
+/// before the command, except `--wait`, which may also come after it; `--`
+/// ends them.
+fn shell(
+    a: std.mem.Allocator,
+    args: []const [:0]const u8,
+    sock: ?[]const u8,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+) u8 {
+    var wait = false;
+    var words: std.ArrayListUnmanaged([]const u8) = .empty;
+    var options = true;
+    for (args) |arg| {
+        if (options and std.mem.eql(u8, arg, "--")) {
+            options = false;
+        } else if (options and std.mem.eql(u8, arg, "--wait")) {
+            wait = true;
+        } else if (options and words.items.len == 0 and isHelp(arg)) {
+            out.writeAll(shell_usage) catch {};
+            return 0;
+        } else if (options and words.items.len == 0 and std.mem.startsWith(u8, arg, "-")) {
+            // Before the command, a dash is a mistyped option. After it,
+            // it's the command's own, as in `roost shell ls -la`.
+            err.print("roost shell: unknown option '{s}'. Put the command in quotes, or after --.\n\n", .{arg}) catch {};
+            err.writeAll(shell_usage) catch {};
+            return 2;
+        } else {
+            words.append(a, arg) catch return 1;
+        }
+    }
+    const line = std.mem.join(a, " ", words.items) catch return 1;
+    if (std.mem.trim(u8, line, " \t\r\n").len == 0) {
+        err.writeAll("roost shell: say which command to run.\n\n") catch {};
+        err.writeAll(shell_usage) catch {};
+        return 2;
+    }
+    const r = askWindow(a, "shell", sock, .{ .shell = .{ .command = line, .wait = wait } }, if (wait) no_timeout else shell_timeout_ms, err) orelse return 1;
+    if (!wait) {
+        err.writeAll("roost shell: running it in the Shell pane.\n") catch {};
+        return 0;
+    }
+    writeLine(out, r.text orelse "") catch return 1;
+    const code = r.code orelse {
+        err.writeAll("roost shell: it ended without an exit code.\n") catch {};
+        return 1;
+    };
+    if (code != 0) err.print("roost shell: it failed (exit {d}).\n", .{code}) catch {};
+    return code;
 }
 
 fn exists(path: []const u8) bool {
@@ -1243,6 +1321,7 @@ test "options: flags, help, and mistakes" {
     try testing.expect(isCommand("output"));
     try testing.expect(isCommand("run"));
     try testing.expect(isCommand("open"));
+    try testing.expect(isCommand("shell"));
     try testing.expect(!isCommand("--class=dev.scottzirkel.Roost"));
 }
 
@@ -1465,7 +1544,7 @@ test "scratch: the window's error, an older window, and mistakes" {
 }
 
 /// Which new command `commandAgainst` runs.
-const Cmd = enum { output, run, open };
+const Cmd = enum { output, run, open, shell };
 
 /// Run `roost <cmd> args` against a fake window that wants `want` and answers
 /// `reply`. `open` resolves paths against the fake window's temp directory,
@@ -1499,7 +1578,69 @@ fn commandAgainst(
         .output => output(a, args, path, out, err),
         .run => runAction(a, args, path, out, err),
         .open => open(a, args, path, dir, out, err),
+        .shell => shell(a, args, path, out, err),
     };
+}
+
+test "shell: types a command, or waits and passes on its exit code" {
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+
+    // One quoted argument goes as it is; --wait may follow the command.
+    try testing.expectEqual(@as(u8, 2), try commandAgainst(.shell, &.{ "make test | tail -n 3", "--wait" }, null,
+        \\shell {"command":"make test | tail -n 3","wait":true}
+        \\
+    , "{\"code\":2,\"text\":\"FAIL x\"}\n", &out, &err));
+    try testing.expectEqualStrings("FAIL x\n", out.buffered());
+    try testing.expectEqualStrings("roost shell: it failed (exit 2).\n", err.buffered());
+
+    // Words are joined; a dash after the command is the command's.
+    out.end = 0;
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 0), try commandAgainst(.shell, &.{ "ls", "-la" }, null,
+        \\shell {"command":"ls -la","wait":false}
+        \\
+    , "{\"ok\":true}\n", &out, &err));
+    try testing.expectEqualStrings("", out.buffered());
+    try testing.expectEqualStrings("roost shell: running it in the Shell pane.\n", err.buffered());
+
+    // After --, even --wait is part of the command.
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 0), try commandAgainst(.shell, &.{ "--", "grep", "--wait", "f" }, null,
+        \\shell {"command":"grep --wait f","wait":false}
+        \\
+    , "{\"ok\":true}\n", &out, &err));
+
+    // A busy pane: the window says why.
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 1), try commandAgainst(.shell, &.{"make"}, null,
+        \\shell {"command":"make","wait":false}
+        \\
+    , "{\"error\":\"The Shell pane is running something.\"}\n", &out, &err));
+    try testing.expectEqualStrings("roost shell: The Shell pane is running something.\n", err.buffered());
+
+    // The window went away before answering a waited command.
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 1), try commandAgainst(.shell, &.{ "--wait", "make" }, null,
+        \\shell {"command":"make","wait":true}
+        \\
+    , "", &out, &err));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "before the command finished") != null);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 2), shell(a, &.{}, "/nonexistent", &out, &err));
+    try testing.expectEqual(@as(u8, 2), shell(a, &.{ "--wait", " " }, "/nonexistent", &out, &err));
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 2), shell(a, &.{ "--wiat", "make" }, "/nonexistent", &out, &err));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "unknown option '--wiat'") != null);
+    out.end = 0;
+    try testing.expectEqual(@as(u8, 0), shell(a, &.{"--help"}, "/nonexistent", &out, &err));
+    try testing.expect(std.mem.startsWith(u8, out.buffered(), "usage: roost shell"));
 }
 
 test "output: the target's words, the line count, and what the window says" {

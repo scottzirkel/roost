@@ -20,6 +20,8 @@ const gtk = @import("gtk");
 
 const tree = @import("tree.zig");
 const reload_wait = @import("core/reload_wait.zig");
+const shell_run = @import("core/shell_run.zig");
+const TerminalPane = @import("terminal_pane.zig").TerminalPane;
 const Tree = tree.Tree;
 const Surface = @import("../apprt/gtk/class/surface.zig").Surface;
 
@@ -177,6 +179,23 @@ pub const Workspace = struct {
         self.t.splitFocused(self.t.longerSide(), role) catch |err| {
             log.warn("add-role failed err={}", .{err});
         };
+    }
+
+    /// The Shell panes `roost shell` can pick from (`Tree.shellCandidates`).
+    pub fn shellCandidates(self: *Workspace, buf: []shell_run.Candidate) []shell_run.Candidate {
+        return self.t.shellCandidates(buf);
+    }
+
+    /// The terminal of the pane with this id, or null once it's closed.
+    pub fn terminalById(self: *Workspace, id: u32) ?*TerminalPane {
+        return self.t.terminalById(id);
+    }
+
+    /// Open a Shell pane beside the focused one without moving focus, and
+    /// return its id.
+    pub fn openShell(self: *Workspace) ?u32 {
+        if (self.window) |w| self.t.syncFocusFromWindow(w);
+        return self.t.openShellBesideFocused();
     }
 
     /// Flip the focused pane's split between beside and below.

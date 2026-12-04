@@ -36,6 +36,7 @@ const nvim = @import("core/nvim.zig");
 const pane_tree = @import("core/pane_tree.zig");
 const held_text = @import("core/held_text.zig");
 const reload_wait = @import("core/reload_wait.zig");
+const shell_run = @import("core/shell_run.zig");
 const resume_cmd = @import("core/resume.zig");
 const files_pane = @import("files_pane.zig");
 
@@ -973,6 +974,50 @@ pub const Tree = struct {
             }
         }
         return busy;
+    }
+
+    /// Every Shell pane with a terminal, in tree order, as `roost shell`
+    /// picks from them (`shell_run.pick`). Fills `buf`; the caller marks
+    /// the ones a command is already on its way into.
+    pub fn shellCandidates(self: *Tree, buf: []shell_run.Candidate) []shell_run.Candidate {
+        var n: usize = 0;
+        var it = self.panes.leaves();
+        while (it.next()) |node| {
+            if (n == buf.len) break;
+            const leaf = &node.leaf;
+            if (leaf.role != .shell) continue;
+            const term = switch (leaf.view.pane) {
+                .terminal => |*t| t,
+                .scratchpad => continue,
+            };
+            buf[n] = .{ .id = leaf.id, .prompt = term.promptState() };
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    /// The terminal of the pane whose id is `id`, or null once it's closed.
+    pub fn terminalById(self: *Tree, id: u32) ?*TerminalPane {
+        const node = self.panes.byId(id) orelse return null;
+        return switch (node.leaf.view.pane) {
+            .terminal => |*t| t,
+            .scratchpad => null,
+        };
+    }
+
+    /// Open a Shell pane beside the focused one, as adding a pane does, but
+    /// leave focus where it was: whoever asked for it may be typing. Returns
+    /// the new pane's id.
+    pub fn openShellBesideFocused(self: *Tree) ?u32 {
+        const before = self.panes.focused;
+        self.splitFocused(self.longerSide(), .shell) catch |err| {
+            log.warn("opening a Shell pane failed err={}", .{err});
+            return null;
+        };
+        const added = self.panes.focused;
+        if (added == before) return null;
+        self.focusNode(before);
+        return added.leaf.id;
     }
 
     /// How many texts wait across every Agent pane.

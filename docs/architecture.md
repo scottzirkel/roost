@@ -65,6 +65,17 @@ touching layout or app code.
   commands like the Files pane's most. `.direct` lists are cloned, so
   `GhosttyTerminalPane.create` turns every `.shell` string into
   `/bin/sh -c <string>` itself. Recheck when bumping Ghostty.
+- **Hearing a command's exit code.** Ghostty reads the shell's
+  end-of-command mark with its exit code (OSC 133;D), but passes the code
+  only to its own notification code, never to the app embedding it. The mark
+  crosses from the IO thread to the main thread as a `stop_command` message
+  in the app's mailbox, which only Roost's loop empties. So Roost empties it
+  itself: `tickApp` in `terminal_pane.zig` does what `App.tick` does and
+  notes each start and end in the panes `roost shell` follows. Reading the
+  queue just before `App.tick` would race the IO thread, which can push the
+  mark while `tick` drains. `tickApp` mirrors `drainMailbox`, whose helpers
+  are private, with an exhaustive switch, so a new message type stops the
+  build. Recheck it against `App.zig` when bumping Ghostty.
 - **System libraries.** `build.sh` passes `-fsys=fontconfig`, `freetype`,
   `harfbuzz`, `libpng` and `zlib`. Ghostty otherwise bundles its own copies,
   while GTK loads the system ones; with two copies in one process, a font
@@ -75,11 +86,11 @@ touching layout or app code.
 | File | What it does |
 | --- | --- |
 | `src/main_roost.zig` | Entry point: runs a `roost` command, or starts the window. |
-| `src/roost/cli.zig` | The `roost` commands (`status`, `scratch`, `output`, `run`, `open`): find the window's socket, ask, and print. |
+| `src/roost/cli.zig` | The `roost` commands (`status`, `scratch`, `output`, `run`, `open`, `shell`, `close`, `reopen`, `reload`): find the window's socket, ask, and print. |
 | `src/roost/app.zig` | Startup, the window, the main loop, actions, dialogs, settings, and the wired-actions runner. |
 | `src/roost/tree.zig` | The GTK side of the pane tree: a paned per split, a header box per pane, the widget moves for split, close and swap, and agent polling. |
 | `src/roost/layout.zig` | `Workspace`, the thin layer between the app and the tree. |
-| `src/roost/terminal_pane.zig` | The `TerminalPane` interface and its Ghostty backend. |
+| `src/roost/terminal_pane.zig` | The `TerminalPane` interface and its Ghostty backend, and Roost's run of Ghostty's app loop (`tickApp`). |
 | `src/roost/scratchpad_pane.zig` | The Markdown scratchpad: live styling, autosave, and a GIO watch on its file for outside changes. |
 | `src/roost/ipc.zig` | The socket (hook messages and requests) and desktop notifications. |
 | `src/roost/files_pane.zig` | The Files pane's yazi command: the project's `files-dir` and `files-sort`, and the yazi config built for a sort. |
@@ -101,6 +112,7 @@ touching layout or app code.
 | `src/roost/core/scratch_sync.zig` | What the Scratchpad does when its file changes on disk: reload, ignore, or back up before the next save. |
 | `src/roost/hypr.zig` | Hyprland: each Roost window's workspace, and the rules and moves that put reopened windows back. |
 | `src/roost/core/services.zig` | Services' approvals, log paths, restart backoff, and what a reload hands over. |
+| `src/roost/core/shell_run.zig` | `roost shell`: which Shell pane takes a command, and following it from typed to ended. |
 | `src/roost/core/held_text.zig` | Output waiting for an Agent pane's agent to be free: the queue, its limit, and when to paste and press Enter. |
 | `src/roost/core/reload_wait.zig` | When a window asked to reload by `roost reload` may go ahead, and what it's waiting for, in words. |
 | `src/roost/core/shell_env.zig` | Your login shell's environment, as services and actions get it: the script the shell runs, and reading its output. |
@@ -349,7 +361,7 @@ The window replies with one line of JSON and closes.
   newline so they can wait for the answer; `roost-notify` just closes. Reads
   continue until the line is complete, up to 512 KB. Hook lines are still cut
   at 1 KB.
-- **`output`, `actions`, `run` and `open` need more than the workspace,** so
+- **`output`, `actions`, `run`, `open` and `shell` need more than the workspace,** so
   the server hands them to a `Host` (`onControlRequest` in `app.zig`) with a
   `Pending` reply. The host finishes it once, now or later. The connection
   stays open until then, which is how a waited `run` answers when the action
@@ -376,6 +388,36 @@ The window replies with one line of JSON and closes.
   a prompt never blocks the window. It doesn't focus the Editor pane, since
   you may be typing to the agent. Other editors have no such door, so `open`
   says it needs Neovim.
+- **`shell` types into the Shell pane** (`controlShell` in app.zig, rules in
+  `core/shell_run.zig`). It picks the first Shell pane at an empty prompt.
+  "At a prompt" is Ghostty's `cursorIsAtPrompt`, from the shell
+  integration's OSC 133 marks; "empty" means no input cell with text from
+  the prompt's first row to the cursor, since the shell marks what you type
+  as input (133;B). A pane running something, on the alternate screen, with
+  a draft, or without the integration is refused with the reason. With no
+  Shell pane, it opens one beside the focused pane and puts focus back, then
+  waits up to 15 s for its prompt. A new pane starts its shell on its first
+  resize, which doesn't come while the window is off screen, so then it says
+  so.
+- **Typing is a paste, then Enter,** like held text for an agent. The paste
+  is bracketed, so a multi-line command reaches the shell whole, and control
+  characters other than tab and newline are refused, so a command can't
+  break out of the paste. A pane with a run in flight counts as busy, so a
+  second `roost shell` can't type before the shell has started the first.
+- **Following a run.** Just before typing, the pane is watched (`tickApp`
+  notes its 133;C start and 133;D end). A 100 ms timer runs while any run is
+  in flight. Without `wait`, the reply goes out once it's typed and the run
+  is dropped once it starts. With `wait`, the reply carries the exit code
+  and the output once the shell is back at its prompt (or 1 s after the
+  end). The output is the command's output cells between its prompt and the
+  next, Ghostty's own `highlightSemanticContent`, so the typed command and
+  the new prompt stay out; when the prompt has scrolled out of the
+  scrollback, it's what's left above the new prompt. A command the shell
+  hasn't started after 5 s is cancelled with Ctrl+C. That's an unclosed
+  quote or the like, and left there, the next command would be typed into
+  it: with some prompt themes, zsh's integration marks a continuation prompt
+  like a fresh one (its line-init fallback, `133;P;k=i`), so the pane would
+  look empty. One you leave that way yourself can't be told apart.
 - **The agent learns the commands when its conversation starts.** The
   SessionStart hook runs `roost-notify session`, which asks the window for
   `agent-note` and prints the reply. Claude Code adds a SessionStart hook's
@@ -598,7 +640,9 @@ reaches Swift through a C header, the way libghostty does.
 On a Mac, Roost gets only libghostty's public C API (`include/ghostty.h`), not
 the Ghostty internals it uses on Linux. That API covers what a pane needs: a
 surface config carries the command, working directory and environment
-variables, so `ROOST_PANE` still reaches each pane.
+variables, so `ROOST_PANE` still reaches each pane. Its action callback also
+reports a finished command with its exit code, so `roost shell --wait`
+needs no copy of Ghostty's mailbox loop there.
 
 ## Accepted limitations
 

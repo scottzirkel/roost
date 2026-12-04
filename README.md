@@ -85,10 +85,11 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
 - **Services** — actions that keep running, like a dev server: they start with
   the window (after your OK, for a project's own), restart if they crash,
   survive a reload, and log where the agent can read them.
-- **The agent drives the window** — `roost output`, `roost run` and
-  `roost open` let the agent read another pane (that dev server error), run
-  one of your wired actions and get its exit code, or show you a line of code
-  in the Editor pane.
+- **The agent drives the window** — `roost output`, `roost run`,
+  `roost open` and `roost shell` let the agent read another pane (that dev
+  server error), run one of your wired actions and get its exit code, show
+  you a line of code in the Editor pane, or run a command in your Shell pane
+  where you can watch it.
 - **Scratchpad ↔ Agent** — select text (or just a line) in the Scratchpad and
   `Ctrl+Enter` sends it straight to the Agent pane; `Ctrl+Shift+Y` captures the
   Agent pane's output back into the Scratchpad. With `roost scratch`, the agent
@@ -281,8 +282,8 @@ Claude Code adds that note to the conversation.
 
 ### The agent and the rest of the window
 
-The agent, or you, can also read other panes, run your wired actions, and
-point the Editor pane at code:
+The agent, or you, can also read other panes, run your wired actions, point
+the Editor pane at code, and run commands in the Shell pane:
 
 ```sh
 roost output shell             # the end of the Shell pane's screen
@@ -291,6 +292,8 @@ roost output "Run tests"       # a wired action's latest output
 roost run                      # list this window's wired actions
 roost run "Run tests" --wait   # run one, print its output, exit with its code
 roost open src/app.zig:42      # show line 42 in the Editor pane
+roost shell "make test"        # type a command into the Shell pane and run it
+roost shell --wait "make test" # the same, then print its output and exit with its code
 ```
 
 So you can ask Claude about "the error in the shell", or to "run the tests
@@ -301,6 +304,16 @@ send it. Without it, the action runs as if you'd picked it from the menu.
 `roost open` needs the Editor pane to run Neovim, which it does when `$EDITOR`
 is `nvim` or unset. Roost starts that Neovim listening on a private socket,
 and moves it there without taking focus from the pane you're typing in.
+
+`roost shell` runs the command where you can see it: in the Shell pane, which
+keeps its scrollback, and where `Ctrl+C` stops it. Unlike `roost run`, it runs
+whatever it's given, so Claude Code still asks you first, and the agent is
+told never to add it to Claude's allow list. It types only into a Shell pane
+at an empty prompt, so it won't type into a running program or onto
+something you're typing; it says why instead. With no Shell pane, it opens
+one beside the focused pane, leaving your focus where it is. It needs the
+shell integration Ghostty adds to bash, zsh and fish, which is on by
+default.
 
 ### On the Omarchy bar
 

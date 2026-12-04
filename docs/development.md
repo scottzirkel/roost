@@ -163,6 +163,12 @@ in testing. Drive behavior another way:
   session before Roost;
 - reading its debug log from stderr.
 
+A pane added after a hidden test window opens never starts: Ghostty creates
+a surface's terminal on its first resize, and a window on a hidden special
+workspace isn't laid out again. The panes of the layout it opens with start
+fine. So test what needs a new pane, such as `roost shell` opening a Shell
+pane, from a layout that already has it, or in a visible window.
+
 Unix socket paths are limited to 108 bytes, and scratch directories are often
 longer. Put test sockets in `$XDG_RUNTIME_DIR`, and don't name them
 `roost-*.sock`: Roost sweeps those at startup.

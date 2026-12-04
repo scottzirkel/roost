@@ -14,6 +14,7 @@
 const std = @import("std");
 
 const configpkg = @import("../config.zig");
+const CoreApp = @import("../App.zig");
 const Surface = @import("../apprt/gtk/class/surface.zig").Surface;
 const Application = @import("../apprt/gtk/class/application.zig").Application;
 const Config = @import("../apprt/gtk/class/config.zig").Config;
@@ -23,6 +24,8 @@ const terminal = @import("../terminal/main.zig");
 
 const gtk = @import("gtk");
 const gobject = @import("gobject");
+
+const shell_run = @import("core/shell_run.zig");
 
 const log = std.log.scoped(.roost_pane);
 
@@ -170,6 +173,45 @@ pub const TerminalPane = union(enum) {
     pub fn atPrompt(self: *TerminalPane) bool {
         switch (self.*) {
             inline else => |*b| return b.atPrompt(),
+        }
+    }
+
+    /// Where the pane's shell stands, for `roost shell`: at an empty prompt,
+    /// at a prompt with text typed, running something, never reporting a
+    /// prompt (no shell integration), or not started yet.
+    pub fn promptState(self: *TerminalPane) shell_run.Prompt {
+        switch (self.*) {
+            inline else => |*b| return b.promptState(),
+        }
+    }
+
+    /// Start following the commands this pane's shell starts and ends (see
+    /// `tickApp`). False when the pane can't be followed yet.
+    pub fn watchCommands(self: *TerminalPane) bool {
+        switch (self.*) {
+            inline else => |*b| return b.watchCommands(),
+        }
+    }
+
+    /// What the shell reported since `watchCommands`.
+    pub fn commandMarks(self: *TerminalPane) CommandMarks {
+        switch (self.*) {
+            inline else => |*b| return b.commandMarks(),
+        }
+    }
+
+    pub fn unwatchCommands(self: *TerminalPane) void {
+        switch (self.*) {
+            inline else => |*b| b.unwatchCommands(),
+        }
+    }
+
+    /// The output of the command that just ended: everything it printed
+    /// between its prompt and the next one. Owned by `alloc`; null if the
+    /// pane can't be read.
+    pub fn lastCommandOutput(self: *TerminalPane, alloc: std.mem.Allocator) ?[:0]const u8 {
+        switch (self.*) {
+            inline else => |*b| return b.lastCommandOutput(alloc),
         }
     }
 
@@ -385,6 +427,9 @@ pub const GhosttyTerminalPane = struct {
     }
 
     fn destroy(self: *GhosttyTerminalPane) void {
+        // Forget its commands first: the surface is freed later, and another
+        // could be allocated at the same address.
+        if (self.surface.core()) |core| unwatch(core);
         // Ask the surface to close. It owns its own teardown (renderer/IO
         // threads) in response to this.
         self.surface.close();
@@ -405,6 +450,85 @@ pub const GhosttyTerminalPane = struct {
         core.renderer_state.mutex.lock();
         defer core.renderer_state.mutex.unlock();
         return core.io.terminal.cursorIsAtPrompt();
+    }
+
+    fn promptState(self: *GhosttyTerminalPane) shell_run.Prompt {
+        // Ghostty creates the terminal on the surface's first resize.
+        const core = self.surface.core() orelse return .starting;
+        if (core.child_exited) return .running;
+        core.renderer_state.mutex.lock();
+        defer core.renderer_state.mutex.unlock();
+        const t = &core.io.terminal;
+        // A full-screen program, such as an editor, is never at a prompt.
+        if (t.screens.active_key == .alternate) return .running;
+        const screen = t.screens.active;
+        if (!screen.semantic_prompt.seen) return .no_marks;
+        if (!t.cursorIsAtPrompt()) return .running;
+        // Text after the prompt is a draft: the shell marks what you type as
+        // input (OSC 133;B). Look from the prompt's first row, so a command
+        // still open on an earlier line (an unclosed quote, at PS2) counts,
+        // while a two-line prompt has no input on its first line. Blanks and
+        // spaces are what's left of an erased draft.
+        const cursor = screen.cursor.page_pin.*;
+        var prompts = cursor.promptIterator(.left_up, null);
+        const first = prompts.next() orelse cursor;
+        var rows = first.rowIterator(.right_down, cursor);
+        while (rows.next()) |row| for (row.cells(.all)) |cell| {
+            if (cell.semantic_content != .input or !cell.hasText()) continue;
+            if (cell.codepoint() != ' ') return .typing;
+        };
+        return .ready;
+    }
+
+    fn watchCommands(self: *GhosttyTerminalPane) bool {
+        const core = self.surface.core() orelse return false;
+        for (&watches) |*slot| if (slot.*) |*w| if (w.core == core) {
+            w.marks = .{};
+            return true;
+        };
+        for (&watches) |*slot| if (slot.* == null) {
+            slot.* = .{ .core = core };
+            return true;
+        };
+        return false;
+    }
+
+    fn commandMarks(self: *GhosttyTerminalPane) CommandMarks {
+        const core = self.surface.core() orelse return .{};
+        for (watches) |slot| if (slot) |w| if (w.core == core) return w.marks;
+        return .{};
+    }
+
+    fn unwatchCommands(self: *GhosttyTerminalPane) void {
+        unwatch(self.surface.core() orelse return);
+    }
+
+    fn lastCommandOutput(self: *GhosttyTerminalPane, alloc: std.mem.Allocator) ?[:0]const u8 {
+        const core = self.surface.core() orelse return null;
+        core.renderer_state.mutex.lock();
+        defer core.renderer_state.mutex.unlock();
+        const screen = core.io.terminal.screens.get(.primary) orelse return null;
+        const cursor = screen.cursor.page_pin.*;
+        // The prompts above the cursor, newest first: the one the shell drew
+        // after the command (unless it hasn't yet), then the command's own.
+        var it = cursor.promptIterator(.left_up, null);
+        const now_showing = if (cursor.rowAndCell().row.semantic_prompt != .none) it.next() else null;
+        const sel: terminal.Selection = if (it.next()) |prompt| sel: {
+            // From the command's prompt to the next one, output cells only,
+            // so the typed command and the new prompt stay out.
+            const hl = screen.pages.highlightSemanticContent(prompt, .output) orelse return alloc.dupeZ(u8, "") catch null;
+            break :sel .init(hl.start, hl.end, false);
+        } else sel: {
+            // Its prompt is gone: scrolled out of the scrollback, or the
+            // command cleared the screen. Take everything above the prompt.
+            var end = cursor;
+            if (now_showing) |p| {
+                end = p.up(1) orelse return alloc.dupeZ(u8, "") catch null;
+                end.x = end.node.data.size.cols - 1;
+            }
+            break :sel .init(screen.pages.getTopLeft(.screen), end, false);
+        };
+        return screen.selectionString(alloc, .{ .sel = sel, .trim = true }) catch null;
     }
 
     fn matchesSurface(self: *GhosttyTerminalPane, surface: *Surface) bool {
@@ -430,3 +554,95 @@ pub const GhosttyTerminalPane = struct {
         );
     }
 };
+
+// --- Commands a shell starts and ends (`roost shell --wait`) ---------------
+
+/// What a watched pane's shell reported since the watch began.
+pub const CommandMarks = struct {
+    /// A command started (OSC 133;C).
+    started: bool = false,
+    /// It ended with this exit code (OSC 133;D). Set only after `started`,
+    /// and then kept: a later command doesn't replace it.
+    ended: ?u8 = null,
+};
+
+const Watch = struct {
+    /// Compared, never dereferenced: `destroy` drops the entry first.
+    core: *const CoreSurface,
+    marks: CommandMarks = .{},
+};
+
+/// Panes being followed. One `roost shell` per Shell pane at a time, so a few
+/// slots are plenty.
+var watches: [8]?Watch = @splat(null);
+
+fn unwatch(core: *const CoreSurface) void {
+    for (&watches) |*slot| if (slot.*) |w| if (w.core == core) {
+        slot.* = null;
+    };
+}
+
+/// Note a command starting or ending in a watched pane. `message` is on its
+/// way to the surface.
+fn noteCommand(core: *const CoreSurface, message: apprt.surface.Message) void {
+    switch (message) {
+        .start_command, .stop_command => {},
+        else => return,
+    }
+    for (&watches) |*slot| if (slot.*) |*w| if (w.core == core) {
+        if (w.marks.ended != null) return;
+        switch (message) {
+            .start_command => w.marks.started = true,
+            // Ghostty already reads a mark without a code as 0.
+            .stop_command => |code| if (w.marks.started) {
+                w.marks.ended = code orelse 0;
+            },
+            else => {},
+        }
+        return;
+    };
+}
+
+/// Run Ghostty's app loop once: what `App.tick` does, plus noting each
+/// command a watched pane's shell starts and ends.
+///
+/// WHY: Ghostty's terminal reads the shell's end-of-command mark with its
+/// exit code (OSC 133;D), but passes the code only to its own notification
+/// code (`commandFinished` in the GTK surface), never to the app embedding
+/// it. The mark crosses threads as a `stop_command` message in the app
+/// mailbox, which only this loop empties, so this is where Roost can see it
+/// without patching Ghostty. Reading the queue before `App.tick` empties it
+/// would race the IO thread: a mark pushed while `tick` drains is never seen.
+///
+/// So this mirrors `drainMailbox` in Ghostty's `App.zig` (1.3.1), whose
+/// `surfaceMessage` and `redrawSurface` are private. The switch is
+/// exhaustive, so a message Ghostty adds stops the build. Recheck it against
+/// `App.zig` when upgrading Ghostty.
+pub fn tickApp(app: *CoreApp, rt_app: *apprt.App) !void {
+    while (app.mailbox.pop()) |message| {
+        switch (message) {
+            .open_config => try app.performAction(rt_app, .open_config),
+            .new_window => |msg| try app.newWindow(rt_app, msg),
+            .close => |surface| app.closeSurface(surface),
+            .surface_message => |msg| {
+                noteCommand(msg.surface, msg.message);
+                // The surface may have closed since the message was sent.
+                for (app.surfaces.items) |v| if (v.core() == msg.surface) {
+                    try msg.surface.handleMessage(msg.message);
+                    break;
+                };
+            },
+            .redraw_surface => |surface| {
+                for (app.surfaces.items) |v| if (v == surface) {
+                    _ = try rt_app.performAction(.{ .surface = surface.core() }, .render, {});
+                    break;
+                };
+            },
+            // Ghostty stops draining here, so the app can quit quickly.
+            .quit => {
+                try app.performAction(rt_app, .quit);
+                return;
+            },
+        }
+    }
+}

@@ -30,6 +30,7 @@ const internal_os = @import("../os/main.zig");
 const Config = @import("config.zig").Config;
 
 const layout = @import("layout.zig");
+const terminal_pane = @import("terminal_pane.zig");
 const Workspace = layout.Workspace;
 const tree = @import("tree.zig");
 const project = @import("project.zig");
@@ -44,6 +45,7 @@ const control = @import("core/control.zig");
 const resume_core = @import("core/resume.zig");
 const held_text = @import("core/held_text.zig");
 const reload_wait = @import("core/reload_wait.zig");
+const shell_run = @import("core/shell_run.zig");
 const project_scripts = @import("core/project_scripts.zig");
 const palette_rules = @import("core/palette.zig");
 const editor_remote = @import("editor_remote.zig");
@@ -622,11 +624,12 @@ pub fn run() !void {
 
     // 9. Run our own loop, ticking the core app each iteration. It never ends
     //    normally: closing the window exits the process (`exitNow`), so the
-    //    deferred teardown above runs only when a tick fails.
+    //    deferred teardown above runs only when a tick fails. `tickApp` is
+    //    `app.tick` plus noting each shell command's end, for `roost shell`.
     log.debug("entering roost runloop", .{});
     while (true) {
         _ = glib.MainContext.iteration(ctx, 1);
-        try app.tick(&app_runtime);
+        try terminal_pane.tickApp(app, &app_runtime);
     }
 }
 
@@ -3167,6 +3170,7 @@ fn onControlRequest(ctx: *anyopaque, req: control.Request, reply: *ipc.Server.Pe
         },
         .output => |o| controlOutput(a, o, reply),
         .open => |o| editor_remote.open(a.alloc, a.workspace.editorLink(), o, reply),
+        .shell => |r| controlShell(a, r, reply),
         .close => {
             // The user confirmed in `roost close --all`, so no dialog. Answer
             // first, then quit a moment later so the answer can go out.
@@ -3177,6 +3181,132 @@ fn onControlRequest(ctx: *anyopaque, req: control.Request, reply: *ipc.Server.Pe
         .reload => |r| controlReload(a, r, reply),
         else => reply.finish(.{ .@"error" = "This request isn't one the window answers here." }),
     }
+}
+
+// --- `roost shell` (rules in core/shell_run.zig) ------------------------------
+
+/// A command `roost shell` typed into a Shell pane, or will type once a new
+/// one shows its prompt, and the caller still owed an answer.
+const ShellRun = struct {
+    run: shell_run.Run,
+    /// Owned. Typed at once, or once a new Shell pane shows its prompt.
+    command: [:0]u8,
+    /// Finished once the command is typed, or with `wait` once it ends.
+    reply: ?*ipc.Server.Pending,
+};
+
+/// Runs in flight. A pane with one counts as busy, so a second `roost shell`
+/// can't type over a command the shell hasn't started yet.
+var shell_runs: std.ArrayListUnmanaged(*ShellRun) = .empty;
+/// The timer that follows them; 0 while there are none.
+var shell_timer: c_uint = 0;
+/// How often a run is checked. A waited command answers within this of
+/// ending.
+const shell_tick_ms = 100;
+
+fn controlShell(a: *AppContext, r: control.Request.Shell, reply: *ipc.Server.Pending) void {
+    var buf: [32]shell_run.Candidate = undefined;
+    const shells = a.workspace.shellCandidates(&buf);
+    for (shells) |*c| c.claimed = shellClaimed(c.id);
+    const now = std.time.milliTimestamp();
+    const pane: u32, const phase: shell_run.Run.Phase = switch (shell_run.pick(shells)) {
+        .busy => |why| return reply.finish(.{ .@"error" = why }),
+        .pane => |id| .{ id, .typed },
+        .open => .{ a.workspace.openShell() orelse return reply.finish(.{ .@"error" = "There's no Shell pane, and Roost couldn't open one." }), .opening },
+    };
+    const sr = a.alloc.create(ShellRun) catch return reply.finish(.{ .@"error" = "Out of memory." });
+    sr.* = .{
+        .run = .init(pane, r.wait, phase, now),
+        .command = a.alloc.dupeZ(u8, r.command) catch {
+            a.alloc.destroy(sr);
+            return reply.finish(.{ .@"error" = "Out of memory." });
+        },
+        .reply = reply,
+    };
+    shell_runs.append(a.alloc, sr) catch {
+        freeShellRun(a, sr);
+        return reply.finish(.{ .@"error" = "Out of memory." });
+    };
+    if (phase == .typed and !typeShellRun(a, sr, now)) {
+        _ = shell_runs.pop();
+        freeShellRun(a, sr);
+        return reply.finish(.{ .@"error" = "Roost couldn't follow the Shell pane, so nothing was typed." });
+    }
+    if (shell_timer == 0) shell_timer = glib.timeoutAdd(shell_tick_ms, onShellTick, a);
+}
+
+fn shellClaimed(pane: u32) bool {
+    for (shell_runs.items) |sr| if (sr.run.pane == pane) return true;
+    return false;
+}
+
+/// Type the run's command and press Enter, following the pane's commands
+/// from just before, so the start can't slip past. Without `wait`, that's
+/// the answer. False when nothing was typed: the pane can't be followed.
+fn typeShellRun(a: *AppContext, sr: *ShellRun, now: i64) bool {
+    const term = a.workspace.terminalById(sr.run.pane) orelse return false;
+    if (!term.watchCommands()) {
+        log.warn("roost shell: can't follow pane {d}, so not typing", .{sr.run.pane});
+        return false;
+    }
+    term.sendText(sr.command);
+    term.sendInput("\r");
+    sr.run.typed(now);
+    log.info("roost shell: typed {d} bytes into pane {d}", .{ sr.command.len, sr.run.pane });
+    if (!sr.run.wait) if (sr.reply) |r| {
+        r.finish(.{ .ok = true });
+        sr.reply = null;
+    };
+    return true;
+}
+
+fn onShellTick(data: ?*anyopaque) callconv(.c) c_int {
+    const a: *AppContext = @ptrCast(@alignCast(data orelse return 0));
+    const now = std.time.milliTimestamp();
+    var i: usize = 0;
+    while (i < shell_runs.items.len) {
+        const sr = shell_runs.items[i];
+        const term = a.workspace.terminalById(sr.run.pane);
+        const view: shell_run.View = if (term) |t| view: {
+            const marks = t.commandMarks();
+            break :view .{ .alive = true, .prompt = t.promptState(), .started = marks.started, .ended = marks.ended };
+        } else .{ .alive = false, .prompt = .running };
+        var step = sr.run.step(now, view);
+        if (step == .type_now and !typeShellRun(a, sr, now)) step = .not_ready;
+        switch (step) {
+            .wait, .type_now => {
+                i += 1;
+                continue;
+            },
+            .done => if (sr.reply) |r| {
+                const out = term.?.lastCommandOutput(a.alloc);
+                defer if (out) |o| a.alloc.free(o);
+                r.finish(.{ .code = sr.run.code, .text = shell_run.tail(out orelse "", run_output_max) });
+                sr.reply = null;
+            },
+            .drop => {},
+            .gone, .not_ready, .not_shown, .not_started => {
+                log.info("roost shell: pane {d}: {t}", .{ sr.run.pane, step });
+                // Unstarted, it's half a command the next one would land in.
+                if (step == .not_started) if (term) |t| t.sendInput("\x03");
+                if (sr.reply) |r| {
+                    r.finish(.{ .@"error" = shell_run.Run.failure(step) });
+                    sr.reply = null;
+                }
+            },
+        }
+        if (term) |t| t.unwatchCommands();
+        _ = shell_runs.orderedRemove(i);
+        freeShellRun(a, sr);
+    }
+    if (shell_runs.items.len > 0) return 1;
+    shell_timer = 0;
+    return 0;
+}
+
+fn freeShellRun(a: *AppContext, sr: *ShellRun) void {
+    a.alloc.free(sr.command);
+    a.alloc.destroy(sr);
 }
 
 /// Quit as `roost close --all` asked: the normal quit, minus its question.
