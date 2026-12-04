@@ -148,7 +148,9 @@ pub const Pick = union(enum) {
 
 /// The pane a message for pane `to` (0 for the agent) goes to, among
 /// `panes` in tree order. `from` is the sender's pane id when it's in the
-/// same window, so it never messages itself. Reasons may live in `buf`.
+/// same window, so it never messages itself; null from another window,
+/// whose agent can't run commands here (`caller.zig`). Reasons may live in
+/// `buf`.
 pub fn pick(buf: []u8, panes: []const Candidate, to: u32, from: ?u32) Pick {
     if (to == 0) {
         var only_self = false;
@@ -171,7 +173,7 @@ pub fn pick(buf: []u8, panes: []const Candidate, to: u32, from: ?u32) Pick {
     if (p.role != .agent) return .{ .refused = std.fmt.bufPrint(buf, "Pane {d} is a {s} pane. roost send only messages agents.{s}", .{
         to,
         p.role.title(),
-        if (p.role == .shell) " To run a command there, use roost shell." else "",
+        if (p.role == .shell and from != null) " To run a command there, use roost shell." else "",
     }) catch "That pane isn't an Agent pane." };
     return .{ .pane = p.id };
 }
@@ -349,6 +351,8 @@ test "pick: the other agent, a pane by number, and why not" {
     try testing.expectEqualStrings("That's your own pane.", pick(&buf, &panes, 1, 7).refused);
     try testing.expectEqualStrings("Pane 2 is a Shell pane. roost send only messages agents. To run a command there, use roost shell.", pick(&buf, &panes, 2, 7).refused);
     try testing.expectEqualStrings("Pane 4 is a Git pane. roost send only messages agents.", pick(&buf, &panes, 4, null).refused);
+    // From another window, no pointing at roost shell, which won't take it.
+    try testing.expectEqualStrings("Pane 2 is a Shell pane. roost send only messages agents.", pick(&buf, &panes, 2, null).refused);
     try testing.expectEqualStrings("There's no pane 5. The window has 4, numbered from 1 like Alt+1...9.", pick(&buf, &panes, 5, null).refused);
 
     const one = [_]Candidate{ .{ .id = 1, .role = .agent }, .{ .id = 2, .role = .shell } };

@@ -28,7 +28,8 @@
 //!     reload {"cancel":true}         ->  {"ok":true,"text":"Reload cancelled."}
 //! A request the window can't carry out gets {"error":"..."}. A waited `run`
 //! or `shell`, and `open`, answer later, when the work is done, on the same
-//! connection.
+//! connection. `run` and `shell` are taken only from processes running in
+//! the window itself (`Request.ownWindowOnly`).
 //!
 //! Request words never collide with hook events (`core/hook_msg.zig`), so the
 //! server tries this parser first. An older Roost reads a request as an
@@ -138,6 +139,16 @@ pub const Request = union(enum) {
         /// 1-based; 0 means the start of the line.
         col: u32 = 0,
     };
+
+    /// Whether the window takes this request only from its own panes
+    /// (`core/caller.zig`): the ones that run commands there. Another
+    /// window's agent messages this window's agent instead (`send`).
+    pub fn ownWindowOnly(self: Request) bool {
+        return switch (self) {
+            .shell, .run => true,
+            else => false,
+        };
+    }
 
     /// The request on one line, or null when the line isn't one (it may be a
     /// hook message). Strings live in `arena`.
@@ -627,6 +638,17 @@ test "request: sender and send, with the sender passed along" {
     const reply = try Reply.parse(a, rw.buffered());
     try testing.expectEqual(@as(u32, 2), reply.from.?.number);
     try testing.expectEqualStrings("agent", reply.from.?.role);
+}
+
+test "request: only run and shell need to come from the window itself" {
+    try testing.expect((Request{ .shell = .{ .command = "ls" } }).ownWindowOnly());
+    try testing.expect((Request{ .run = .{ .label = "Run tests" } }).ownWindowOnly());
+    // Messages, reading and the window-wide commands come from anywhere.
+    try testing.expect(!(Request{ .send = .{ .text = "hi" } }).ownWindowOnly());
+    try testing.expect(!(Request{ .output = .{ .target = "shell" } }).ownWindowOnly());
+    try testing.expect(!(@as(Request, .status)).ownWindowOnly());
+    try testing.expect(!(@as(Request, .close)).ownWindowOnly());
+    try testing.expect(!(Request{ .reload = .{} }).ownWindowOnly());
 }
 
 test "tailLines: the last lines, without the blank rows below" {

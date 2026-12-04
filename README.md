@@ -303,6 +303,9 @@ So you can ask Claude about "the error in the shell", or to "run the tests
 action". `roost run` only runs actions you defined, never other commands. With
 `--wait`, the output goes to the caller instead of where the action's routes
 send it. Without it, the action runs as if you'd picked it from the menu.
+`roost run` and `roost shell` take requests only from the window's own
+panes, so an agent in another Roost window can't run anything in yours. It
+can message your agent with `roost send`, and your agent decides.
 
 `roost open` needs the Editor pane to run Neovim, which it does when `$EDITOR`
 is `nvim` or unset. Roost starts that Neovim listening on a private socket,

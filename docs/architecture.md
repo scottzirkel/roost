@@ -115,6 +115,7 @@ touching layout or app code.
 | `src/roost/core/shell_run.zig` | `roost shell`: which Shell pane takes a command, and following it from typed to ended. |
 | `src/roost/core/held_text.zig` | Output waiting for an Agent pane's agent to be free: the queue, its limit, and when to paste and press Enter. |
 | `src/roost/core/agent_msg.zig` | `roost send`: where a message goes, its label, and the limit on messages back and forth. |
+| `src/roost/core/caller.zig` | Whether a request came from a process inside the window, for the requests only its own panes may send. |
 | `src/roost/core/reload_wait.zig` | When a window asked to reload by `roost reload` may go ahead, and what it's waiting for, in words. |
 | `src/roost/core/shell_env.zig` | Your login shell's environment, as services and actions get it: the script the shell runs, and reading its output. |
 | `src/roost/core/resume.zig` | Starting an Agent pane with its saved conversation (resume, or ask first), and the list `roost close --all` saves. |
@@ -419,6 +420,18 @@ The window replies with one line of JSON and closes.
   it: with some prompt themes, zsh's integration marks a continuation prompt
   like a fresh one (its line-init fallback, `133;P;k=i`), so the pane would
   look empty. One you leave that way yourself can't be told apart.
+- **`run` and `shell` come only from the window's own panes**
+  (`core/caller.zig`). They run commands in the window's project, so only
+  its own agent, or you, should send them. The window reads which process
+  connected (`SO_PEERCRED`) and walks up its parents through
+  `/proc/<pid>/stat`. A process in one of its panes, or a tool its agent
+  ran, reaches the window's own pid; anything else is refused and told to
+  message that window's agent with `roost send` instead. So another
+  window's agent can ask, and this window's agent decides what to run,
+  under its own permissions. A process a pane started and then left behind
+  (`setsid`, its parent gone) reads as outside. It isn't a wall against a
+  hostile program, which could type into a terminal some other way; it
+  keeps one window's agent out of another window's shell.
 - **`send` messages another agent** (`roost send`, rules in
   `core/agent_msg.zig`). The CLI first asks its own window `sender`, with
   its `ROOST_PANE`, and gets back the pane's number, role and hop count.

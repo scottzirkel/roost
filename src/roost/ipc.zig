@@ -29,7 +29,8 @@
 //! and, when asked, rewrite the Scratchpad. `output`, `actions`, `run`,
 //! `open` and `shell` need the window's panes, actions and editor, so the
 //! `Host` (app.zig) answers them, through a `Pending` reply it can finish
-//! later.
+//! later. `run` and `shell` are taken only from processes running inside
+//! this window (`core/caller.zig`).
 //!
 //! Hook names feed `claude_hooks.Liveness`: when the hooks that do run say one
 //! that's installed never has, the server warns once with a notification.
@@ -58,6 +59,7 @@ const control = @import("core/control.zig");
 const git_head = @import("core/git_head.zig");
 const agent_msg = @import("core/agent_msg.zig");
 const held_text = @import("core/held_text.zig");
+const caller = @import("core/caller.zig");
 
 const log = std.log.scoped(.roost_ipc);
 
@@ -323,6 +325,13 @@ pub const Server = struct {
     /// write is asynchronous for the same reason the read is: a client that
     /// asks and never reads must not stall the window.
     fn answer(self: *Server, connection: *gio.SocketConnection, req: control.Request) void {
+        if (req.ownWindowOnly() and !fromInside(connection)) {
+            log.info("refused a request from outside this window's panes", .{});
+            var out: std.Io.Writer.Allocating = .init(self.alloc);
+            defer out.deinit();
+            (control.Reply{ .@"error" = caller.refusal }).write(&out.writer) catch return;
+            return self.send(connection, out.written());
+        }
         switch (req) {
             .output, .actions, .run, .open, .shell, .close, .reload => {
                 const host = self.host orelse {
@@ -343,6 +352,26 @@ pub const Server = struct {
         defer out.deinit();
         self.reply(req, &out.writer) catch return;
         self.send(connection, out.written());
+    }
+
+    /// Whether the process on the other end of `connection` runs inside this
+    /// window: one of its panes, or something started from one
+    /// (`core/caller.zig`).
+    fn fromInside(connection: *gio.SocketConnection) bool {
+        const fd = connection.getSocket().getFd();
+        const Cred = extern struct { pid: i32, uid: u32, gid: u32 };
+        var cred: Cred = .{ .pid = 0, .uid = 0, .gid = 0 };
+        posix.getsockopt(fd, posix.SOL.SOCKET, posix.SO.PEERCRED, std.mem.asBytes(&cred)) catch return false;
+        return caller.insideWindow(cred.pid, std.os.linux.getpid(), procParent);
+    }
+
+    /// A process's parent, from `/proc/<pid>/stat`.
+    fn procParent(pid: i32) ?i32 {
+        var path_buf: [32]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return null;
+        var buf: [512]u8 = undefined;
+        const stat = std.fs.cwd().readFile(path, &buf) catch return null;
+        return caller.parentFromStat(stat);
     }
 
     /// Write `bytes` to the client asynchronously, then close the connection.
