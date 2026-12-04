@@ -3,7 +3,7 @@
 What's next for Roost, in order. Finished work lives in the git log, and how
 things work lives in [docs/architecture.md](docs/architecture.md).
 
-Last updated 2026-12-03.
+Last updated 2026-12-04.
 
 ## Now: ideas from Solo
 
@@ -37,16 +37,73 @@ into the agent. Each new `roost` command gets a line in the agent's note
   `actions.json`, list the scripts in its `composer.json`, `package.json`,
   `Makefile` or `justfile` in the action menu, ready to run or save.
 
+## Now: ideas from Rex
+
+[Rex](https://www.superlogical.com/rex) is a terminal and session manager
+built on libghostty, from the company of Ghostty's creator. It isn't a coding
+workspace, but these parts of it fit Roost.
+
+- **Run a command in the Shell pane.** `roost shell "make test"` types a
+  command into the window's Shell pane and runs it there, where you can watch
+  it, scroll back through it and stop it. With no Shell pane, it opens one.
+  `--wait` returns when the command ends, with its exit status: Ghostty's
+  shell integration reports finished commands (`command_finished`), so check
+  whether Roost can hear that without patching Ghostty. Rex opens a new pane
+  below instead; using the Shell pane keeps your layout. Unlike `roost run`,
+  this runs whatever the agent writes. Claude Code's permission prompt still
+  shows the command, inside the `roost shell` call, so the agent's note
+  should say not to add `roost shell` to Claude's allow list.
+- **Let one agent message another.** `roost send <pane> "<text>"` types into
+  another pane, such as a second Agent pane. It uses the same rule as the
+  held text above: never paste into an agent that is busy or showing a
+  prompt.
+- **Resume agents besides Claude.** A reload brings back only Claude's
+  conversation. Rex has resume rules for Codex, opencode, Gemini CLI and
+  others. Most of these CLIs can continue the last session in a folder, so
+  Roost needs no session id for them. Probe each CLI's flag before adding
+  its rule. Do this with the next item.
+- **Move what each pane runs into `core/`:** the Agent pane's resume command,
+  the Editor pane's Neovim address, and the Files pane's yazi config. They
+  are plain data but still live in `tree.zig`, and the Mac app needs them.
+
+## Next: Ghostty 1.4 and program status
+
+- [ ] Upgrade Ghostty from 1.3.1 to 1.4 or newer. Ghostty 1.4 needs Zig 0.17
+      instead of 0.15.2, so Roost's own Zig code moves to the newer standard
+      library too. Recheck the "Command failed" workaround in
+      [architecture.md](docs/architecture.md), the Arch linker patch, and
+      the NVIDIA pane-close crash below.
+- [ ] Read the program status protocol (OSC 7501). A program reports idle,
+      working, waiting, finished or failed with an escape code, so nothing
+      has to read its screen. Ghostty 1.4's terminal stores it but doesn't
+      pass it to apps yet; Roost can read it from the terminal, the way it
+      reads the screen. Rank it with hooks, above screen reading. Claude Code
+      doesn't send it, so this pays off as other agents adopt it.
+
+## Then: decide whether panes outlive the window
+
+A reload or crash ends every pane's process and loses its scrollback. Only
+Claude's conversation and services come back. Rex keeps every session in a
+server process, so nothing is lost and a reopened window picks up where it
+left off.
+
+- [ ] Design spike: a small Roost session server per machine that owns each
+      pane's process and keeps its screen with libghostty-vt (Ghostty's
+      terminal core, now released as its own library). The window attaches
+      to it. It's the biggest change on this list: everything a program
+      sends (mouse, graphics, titles, shell integration) has to pass through
+      untouched. Decide before building the Mac shell, because the Mac app
+      would become a client of that server. It doesn't affect the rule that
+      the Linux and Mac installs don't sync: each machine has its own server.
+
 ## Later: macOS
 
 A native Mac Roost: a Swift/AppKit shell around libghostty and Roost's shared
 core. GTK has no macOS path, so the shell has to be native; see
 [macOS](docs/architecture.md#macos). The Linux and Mac installs stay
-independent, with no session sync.
+independent, with no session sync. Build it on Ghostty 1.4 or newer, after
+the upgrade above, so `core/` isn't ported to a new Zig twice.
 
-- [ ] Move what each pane runs into `core/`: the Agent pane's resume
-      command, the Editor pane's Neovim address, and the Files pane's yazi
-      config. They are plain data but still live in `tree.zig`.
 - [ ] Wrap `core/` in a C library (`roost.h`), the way Ghostty packages its
       terminal as libghostty.
 - [ ] Spike: one Mac window with a Ghostty terminal running Claude, plus hook
