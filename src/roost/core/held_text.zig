@@ -18,8 +18,10 @@
 //!     action, replaces the one waiting, in its place in line. Only the
 //!     latest test result matters, and each text sent costs the agent a turn.
 //!   - Nothing goes in while you're typing to the agent, since its input box
-//!     may hold your draft and Enter would send both. Pressing Enter yourself
-//!     ends that.
+//!     may hold your draft and Enter would send both. Only keys that add
+//!     text count (`noteKey`). Pressing Enter or Ctrl+C ends it, and so does
+//!     Claude's input box showing empty (`claudeInputEmpty`), so deleting
+//!     your draft is enough.
 //!   - Texts still waiting when the pane closes or the window reloads are
 //!     reported as not sent. They aren't replayed later.
 //!
@@ -118,14 +120,45 @@ pub const Queue = struct {
         return n;
     }
 
-    /// A key you pressed in the pane that may have changed the input box.
+    /// Something put text in the agent's input box.
     pub fn noteTyping(self: *Queue) void {
         self.drafting = true;
     }
 
-    /// You pressed Enter in the pane, which sent whatever you typed.
+    /// The input box is empty again: you sent or cleared what you typed.
     pub fn noteSent(self: *Queue) void {
         self.drafting = false;
+    }
+
+    /// A key you pressed in the agent's pane. Only keys that can put text in
+    /// the input box mark a draft; keys that move, delete or switch modes
+    /// don't, since a box they leave with text already had some.
+    pub fn noteKey(self: *Queue, k: Key) void {
+        if (k.super or k.alt) return;
+        if (k.ctrl) {
+            if (k.kind != .char) return;
+            switch (k.char) {
+                // Claude clears its input box; a shell clears its line.
+                'c' => if (!k.shift) self.noteSent(),
+                // Paste (Ghostty's Ctrl+Shift+V, or the agent's Ctrl+V), and
+                // Ctrl+Y, which puts back what Ctrl+U or Ctrl+K took.
+                'v' => self.noteTyping(),
+                'y' => if (!k.shift) self.noteTyping(),
+                else => {},
+            }
+            return;
+        }
+        switch (k.kind) {
+            .char => self.noteTyping(),
+            // Shift+Enter adds a line to a draft; it doesn't send.
+            .enter => if (!k.shift) self.noteSent(),
+            // Tab completes a path or takes a suggestion; Shift+Tab switches
+            // Claude's mode.
+            .tab => if (!k.shift) self.noteTyping(),
+            // Up and Down bring back earlier messages.
+            .history => self.noteTyping(),
+            .other => {},
+        }
     }
 
     /// Decide what to do now, given the agent's state, whether that state
@@ -148,6 +181,49 @@ pub const Queue = struct {
         return if (hooked) .submit else .paste;
     }
 };
+
+/// A key press, as `Queue.noteKey` needs it. The platform maps its own key
+/// codes to this.
+pub const Key = struct {
+    kind: Kind,
+    /// For `char`: the character, lowercase for letters.
+    char: u21 = 0,
+    ctrl: bool = false,
+    shift: bool = false,
+    alt: bool = false,
+    super: bool = false,
+
+    pub const Kind = enum {
+        /// A key that types a character.
+        char,
+        enter,
+        tab,
+        /// Up or Down.
+        history,
+        /// Anything else: arrows, Home, End, Backspace, Delete, Escape,
+        /// function keys and modifiers alone.
+        other,
+    };
+};
+
+/// Whether Claude Code's input box is empty on `screen`, the visible screen
+/// as text. The box is the last line starting with `❯`; earlier ones are
+/// your past messages. False when there's text after `❯`, including a
+/// placeholder or a suggestion, and when no box shows, so an unclear
+/// screen keeps text waiting.
+pub fn claudeInputEmpty(screen: []const u8) bool {
+    const mark = "❯";
+    var last: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, screen, '\n');
+    while (lines.next()) |line| {
+        const t = std.mem.trimLeft(u8, line, " ");
+        if (std.mem.startsWith(u8, t, mark)) last = t[mark.len..];
+    }
+    const rest = last orelse return false;
+    // Spaces only, counting the bytes of a no-break space, which Claude may
+    // draw.
+    return std.mem.indexOfNone(u8, rest, " \t\r\xc2\xa0") == null;
+}
 
 /// The pane header for an Agent pane: its status `badge`, plus how many
 /// texts wait.
@@ -267,4 +343,65 @@ test "the header shows how many wait" {
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("Agent — ✓ done", label(&buf, "Agent — ✓ done", 0));
     try testing.expectEqualStrings("Agent — ● working · 2 waiting", label(&buf, "Agent — ● working", 2));
+}
+
+test "only keys that add text mark a draft" {
+    var q: Queue = .{};
+    // Moving, deleting, switching modes and shortcuts don't.
+    const quiet = [_]Key{
+        .{ .kind = .other },
+        .{ .kind = .tab, .shift = true },
+        .{ .kind = .char, .char = 'o', .ctrl = true },
+        .{ .kind = .char, .char = 'p', .alt = true },
+        .{ .kind = .char, .char = 'h', .super = true },
+        .{ .kind = .char, .char = 'c', .ctrl = true, .shift = true },
+        .{ .kind = .enter, .shift = true },
+    };
+    for (quiet) |k| {
+        q.noteKey(k);
+        try testing.expect(!q.drafting);
+    }
+    const typing = [_]Key{
+        .{ .kind = .char, .char = 'a' },
+        .{ .kind = .char, .char = 'A', .shift = true },
+        .{ .kind = .tab },
+        .{ .kind = .history },
+        .{ .kind = .char, .char = 'v', .ctrl = true, .shift = true },
+        .{ .kind = .char, .char = 'y', .ctrl = true },
+    };
+    for (typing) |k| {
+        q.drafting = false;
+        q.noteKey(k);
+        try testing.expect(q.drafting);
+    }
+}
+
+test "Enter and Ctrl+C end a draft" {
+    var q: Queue = .{ .drafting = true };
+    q.noteKey(.{ .kind = .enter });
+    try testing.expect(!q.drafting);
+    q.drafting = true;
+    q.noteKey(.{ .kind = .char, .char = 'c', .ctrl = true });
+    try testing.expect(!q.drafting);
+}
+
+test "Claude's input box reads empty only when it is" {
+    // Captured from Claude Code 2.1.336 after a turn.
+    const empty =
+        \\❯ Reply with only the word PONG.
+        \\  This is line two of a pasted block.
+        \\● PONG
+        \\✻ Worked for 1s · done 10:34 AM
+        \\────────────────────────────────
+        \\❯ 
+        \\────────────────────────────────
+        \\  …/projects/roost 3f88565  Haiku 5.5 ctx:89%
+        \\  ⏵⏵ auto mode on (shift+tab to cycle)
+    ;
+    try testing.expect(claudeInputEmpty(empty));
+    try testing.expect(claudeInputEmpty("──\n❯\u{a0}\n──"));
+    // A draft, a placeholder, and no box at all keep the text waiting.
+    try testing.expect(!claudeInputEmpty("❯ hi\n──\n❯ fix the login\n──"));
+    try testing.expect(!claudeInputEmpty("──\n❯ Try \"how do I log an error?\"\n──"));
+    try testing.expect(!claudeInputEmpty("Do you want to proceed?\n  1. Yes"));
 }

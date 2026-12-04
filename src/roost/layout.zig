@@ -19,6 +19,7 @@ const Allocator = std.mem.Allocator;
 const gtk = @import("gtk");
 
 const tree = @import("tree.zig");
+const reload_wait = @import("core/reload_wait.zig");
 const Tree = tree.Tree;
 const Surface = @import("../apprt/gtk/class/surface.zig").Surface;
 
@@ -242,6 +243,11 @@ pub const Workspace = struct {
     /// Send held text to agents that are free. See `Tree.deliverHeld`.
     pub fn deliverHeld(self: *Workspace, now_ms: i64) void {
         self.t.deliverHeld(now_ms);
+    }
+
+    /// What a reload would cut off in the panes. See `Tree.reloadBusy`.
+    pub fn reloadBusy(self: *Workspace) reload_wait.Busy {
+        return self.t.reloadBusy();
     }
 
     /// How many texts wait for agents. See `Tree.heldCount`.

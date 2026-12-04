@@ -163,6 +163,16 @@ pub const TerminalPane = union(enum) {
         }
     }
 
+    /// Whether the pane's shell sits at its prompt, so no command of yours
+    /// is running in it. Needs the shell integration Ghostty injects into
+    /// bash, zsh and fish; without it, a pane always looks busy. True once
+    /// the child has exited.
+    pub fn atPrompt(self: *TerminalPane) bool {
+        switch (self.*) {
+            inline else => |*b| return b.atPrompt(),
+        }
+    }
+
     /// Whether this pane is backed by `surface` — used to map a surface
     /// close-request back to the pane that should close.
     pub fn matchesSurface(self: *TerminalPane, surface: *Surface) bool {
@@ -386,6 +396,15 @@ pub const GhosttyTerminalPane = struct {
         // "process exited" overlay). No core yet => nothing running to lose.
         const core = self.surface.core() orelse return false;
         return !core.child_exited;
+    }
+
+    fn atPrompt(self: *GhosttyTerminalPane) bool {
+        const core = self.surface.core() orelse return true;
+        if (core.child_exited) return true;
+        // The same test Ghostty uses to ask before closing a busy surface.
+        core.renderer_state.mutex.lock();
+        defer core.renderer_state.mutex.unlock();
+        return core.io.terminal.cursorIsAtPrompt();
     }
 
     fn matchesSurface(self: *GhosttyTerminalPane, surface: *Surface) bool {

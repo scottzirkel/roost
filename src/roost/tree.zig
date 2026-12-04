@@ -35,6 +35,7 @@ const hook_msg = @import("core/hook_msg.zig");
 const nvim = @import("core/nvim.zig");
 const pane_tree = @import("core/pane_tree.zig");
 const held_text = @import("core/held_text.zig");
+const reload_wait = @import("core/reload_wait.zig");
 const resume_cmd = @import("core/resume.zig");
 const files_pane = @import("files_pane.zig");
 
@@ -908,6 +909,7 @@ pub const Tree = struct {
                 .scratchpad => continue,
             };
             if (!term.hasLiveProcess()) continue;
+            if (leaf.held.len > 0) clearEmptyDraft(self.alloc, leaf, term);
             switch (leaf.held.next(leaf.agent.state, leaf.agent.hooked, now_ms)) {
                 .wait => continue,
                 .submit => {
@@ -938,6 +940,39 @@ pub const Tree = struct {
         const z = self.alloc.dupeZ(u8, text) catch return;
         defer self.alloc.free(z);
         term.sendText(z);
+    }
+
+    /// What in the panes a reload would cut off now: an agent's turn, its
+    /// question, your draft or its waiting output, or a command in a Shell
+    /// pane. The caller adds actions and the Editor.
+    pub fn reloadBusy(self: *Tree) reload_wait.Busy {
+        var busy: reload_wait.Busy = .{};
+        var it = self.panes.leaves();
+        while (it.next()) |n| {
+            const leaf = &n.leaf;
+            const term = switch (leaf.view.pane) {
+                .terminal => |*t| t,
+                .scratchpad => continue,
+            };
+            switch (leaf.role) {
+                .agent => {
+                    if (!term.hasLiveProcess()) continue;
+                    switch (leaf.agent.state) {
+                        .working => busy.agent_working = true,
+                        .blocked => busy.agent_asking = true,
+                        else => {},
+                    }
+                    clearEmptyDraft(self.alloc, leaf, term);
+                    if (leaf.held.drafting) busy.typing = true;
+                    if (leaf.held.len > 0) busy.held = true;
+                },
+                .shell => if (!term.atPrompt()) {
+                    busy.shell = true;
+                },
+                else => {},
+            }
+        }
+        return busy;
     }
 
     /// How many texts wait across every Agent pane.
@@ -1618,25 +1653,37 @@ fn onAgentKeyPressed(
 }
 
 /// Track whether the agent's input box may hold your draft, so held text
-/// waits for you (see `held_text`). Typing marks a draft; a bare Enter sends
-/// it. Keys that never edit the box don't count: modifiers alone, Escape,
-/// paging, and shortcuts with Super or Ctrl+Shift (Roost's and Ghostty's).
+/// waits for you. Maps GDK's key to `held_text.Key`; `Queue.noteKey`
+/// decides which keys count.
 fn noteAgentKey(leaf: *Leaf, keyval: c_uint, state: gdk.ModifierType) void {
-    if (state.super_mask) return;
-    if (state.control_mask and state.shift_mask) return;
-    switch (keyval) {
-        // Shift_L … Hyper_R (incl. Caps Lock), and the ISO level shifts.
-        0xffe1...0xffee, 0xfe01...0xfe0f => return,
-        // Escape, Page_Up, Page_Down.
-        0xff1b, 0xff55, 0xff56 => return,
-        // Return, KP_Enter.
-        0xff0d, 0xff8d => if (!state.shift_mask and !state.control_mask and !state.alt_mask) {
-            leaf.held.noteSent();
-            return;
-        },
-        else => {},
-    }
-    leaf.held.noteTyping();
+    const kind: held_text.Key.Kind = switch (keyval) {
+        0xff0d, 0xff8d => .enter, // Return, KP_Enter
+        0xff09 => .tab,
+        0xfe20 => .tab, // ISO_Left_Tab: Shift+Tab
+        0xff52, 0xff54 => .history, // Up, Down
+        else => if (gdk.keyvalToUnicode(keyval) != 0) .char else .other,
+    };
+    const ch: u21 = if (kind == .char) @intCast(@min(gdk.keyvalToUnicode(keyval), 0x10ffff)) else 0;
+    leaf.held.noteKey(.{
+        .kind = kind,
+        .char = if (ch < 128) std.ascii.toLower(@intCast(ch)) else ch,
+        .ctrl = state.control_mask,
+        .shift = state.shift_mask or keyval == 0xfe20,
+        .alt = state.alt_mask,
+        .super = state.super_mask,
+    });
+}
+
+/// End an Agent pane's draft once Claude's input box shows empty, so text
+/// held for it doesn't wait on a draft you deleted. Only for Claude, whose
+/// box Roost knows, and only while it's done or idle.
+fn clearEmptyDraft(alloc: Allocator, leaf: *Leaf, term: *TerminalPane) void {
+    if (!leaf.held.drafting) return;
+    if (!std.mem.eql(u8, leaf.manifest.id, "claude")) return;
+    if (leaf.agent.state != .done and leaf.agent.state != .idle) return;
+    const screen = term.captureScreen(alloc) orelse return;
+    defer alloc.free(screen);
+    if (held_text.claudeInputEmpty(screen)) leaf.held.noteSent();
 }
 
 /// Set an Agent pane's header from its agent's state and its waiting texts.

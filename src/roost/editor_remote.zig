@@ -112,3 +112,71 @@ fn onDone(_: ?*gobject.Object, res: *gio.AsyncResult, data: ?*anyopaque) callcon
     const why = std.fmt.bufPrint(&buf, "Neovim said: {s}", .{if (line.len > 0) line else "it couldn't open the file."}) catch "Neovim couldn't open the file.";
     job.reply.finish(.{ .@"error" = why });
 }
+
+/// What `checkUnsaved` reports: whether Neovim has unsaved changes, or null
+/// when it can't say (it didn't answer, perhaps at a prompt, or it failed).
+pub const UnsavedFn = *const fn (ctx: *anyopaque, unsaved: ?bool) void;
+
+/// The number of listed buffers with unsaved changes.
+const unsaved_expr = "len(getbufinfo({'buflisted': 1, 'bufmodified': 1}))";
+
+const CheckJob = struct {
+    alloc: std.mem.Allocator,
+    proc: *gio.Subprocess,
+    ctx: *anyopaque,
+    done: UnsavedFn,
+    timer: c_uint = 0,
+    timed_out: bool = false,
+};
+
+/// Ask the Editor pane's Neovim at `addr` whether it has unsaved changes,
+/// without blocking, and call `done` with the answer. For `roost reload`,
+/// which waits rather than throw edits away.
+pub fn checkUnsaved(alloc: std.mem.Allocator, addr: []const u8, ctx: *anyopaque, done: UnsavedFn) void {
+    const prog = alloc.dupeZ(u8, nvim.program(tree.editorCommand())) catch return done(ctx, null);
+    defer alloc.free(prog);
+    const addr_z = alloc.dupeZ(u8, addr) catch return done(ctx, null);
+    defer alloc.free(addr_z);
+    const argv = [_:null]?[*:0]const u8{ prog.ptr, "--server", addr_z.ptr, "--remote-expr", unsaved_expr };
+    var gerr: ?*glib.Error = null;
+    const proc = gio.Subprocess.newv(@ptrCast(&argv), .{ .stdout_pipe = true, .stderr_silence = true }, &gerr) orelse {
+        if (gerr) |e| e.free();
+        return done(ctx, null);
+    };
+    const job = alloc.create(CheckJob) catch {
+        proc.forceExit();
+        proc.unref();
+        return done(ctx, null);
+    };
+    job.* = .{ .alloc = alloc, .proc = proc, .ctx = ctx, .done = done };
+    job.timer = glib.timeoutAdd(timeout_ms, onCheckTimeout, job);
+    proc.communicateUtf8Async(null, null, onCheckDone, job);
+}
+
+fn onCheckTimeout(data: ?*anyopaque) callconv(.c) c_int {
+    const job: *CheckJob = @ptrCast(@alignCast(data orelse return 0));
+    job.timer = 0;
+    job.timed_out = true;
+    job.proc.forceExit();
+    return 0;
+}
+
+fn onCheckDone(_: ?*gobject.Object, res: *gio.AsyncResult, data: ?*anyopaque) callconv(.c) void {
+    const job: *CheckJob = @ptrCast(@alignCast(data orelse return));
+    const ctx = job.ctx;
+    const done = job.done;
+    var outs: ?[*:0]u8 = null;
+    var gerr: ?*glib.Error = null;
+    const ok = job.proc.communicateUtf8Finish(res, @ptrCast(&outs), null, &gerr);
+    defer if (outs) |o| glib.free(o);
+    defer if (gerr) |e| e.free();
+    const exited_ok = ok != 0 and !job.timed_out and job.proc.getIfExited() != 0 and job.proc.getExitStatus() == 0;
+    if (job.timer != 0) _ = glib.Source.remove(job.timer);
+    job.proc.unref();
+    job.alloc.destroy(job);
+
+    if (!exited_ok) return done(ctx, null);
+    const text = std.mem.trim(u8, if (outs) |o| std.mem.span(o) else "", " \t\r\n");
+    const n = std.fmt.parseInt(u32, text, 10) catch return done(ctx, null);
+    done(ctx, n > 0);
+}

@@ -101,6 +101,7 @@ touching layout or app code.
 | `src/roost/hypr.zig` | Hyprland: each Roost window's workspace, and the rules and moves that put reopened windows back. |
 | `src/roost/core/services.zig` | Services' approvals, log paths, restart backoff, and what a reload hands over. |
 | `src/roost/core/held_text.zig` | Output waiting for an Agent pane's agent to be free: the queue, its limit, and when to paste and press Enter. |
+| `src/roost/core/reload_wait.zig` | When a window asked to reload by `roost reload` may go ahead, and what it's waiting for, in words. |
 | `src/roost/core/resume.zig` | Starting an Agent pane with its saved conversation (resume, or ask first), and the list `roost close --all` saves. |
 | `src/roost/core/nvim.zig` | The Editor pane's Neovim: its listen address and the expression that opens a file at a line. |
 | `src/roost/core/git_head.zig` | Reads the checked-out branch from `.git/HEAD`, without running git. |
@@ -167,6 +168,19 @@ GTK answers from the live `GtkPaned`.
   place, so a fresh build takes over the same window. It re-execs `argv[0]`,
   not `/proc/self/exe`, because after a rebuild that link points to the
   deleted old file.
+- **`roost reload` waits for the window to be free** (`controlReload` and
+  `tickPendingReload` in app.zig, rules in `core/reload_wait.zig`). It
+  answers at once with what it waits for, then the 600 ms detection timer
+  checks: no agent working or asking, no draft or held text for an agent,
+  no running action, every Shell pane at its prompt (Ghostty's
+  `cursorIsAtPrompt`, which needs its shell integration), and, last,
+  Neovim in the Editor pane without unsaved changes. That last one asks
+  Neovim asynchronously (`editor_remote.checkUnsaved`) and again every 5 s
+  while there are some; a Neovim that doesn't answer doesn't hold the
+  reload up, since its swap files keep its edits. A window whose
+  `/proc/self/exe` doesn't end in " (deleted)" is already on the latest
+  build and says so instead. `--all` asks every window, the caller's own
+  last, as `close --all` does.
 - **Reload keeps the agent's conversation.** Each Agent pane remembers the
   Claude session its hooks last reported. The SessionStart hook reports it as
   soon as a conversation starts or is resumed; without it, a reload before the
@@ -422,9 +436,13 @@ the agent while passing tests just notify.
   the next turn's end. Without hooks there's no Enter, since only a hook
   says for sure that no prompt is showing.
 - **Your draft comes first.** A capture-phase key controller on the Agent
-  pane (`noteAgentKey`) marks that you're typing; a bare Enter clears it.
-  Held text waits while the mark is set, since Enter would send your draft
-  along with it.
+  pane (`noteAgentKey`) marks a draft when a key can put text in the input
+  box: a character, Tab, Up or Down (Claude's history), or paste. Moving,
+  deleting, Shift+Tab and shortcuts don't. Enter or Ctrl+C clears the mark,
+  and so does Claude's input box reading empty on screen
+  (`held_text.claudeInputEmpty`), so deleting a draft is enough. Held text
+  waits while the mark is set, since Enter would send the draft along with
+  it.
 - **Nothing is dropped silently.** A newer run of the same action replaces
   its waiting text in place (each text sent costs the agent a turn). Past 5
   waiting, a sixth is refused with a notification. Text still waiting when

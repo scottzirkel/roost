@@ -15,6 +15,7 @@
 //!     roost open <file>[:line[:col]] show a file in the Editor pane
 //!     roost close --all            close every window, saving them for reopen
 //!     roost reopen                 bring back the windows close --all closed
+//!     roost reload [--all]         restart into the latest build, once free
 //!
 //! It's the same binary that runs the window: `main` offers its argv here
 //! first, and starts the window only when the first word isn't a command.
@@ -99,6 +100,23 @@ const close_usage =
     \\
 ;
 
+const reload_usage =
+    \\usage: roost reload [--all] [--now | --cancel]
+    \\
+    \\Restarts the Roost window this pane is in, or with --all every window,
+    \\into the latest build. Each window waits until nothing in it would be
+    \\cut off: its agent has finished its turn, no action is running, the
+    \\Shell pane is at its prompt and the Editor has no unsaved changes. Then
+    \\it reloads by itself, and Claude picks its conversation back up. A
+    \\button in the window's header shows it's waiting; click it to cancel.
+    \\A window already on the latest build stays as it is.
+    \\
+    \\  --all     every window, not just this one
+    \\  --now     don't wait, even if something would be cut off
+    \\  --cancel  call off a reload that's waiting
+    \\
+;
+
 const reopen_usage =
     \\usage: roost reopen
     \\
@@ -146,7 +164,7 @@ pub fn command() ?u8 {
 /// Keep in sync with the list in `scripts/roost-launch`, which passes these
 /// straight through instead of opening a window.
 fn isCommand(word: []const u8) bool {
-    const words = [_][]const u8{ "status", "scratch", "output", "run", "open", "close", "reopen" };
+    const words = [_][]const u8{ "status", "scratch", "output", "run", "open", "close", "reopen", "reload" };
     for (words) |w| if (std.mem.eql(u8, word, w)) return true;
     return false;
 }
@@ -182,7 +200,9 @@ pub fn run(args: []const [:0]const u8) u8 {
         const tty = if (stdin.isTty()) &in.interface else null;
         const where: ?*const fn (std.mem.Allocator) hypr.Workspaces = if (hypr.available()) hypr.roostWorkspaces else null;
         break :code closeAll(a, rest, socketDir(), paneSocket(), closedFile(a), tty, &out.interface, &err.interface, pidGone, where);
-    } else if (std.mem.eql(u8, cmd, "reopen"))
+    } else if (std.mem.eql(u8, cmd, "reload"))
+        reload(a, rest, socketDir(), paneSocket(), &out.interface, &err.interface)
+    else if (std.mem.eql(u8, cmd, "reopen"))
         reopen(a, rest, socketDir(), closedFile(a), &out.interface, &err.interface, launchWindow, if (hypr.available()) hypr_placer else null)
     else
         status(rest, &out.interface, &err.interface);
@@ -609,6 +629,103 @@ fn closeAll(
     err.flush() catch {};
     if (own) |w| _ = closeOne(a, dir, w.pid, gone);
     return if (stuck.items.len == 0) 0 else 1;
+}
+
+/// `roost reload [--all] [--now | --cancel]`: ask this pane's window
+/// (`own_sock`), or every window in `dir`, to reload into the latest build.
+/// Each window answers at once with what it will do; the caller's own window
+/// goes last, since with --now its reload ends this process.
+fn reload(
+    a: std.mem.Allocator,
+    args: []const [:0]const u8,
+    dir: []const u8,
+    own_sock: ?[]const u8,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+) u8 {
+    var all = false;
+    var req: control.Request.Reload = .{};
+    for (args) |arg| {
+        if (isHelp(arg)) {
+            out.writeAll(reload_usage) catch {};
+            return 0;
+        } else if (std.mem.eql(u8, arg, "--all")) {
+            all = true;
+        } else if (std.mem.eql(u8, arg, "--now")) {
+            req.now = true;
+        } else if (std.mem.eql(u8, arg, "--cancel")) {
+            req.cancel = true;
+        } else {
+            err.print("roost reload: unknown option '{s}'\n\n", .{arg}) catch {};
+            err.writeAll(reload_usage) catch {};
+            return 2;
+        }
+    }
+    if (req.now and req.cancel) {
+        err.writeAll("roost reload: say --now or --cancel, not both.\n") catch {};
+        return 2;
+    }
+
+    if (!all) {
+        if (own_sock == null) {
+            err.writeAll("roost reload: not in a Roost pane. Add --all to reload every window.\n") catch {};
+            return 2;
+        }
+        out.flush() catch {};
+        const r = askWindow(a, "reload", own_sock, .{ .reload = req }, answer_timeout_ms, err) orelse return 1;
+        writeLine(out, r.text orelse "") catch {};
+        return 0;
+    }
+
+    const windows = collect(a, dir) catch return 1;
+    if (windows.len == 0) {
+        out.writeAll("No Roost windows are running.\n") catch {};
+        return 0;
+    }
+    var line: std.Io.Writer.Allocating = .init(a);
+    (control.Request{ .reload = req }).write(&line.writer) catch return 1;
+    const own_pid: ?i32 = if (own_sock) |p| control.socketPid(std.fs.path.basename(p)) else null;
+    var failed = false;
+    var own: ?control.Status = null;
+    for (windows) |w| {
+        if (own_pid != null and w.pid == own_pid.?) {
+            own = w;
+            continue;
+        }
+        if (!reloadOne(a, dir, w, line.written(), out, err)) failed = true;
+    }
+    if (own) |w| {
+        out.flush() catch {};
+        err.flush() catch {};
+        if (!reloadOne(a, dir, w, line.written(), out, err)) failed = true;
+    }
+    return if (failed) 1 else 0;
+}
+
+/// Send window `w` the reload `request` and print its answer. False when it
+/// didn't take it.
+fn reloadOne(a: std.mem.Allocator, dir: []const u8, w: control.Status, request: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) bool {
+    const name = if (w.name.len == 0)
+        std.fmt.allocPrint(a, "window {d}", .{w.pid}) catch "a window"
+    else if (w.branch.len > 0)
+        std.fmt.allocPrint(a, "{s} · {s}", .{ w.name, w.branch }) catch w.name
+    else
+        w.name;
+    const sock = std.fmt.allocPrint(a, "roost-{d}.sock", .{w.pid}) catch return false;
+    const path = std.fs.path.join(a, &.{ dir, sock }) catch return false;
+    const raw = ask(a, path, request, answer_timeout_ms) catch "";
+    const reply_line = std.mem.trim(u8, raw, " \t\r\n");
+    const reply = if (reply_line.len == 0) null else control.Reply.parse(a, reply_line) catch null;
+    const r = reply orelse {
+        err.print("{s}: didn't answer. It's an older Roost build: reload it by hand with Ctrl+Shift+Q.\n", .{name}) catch {};
+        return false;
+    };
+    if (r.@"error") |why| {
+        err.print("{s}: {s}\n", .{ name, why }) catch {};
+        return false;
+    }
+    out.print("{s}: {s}\n", .{ name, r.text orelse "OK." }) catch {};
+    return true;
 }
 
 /// Ask window `pid` to close, and wait for it to go. True when it did.
@@ -1425,6 +1542,63 @@ test "close --all: asks, saves the projects, and closes the caller's window last
     try testing.expectEqualStrings("", err.buffered());
     const saved = try std.fs.cwd().readFileAlloc(a, file, 4096);
     try testing.expectEqualStrings("{\"windows\":[{\"project\":\"/p/app\",\"workspace\":\"3\"},{\"project\":\"/p/zed\",\"workspace\":\"\"}]}\n", saved);
+}
+
+test "reload --all: says what each window will do, the caller's own last" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmp.dir.realpath(".", &dir_buf);
+    if (dir.len + "/roost-1234.sock".len >= 108) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const one = try listen(try std.fs.path.join(a, &.{ dir, "roost-11.sock" }));
+    defer posix.close(one);
+    const two = try listen(try std.fs.path.join(a, &.{ dir, "roost-22.sock" }));
+    defer posix.close(two);
+    const old = try listen(try std.fs.path.join(a, &.{ dir, "roost-33.sock" }));
+    defer posix.close(old);
+    const threads = [_]std.Thread{
+        try .spawn(.{}, fakeWindowSeq, .{ one, &[_][2][]const u8{
+            .{ "status\n", "{\"pid\":11,\"project\":\"/p/app\",\"name\":\"app\",\"branch\":\"main\",\"state\":\"working\"}\n" },
+            .{ "reload {\"now\":false,\"cancel\":false}\n", "{\"ok\":true,\"text\":\"Reloads once the agent finishes.\"}\n" },
+        } }),
+        try .spawn(.{}, fakeWindowSeq, .{ two, &[_][2][]const u8{
+            .{ "status\n", "{\"pid\":22,\"project\":\"/p/zed\",\"name\":\"zed\",\"branch\":\"\",\"state\":\"idle\"}\n" },
+            .{ "reload {\"now\":false,\"cancel\":false}\n", "{\"ok\":true,\"text\":\"Reloading now.\"}\n" },
+        } }),
+        // An older build reads neither request.
+        try .spawn(.{}, fakeWindowSeq, .{ old, &[_][2][]const u8{
+            .{ "status\n", "" },
+            .{ "reload {\"now\":false,\"cancel\":false}\n", "" },
+        } }),
+    };
+    defer for (threads) |t| t.join();
+
+    var out_buf: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    const own = try std.fs.path.join(a, &.{ dir, "roost-11.sock" });
+    try testing.expectEqual(@as(u8, 1), reload(a, &.{"--all"}, dir, own, &out, &err));
+    try testing.expectEqualStrings("zed: Reloading now.\napp · main: Reloads once the agent finishes.\n", out.buffered());
+    try testing.expectEqualStrings("window 33: didn't answer. It's an older Roost build: reload it by hand with Ctrl+Shift+Q.\n", err.buffered());
+}
+
+test "reload: needs a pane or --all, and not --now with --cancel" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var out_buf: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    try testing.expectEqual(@as(u8, 2), reload(arena.allocator(), &.{}, "/nonexistent", null, &out, &err));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "Add --all") != null);
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 2), reload(arena.allocator(), &.{ "--now", "--cancel" }, "/nonexistent", null, &out, &err));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "not both") != null);
 }
 
 test "close: needs --all, and --yes when there's no terminal; a no closes nothing" {

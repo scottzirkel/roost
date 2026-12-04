@@ -69,7 +69,8 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
 - **Conversations survive a restart** — each project remembers its Agent
   pane's Claude conversation and offers to resume it when you open the
   project. `roost close --all` and `roost reopen` close every window and bring
-  them all back, conversations included.
+  them all back, conversations included. `roost reload --all` moves every
+  window to a new build, each once its agent is done.
 - **Many agents at once** — every Agent pane tracks its own state, and the
   window title rolls up whichever one most wants you (`🔔` > `✓` > `●`), so a
   Roost window that needs you says so from the taskbar.
@@ -211,6 +212,26 @@ list of projects, which survives a reboot. On Hyprland it notes each window's
 workspace too, and `roost reopen` puts each window back there without taking
 focus. `roost reopen` skips projects that already have a window. Add `--yes` to close without asking, for a script or a
 keybinding.
+
+### Reloading every window after an update
+
+After `./build.sh`, every open window still runs the old build until it
+reloads. `roost reload --all` asks each one to reload once nothing in it
+would be cut off:
+
+```sh
+roost reload --all           # each window reloads when it's free
+roost reload --all --cancel  # call off the ones still waiting
+roost reload                 # just this pane's window
+```
+
+A window waits until its agent has finished its turn and isn't asking you
+anything, you've sent or cleared what you were typing to it, no action is
+running, the Shell pane is back at its prompt, and the Editor has no unsaved
+changes. Then it reloads by itself, and Claude picks its conversation back
+up. While it waits, a **Reload waiting** button shows in the header; hover
+for what it's waiting on, click to cancel. A window already on the latest
+build stays as it is. `--now` reloads without waiting.
 
 ### The agent and your notes
 
@@ -380,8 +401,8 @@ Enter without hooks: only a hook can say for sure that no permission prompt
 is showing, and Enter there would answer "Yes". A newer run of the same
 action replaces its waiting output. Up to 5 texts can wait; past that, and
 whenever waiting text is dropped by a reload or a closed pane, a notification
-says so. While you're typing to the agent, the text waits until you press
-Enter.
+says so. While you're typing to the agent, the text waits until you send or
+clear what you typed.
 
 ### The Files pane
 

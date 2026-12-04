@@ -20,6 +20,8 @@
 //!     run {"label":"Run tests","wait":true} -> {"code":1,"text":"..."}, once it ends
 //!     open {"path":"/abs/file.zig","line":42,"col":7} -> {"ok":true}
 //!     close                          ->  {"ok":true}, then the window quits
+//!     reload {"now":false}           ->  {"ok":true,"text":"Reloads once the agent finishes."}
+//!     reload {"cancel":true}         ->  {"ok":true,"text":"Reload cancelled."}
 //! A request the window can't carry out gets {"error":"..."}. A waited `run`
 //! and `open` answer later, when the work is done, on the same connection.
 //!
@@ -59,6 +61,10 @@ pub const Request = union(enum) {
     /// Quit the window, saving its layout and sessions, without asking.
     /// `roost close --all` sends it, after asking the user itself.
     close,
+    /// Restart into the latest build once nothing in the window would be cut
+    /// off (`core/reload_wait.zig`), or right away with `now`. A window
+    /// already on the latest build stays as it is. `roost reload` sends it.
+    reload: Reload,
     /// A request word whose argument doesn't parse; answered with an error.
     invalid: []const u8,
 
@@ -82,6 +88,13 @@ pub const Request = union(enum) {
         /// when it starts. A waited run reports to the caller and skips its
         /// routes, since the caller is usually the agent they would reach.
         wait: bool = false,
+    };
+
+    pub const Reload = struct {
+        /// Reload without waiting for the window to be free.
+        now: bool = false,
+        /// Call off a reload that's waiting.
+        cancel: bool = false,
     };
 
     pub const Open = struct {
@@ -120,6 +133,12 @@ pub const Request = union(enum) {
             const r = parseArg(Run, arena, rest) orelse return .{ .invalid = "this request needs {\"label\": \"...\"}" };
             if (r.label.len == 0 or !isText(r.label)) return .{ .invalid = "say which action to run" };
             return .{ .run = r };
+        }
+        if (std.mem.eql(u8, word, "reload")) {
+            if (rest.len == 0) return .{ .reload = .{} };
+            const r = parseArg(Reload, arena, rest) orelse return .{ .invalid = "this request takes {\"now\": true} or {\"cancel\": true}" };
+            if (r.now and r.cancel) return .{ .invalid = "say now or cancel, not both" };
+            return .{ .reload = r };
         }
         if (std.mem.eql(u8, word, "open")) {
             const o = parseArg(Open, arena, rest) orelse return .{ .invalid = "this request needs {\"path\": \"...\"}" };
@@ -175,6 +194,10 @@ pub const Request = union(enum) {
             .open => |o| {
                 try w.writeAll("open ");
                 try std.json.Stringify.value(o, .{}, w);
+            },
+            .reload => |r| {
+                try w.writeAll("reload ");
+                try std.json.Stringify.value(r, .{}, w);
             },
             .invalid => unreachable, // only parse makes these
         }
@@ -275,6 +298,7 @@ pub const agent_note =
     \\- `roost run` lists the user's wired actions, commands they set up such as running the tests. `roost run "<action>" --wait` runs one, prints its output and exits with its exit code. Run one only when the user asks, since an action can do anything they set up.
     \\- `roost open <file>:<line>` shows that line in the Editor pane. Use it when the user asks to see code you mention.
     \\- `roost status` prints this window's project, branch and agent state.
+    \\- `roost reload --all` restarts every Roost window into the latest build, each once it's free. Run it only when the user asks.
 ;
 
 /// A window's agent state: the most urgent across its Agent panes.
@@ -424,6 +448,11 @@ test "request: output, run, actions and open, with their arguments" {
     try testing.expect(Request.parse(a, "actions").? == .actions);
     try testing.expect(Request.parse(a, "close").? == .close);
     try testing.expect(Request.parse(a, "close now").? == .invalid);
+    try testing.expect(!Request.parse(a, "reload").?.reload.now);
+    try testing.expect(Request.parse(a, "reload {\"now\":true}").?.reload.now);
+    try testing.expect(Request.parse(a, "reload {\"cancel\":true}").?.reload.cancel);
+    try testing.expect(Request.parse(a, "reload {\"now\":true,\"cancel\":true}").? == .invalid);
+    try testing.expect(Request.parse(a, "reload soon").? == .invalid);
     try testing.expect(Request.parse(a, "actions please").? == .invalid);
 
     const open = Request.parse(a, "open {\"path\":\"/p/a.zig\",\"line\":42,\"col\":7}").?.open;
@@ -442,6 +471,7 @@ test "request: the new requests round-trip" {
         .{ .run = .{ .label = "Lint", .wait = true } },
         .{ .open = .{ .path = "/p/my file.zig", .line = 3 } },
         .actions,
+        .{ .reload = .{ .now = true } },
     };
     for (reqs) |req| {
         var buf: [256]u8 = undefined;
@@ -463,6 +493,7 @@ test "request: the new requests round-trip" {
                 try testing.expectEqualStrings(o.path, back.open.path);
                 try testing.expectEqual(o.line, back.open.line);
             },
+            .reload => |r| try testing.expectEqual(r.now, back.reload.now),
             else => {},
         }
     }
@@ -507,7 +538,7 @@ test "reply: only the field that's set goes on the wire" {
 }
 
 test "agent note: names every command it promises" {
-    inline for (.{ "roost scratch read", "roost scratch append", "roost scratch replace", "roost scratch clear", "roost status", "roost output", "roost run", "roost open" }) |cmd| {
+    inline for (.{ "roost scratch read", "roost scratch append", "roost scratch replace", "roost scratch clear", "roost status", "roost output", "roost run", "roost open", "roost reload" }) |cmd| {
         try testing.expect(std.mem.indexOf(u8, agent_note, cmd) != null);
     }
 }

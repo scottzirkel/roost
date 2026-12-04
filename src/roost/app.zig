@@ -43,6 +43,7 @@ const claude_hooks = @import("core/claude_hooks.zig");
 const control = @import("core/control.zig");
 const resume_core = @import("core/resume.zig");
 const held_text = @import("core/held_text.zig");
+const reload_wait = @import("core/reload_wait.zig");
 const editor_remote = @import("editor_remote.zig");
 const services = @import("services.zig");
 const build_info = @import("build_info.zig");
@@ -84,6 +85,16 @@ const AppContext = struct {
     activity_button: ?*gtk.Button = null,
     activity_spinner: ?*gtk.Spinner = null,
     activity_label: ?*gtk.Label = null,
+    /// "Reload waiting", shown while a `roost reload` waits for the window
+    /// to be free; clicking it cancels. See `tickPendingReload`.
+    reload_button: ?*gtk.Button = null,
+    reload_pending: bool = false,
+    /// A Neovim unsaved-changes check is out (`editor_remote.checkUnsaved`).
+    editor_check_out: bool = false,
+    /// The last check found unsaved changes; the next is due at
+    /// `editor_check_due`.
+    editor_unsaved: bool = false,
+    editor_check_due: i64 = 0,
     /// One-shot bypass for the quit confirmation: `onWindowCloseRequest` vetoes
     /// the first close and asks; the confirm handler sets this and re-issues the
     /// close, which then proceeds. Also set when closing the last pane (the user
@@ -753,6 +764,13 @@ fn installHeaderBar(a: *AppContext) void {
     bar.packStart(activity.as(gtk.Widget));
     updateActivityIndicator(a);
 
+    // Shown while `roost reload` waits for the window to be free.
+    const reload_btn = gtk.Button.newWithLabel("Reload waiting");
+    reload_btn.as(gtk.Widget).setVisible(0);
+    _ = gtk.Button.signals.clicked.connect(reload_btn, *AppContext, onReloadButton, a, .{});
+    a.reload_button = reload_btn;
+    bar.packStart(reload_btn.as(gtk.Widget));
+
     // Right side: Help then Settings (cog). packEnd stacks right-to-left, so to
     // read "Help, cog" left-to-right we pack the cog first (rightmost), then Help.
     const settings = gtk.Button.new();
@@ -1067,6 +1085,128 @@ fn doQuit(a: *AppContext) void {
 /// splits, sizes) is restored; pane child processes die as their PTYs close on
 /// exec — unavoidable across a restart, and the point of a "reload". On exec
 /// failure we log and stay put rather than leave the user with nothing.
+/// `roost reload`: reload into the latest build once nothing in the window
+/// would be cut off (see `core/reload_wait.zig`), right away with `now`, or
+/// call off a waiting reload with `cancel`. Answers at once with what
+/// happens; the reload itself comes later, from `tickPendingReload`.
+fn controlReload(a: *AppContext, r: control.Request.Reload, reply: *ipc.Server.Pending) void {
+    if (r.cancel) {
+        const was = a.reload_pending;
+        setReloadPending(a, false);
+        return reply.finish(.{ .ok = true, .text = if (was) "Reload cancelled." else "No reload was waiting." });
+    }
+    if (!runningReplacedBuild()) {
+        setReloadPending(a, false);
+        return reply.finish(.{ .ok = true, .text = "Already on the latest build." });
+    }
+    if (r.now) {
+        log.info("reloading on request (roost reload --now)", .{});
+        setReloadPending(a, false);
+        reply.finish(.{ .ok = true, .text = "Reloading now." });
+        _ = glib.timeoutAdd(150, onReloadNow, a);
+        return;
+    }
+    log.info("reload requested (roost reload); waiting until the window is free", .{});
+    setReloadPending(a, true);
+    const busy = reloadBusy(a);
+    var buf: [512]u8 = undefined;
+    const text: []const u8 = if (!busy.idle())
+        busy.describe(&buf)
+    else if (a.workspace.editorLink() == .addr)
+        "Reloading now, unless the Editor has unsaved changes."
+    else
+        "Reloading now.";
+    reply.finish(.{ .ok = true, .text = text });
+    refreshReloadButton(a, busy);
+}
+
+/// Whether a build has replaced the file this process runs from, so a
+/// reload would change something.
+fn runningReplacedBuild() bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const link = std.fs.readLinkAbsolute("/proc/self/exe", &buf) catch return true;
+    return reload_wait.replaced(link);
+}
+
+/// What a reload would cut off now, except the Editor, which needs Neovim
+/// to answer (see `tickPendingReload`).
+fn reloadBusy(a: *AppContext) reload_wait.Busy {
+    var busy = a.workspace.reloadBusy();
+    busy.actions = running_count > 0;
+    return busy;
+}
+
+fn setReloadPending(a: *AppContext, on: bool) void {
+    a.reload_pending = on;
+    a.editor_unsaved = false;
+    a.editor_check_due = 0;
+    if (a.reload_button) |b| b.as(gtk.Widget).setVisible(@intFromBool(on));
+}
+
+/// Say in the button's tooltip what the reload waits for.
+fn refreshReloadButton(a: *AppContext, busy: reload_wait.Busy) void {
+    const btn = a.reload_button orelse return;
+    var buf: [512]u8 = undefined;
+    const why = if (busy.idle()) "Reloads in a moment." else busy.describe(&buf);
+    var tip_buf: [640]u8 = undefined;
+    const tip = std.fmt.bufPrintZ(&tip_buf, "roost reload asked this window to restart into the latest build. {s} Click to cancel.", .{why}) catch "Click to cancel the waiting reload.";
+    btn.as(gtk.Widget).setTooltipText(tip);
+}
+
+fn onReloadButton(_: *gtk.Button, a: *AppContext) callconv(.c) void {
+    log.info("waiting reload cancelled from the header", .{});
+    setReloadPending(a, false);
+}
+
+fn onReloadNow(data: ?*anyopaque) callconv(.c) c_int {
+    const a: *AppContext = @ptrCast(@alignCast(data orelse return 0));
+    doReload(a);
+    return 0;
+}
+
+/// Reload once the window is free, when `roost reload` asked for it. Runs
+/// on the detection timer. When the panes and actions are idle and the
+/// Editor runs Neovim, it asks Neovim about unsaved changes first, and asks
+/// again every few seconds while there are some.
+fn tickPendingReload(a: *AppContext) void {
+    if (!a.reload_pending) return;
+    var busy = reloadBusy(a);
+    busy.editor = a.editor_unsaved;
+    refreshReloadButton(a, busy);
+    busy.editor = false;
+    if (!busy.idle()) return;
+    switch (a.workspace.editorLink()) {
+        .addr => |addr| {
+            if (a.editor_check_out or std.time.milliTimestamp() < a.editor_check_due) return;
+            a.editor_check_out = true;
+            editor_remote.checkUnsaved(a.alloc, addr, a, onEditorChecked);
+        },
+        else => reloadWhenFree(a),
+    }
+}
+
+fn onEditorChecked(ctx: *anyopaque, unsaved: ?bool) void {
+    const a: *AppContext = @ptrCast(@alignCast(ctx));
+    a.editor_check_out = false;
+    if (!a.reload_pending) return;
+    // Neovim that can't say (stuck on a prompt, or gone) doesn't hold the
+    // reload up forever; its swap files keep what it had.
+    if (unsaved == true) {
+        a.editor_unsaved = true;
+        a.editor_check_due = std.time.milliTimestamp() + 5000;
+        return;
+    }
+    a.editor_unsaved = false;
+    // Things may have changed while Neovim answered.
+    if (reloadBusy(a).idle()) reloadWhenFree(a);
+}
+
+fn reloadWhenFree(a: *AppContext) void {
+    log.info("window is free; reloading as roost reload asked", .{});
+    setReloadPending(a, false);
+    doReload(a);
+}
+
 fn onReload(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
     // Reload ends everything running in this window's panes, so confirm first.
     // Cancel is the default (Esc/Enter cancels) — a stray Ctrl+Shift+Q must not
@@ -1750,6 +1890,7 @@ fn onDetectTick(data: ?*anyopaque) callconv(.c) c_int {
     const ctx: *AppContext = @ptrCast(@alignCast(data orelse return 0));
     if (ctx.workspace.pollAgents()) checkUnhookedTurn(ctx);
     ctx.workspace.deliverHeld(std.time.milliTimestamp());
+    tickPendingReload(ctx);
     notifyHeldDropped(ctx, ctx.workspace.takeHeldDropped(), "and closed with its pane");
     if (reload_held_not_sent > 0) {
         notifyHeldDropped(ctx, reload_held_not_sent, "when Roost reloaded, so they weren't sent");
@@ -2802,6 +2943,7 @@ fn onControlRequest(ctx: *anyopaque, req: control.Request, reply: *ipc.Server.Pe
             reply.finish(.{ .ok = true });
             _ = glib.timeoutAdd(150, onCloseRequested, a);
         },
+        .reload => |r| controlReload(a, r, reply),
         else => reply.finish(.{ .@"error" = "This request isn't one the window answers here." }),
     }
 }
