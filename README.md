@@ -228,8 +228,8 @@ roost reload                 # just this pane's window
 A window waits until its agent has finished its turn and isn't asking you
 anything, you've sent or cleared what you were typing to it, no action is
 running, the Shell pane is back at its prompt, and the Editor has no unsaved
-changes. Then it reloads by itself, and Claude picks its conversation back
-up. While it waits, a **Reload waiting** button shows in the header; hover
+changes. Then it reloads by itself, on its own workspace, and Claude picks
+its conversation back up. While it waits, a **Reload waiting** button shows in the header; hover
 for what it's waiting on, click to cancel. A window already on the latest
 build stays as it is. `--now` reloads without waiting.
 

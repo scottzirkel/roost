@@ -1,11 +1,13 @@
-//! Hyprland, for putting reopened windows back on their workspaces.
+//! Hyprland, for putting reopened and reloaded windows back on their
+//! workspaces.
 //!
 //! `roost close --all` notes each window's workspace from `hyprctl clients
 //! -j`. `roost reopen` adds a named window rule per window before starting
 //! it, matched on the window's first title ("Roost — <project>", plus
 //! " · <branch>" in a repo), so it opens on its workspace without taking
 //! focus. Once the windows are up, it moves any the rule missed, then turns
-//! the rules off. Rules and moves use Hyprland's Lua API (`hyprctl eval` and
+//! the rules off. A reload does the same for its own window (`keepPlace` in
+//! app.zig). Rules and moves use Hyprland's Lua API (`hyprctl eval` and
 //! `hyprctl dispatch`), as Omarchy's own scripts do (Hyprland 0.56).
 //!
 //! Optional: without Hyprland, `available` is false and nothing here runs.

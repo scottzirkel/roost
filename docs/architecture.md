@@ -183,6 +183,16 @@ GTK answers from the live `GtkPaned`.
   `/proc/self/exe` doesn't end in " (deleted)" is already on the latest
   build and says so instead. `--all` asks every window, the caller's own
   last, as `close --all` does.
+- **A reloaded window keeps its workspace.** The re-exec replaces the
+  window, and Hyprland opens a new window on the workspace you're looking
+  at, so `reload --all` would gather every window there. So a window that
+  isn't the one in use (`keepPlace` in app.zig) adds a Hyprland rule, as
+  `roost reopen` does, sending its new window to its workspace without
+  focus, and hands the rule's name and the workspace to the new build in
+  `ROOST_RELOAD_RULE` and `ROOST_RELOAD_WORKSPACE`. Once Hyprland lists
+  the new window, the new build moves it if the rule missed and turns the
+  rule off (`onPlaceTick`). The window in use reloads where you are, with
+  focus.
 - **Reload keeps the agent's conversation.** Each Agent pane remembers the
   Claude session its hooks last reported. The SessionStart hook reports it as
   soon as a conversation starts or is resumed; without it, a reload before the

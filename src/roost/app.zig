@@ -47,6 +47,7 @@ const reload_wait = @import("core/reload_wait.zig");
 const editor_remote = @import("editor_remote.zig");
 const services = @import("services.zig");
 const shell_env = @import("shell_env.zig");
+const hypr = @import("hypr.zig");
 const build_info = @import("build_info.zig");
 
 const log = std.log.scoped(.roost);
@@ -134,6 +135,12 @@ const detect_interval_ms: c_uint = 600;
 /// Texts that were waiting for an agent when the last build reloaded into
 /// this one, to report once the window is up (see `doReload`).
 var reload_held_not_sent: usize = 0;
+
+/// Where the window this one reloaded from was, when it wasn't the one in
+/// use: the Hyprland rule that opens this window there, and the workspace.
+/// See `keepPlace`.
+var reload_place: ?struct { rule: [:0]const u8, workspace: [:0]const u8 } = null;
+var reload_place_tries: u32 = 0;
 
 /// Cleared once the window is committed to closing (in `onWindowCloseRequest`).
 /// A wired action runs on a detached thread and posts output/result back via
@@ -420,6 +427,17 @@ pub fn run() !void {
     // Services a reload left running: taken out of the environment before
     // any pane starts, so a pane's shell doesn't inherit them.
     services.takeHandoff();
+    if (std.posix.getenv("ROOST_RELOAD_RULE")) |rule| {
+        const ws = std.posix.getenv("ROOST_RELOAD_WORKSPACE") orelse "";
+        if (ws.len > 0) {
+            const ca = std.heap.c_allocator;
+            if (ca.dupeZ(u8, rule)) |r| {
+                if (ca.dupeZ(u8, ws)) |w| reload_place = .{ .rule = r, .workspace = w } else |_| ca.free(r);
+            } else |_| {}
+        }
+        _ = internal_os.unsetenv("ROOST_RELOAD_RULE");
+        _ = internal_os.unsetenv("ROOST_RELOAD_WORKSPACE");
+    }
     if (std.posix.getenv("ROOST_HELD_NOT_SENT")) |n| {
         reload_held_not_sent = std.fmt.parseInt(usize, n, 10) catch 0;
         _ = internal_os.unsetenv("ROOST_HELD_NOT_SENT");
@@ -565,6 +583,7 @@ pub fn run() !void {
     //    restored/centered by the tree once GTK has allocated each Paned (see
     //    tree.zig applyRatioOnAllocate).
     window.as(gtk.Window).present();
+    if (reload_place != null) _ = glib.timeoutAdd(250, onPlaceTick, null);
     installPaneCss(window);
     installScratchFontCss(&app_ctx);
     workspace.focusIndex(0);
@@ -1246,6 +1265,7 @@ fn doReload(a: *AppContext) void {
         const z = std.fmt.bufPrintZ(&held_buf, "{d}", .{held}) catch "";
         _ = internal_os.setenv("ROOST_HELD_NOT_SENT", z);
     }
+    keepPlace(a);
     // Services keep running through the reload; the new build picks them up.
     if (services.handoff(a.alloc)) |running| {
         defer a.alloc.free(running);
@@ -1263,9 +1283,74 @@ fn doReload(a: *AppContext) void {
         _ = internal_os.unsetenv("ROOST_RESUME_SESSIONS");
         _ = internal_os.unsetenv("ROOST_SERVICES");
         _ = internal_os.unsetenv("ROOST_HELD_NOT_SENT");
+        dropPlace();
         return;
     };
     // execve does not return on success — anything past here means it failed.
+}
+
+/// Before a reload: when this window isn't the one you're using, add a
+/// Hyprland rule that opens the reloaded window on this window's workspace
+/// without focus, as `roost reopen` does. A reload replaces the window, and
+/// Hyprland opens a new one on the workspace you're looking at, so
+/// `roost reload --all` would gather every window there. The window you're
+/// using comes back where you are, with focus, as before. The new build
+/// checks the place and turns the rule off (`onPlaceTick`).
+fn keepPlace(a: *AppContext) void {
+    if (!hypr.available()) return;
+    if (a.window.as(gtk.Window).isActive() != 0) return;
+    var arena: std.heap.ArenaAllocator = .init(a.alloc);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const pid = std.os.linux.getpid();
+    const ws = hypr.roostWorkspaces(ar).get(pid) orelse return;
+    const name = a.current.displayName();
+    if (name.len == 0) return;
+    const rule = std.fmt.allocPrintSentinel(ar, "roost-reload-{d}", .{pid}, 0) catch return;
+    const ws_z = ar.dupeZ(u8, ws) catch return;
+    const expr = hypr.ruleExpr(ar, rule, name, ws) orelse return;
+    if (!hypr.eval(ar, expr)) return;
+    _ = internal_os.setenv("ROOST_RELOAD_RULE", rule);
+    _ = internal_os.setenv("ROOST_RELOAD_WORKSPACE", ws_z);
+    log.info("reload: the new window opens on workspace {s}", .{ws});
+}
+
+/// Undo `keepPlace` when the reload didn't happen.
+fn dropPlace() void {
+    const rule = std.posix.getenv("ROOST_RELOAD_RULE") orelse return;
+    var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+    defer arena.deinit();
+    if (hypr.disableExpr(arena.allocator(), rule)) |expr| _ = hypr.eval(arena.allocator(), expr);
+    _ = internal_os.unsetenv("ROOST_RELOAD_RULE");
+    _ = internal_os.unsetenv("ROOST_RELOAD_WORKSPACE");
+}
+
+/// After a reload `keepPlace` set up: once Hyprland lists this window, move
+/// it if the rule missed (another window of the same project matched it
+/// first, say), then turn the rule off. Gives up after 10 s.
+fn onPlaceTick(_: ?*anyopaque) callconv(.c) c_int {
+    const place = reload_place orelse return 0;
+    var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const pid = std.os.linux.getpid();
+    reload_place_tries += 1;
+    const at = hypr.roostWorkspaces(ar).get(pid) orelse
+        return if (reload_place_tries < 40) 1 else finishPlace(ar, place.rule);
+    if (!std.mem.eql(u8, at, place.workspace)) {
+        log.info("reload: moving the window back to workspace {s}", .{place.workspace});
+        if (hypr.moveExpr(ar, pid, place.workspace)) |expr| _ = hypr.dispatch(ar, expr);
+    }
+    return finishPlace(ar, place.rule);
+}
+
+fn finishPlace(ar: std.mem.Allocator, rule: []const u8) c_int {
+    if (hypr.disableExpr(ar, rule)) |expr| _ = hypr.eval(ar, expr);
+    const place = reload_place.?;
+    std.heap.c_allocator.free(place.rule);
+    std.heap.c_allocator.free(place.workspace);
+    reload_place = null;
+    return 0;
 }
 
 /// Replace this process image with our freshly-built exe (see `onReload`).
