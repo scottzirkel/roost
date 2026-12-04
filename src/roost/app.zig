@@ -3645,6 +3645,9 @@ fn presentActionPalette(a: *AppContext) void {
     search.as(gtk.Widget).setHexpand(1);
     _ = gtk.SearchEntry.signals.search_changed.connect(search, *Palette, onPaletteSearchChanged, palette, .{});
     _ = gtk.SearchEntry.signals.activate.connect(search, *Palette, onPaletteSearchActivate, palette, .{});
+    // The search entry takes Escape for itself ("stop-search"), so the dialog
+    // never sees it. Esc closes the palette, as it does everywhere else.
+    _ = gtk.SearchEntry.signals.stop_search.connect(search, *Palette, onPaletteStopSearch, palette, .{});
 
     const scroller = gtk.ScrolledWindow.new();
     scroller.setPolicy(.never, .automatic);
@@ -3769,6 +3772,10 @@ fn onPaletteSearchActivate(_: *gtk.SearchEntry, palette: *Palette) callconv(.c) 
     const item = paletteItem(a, @intCast(pick)) orelse return;
     _ = palette.dialog.as(adw.Dialog).close();
     runPaletteItem(a, item);
+}
+
+fn onPaletteStopSearch(_: *gtk.SearchEntry, palette: *Palette) callconv(.c) void {
+    _ = palette.dialog.as(adw.Dialog).close();
 }
 
 fn onPaletteRowActivated(_: *gtk.ListBox, row: *gtk.ListBoxRow, palette: *Palette) callconv(.c) void {
