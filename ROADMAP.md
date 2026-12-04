@@ -13,19 +13,6 @@ into the agent. Each new `roost` command gets a line in the agent's note
 (`agent_note` in `src/roost/core/control.zig`), and its message format goes in
 `src/roost/core/`, so the Mac app can reuse it.
 
-- **Hold text meant for a busy agent.** A failed action pastes its output into
-  the Agent pane right away. If Claude is showing a permission prompt, Claude
-  Code throws the paste away, so the failure never reaches the conversation.
-  It can't answer the prompt, because Roost pastes with bracketed paste and
-  the prompt ignores pastes (probed with Claude Code on 2026-11-17). When it
-  does arrive, it sits in Claude's input box unsent, so Claude doesn't start
-  on it until you press Enter. Hold the text until the agent is done or idle,
-  then paste it and send Enter, and show in the header that it's waiting.
-  Only send Enter when no prompt is showing: an Enter at a permission prompt
-  picks "Yes". Never hold your own typing. Follow Moe's queue (its D24): held
-  texts go one at a time, oldest first; a few may wait (Moe allows 5) and
-  more are refused with a message, never dropped silently; texts still
-  waiting when the window reloads are reported as not sent, not replayed.
 - **Services see your shell's PATH.** A service runs with the window's
   environment, so a command in a folder your shell's startup files add to
   PATH, like `~/bin`, isn't found unless you give its full path. Read your
@@ -57,9 +44,9 @@ workspace, but these parts of it fit Roost.
   shows the command, inside the `roost shell` call, so the agent's note
   should say not to add `roost shell` to Claude's allow list.
 - **Let one agent message another.** `roost send <pane> "<text>"` types into
-  another pane, such as a second Agent pane. It uses the same rule as the
-  held text above: never paste into an agent that is busy or showing a
-  prompt. Follow Moe's rules for messages between sessions (its D42): the
+  another pane, such as a second Agent pane. It waits the way action output
+  for the agent does (`core/held_text.zig`): never paste into an agent that
+  is busy or showing a prompt. Follow Moe's rules for messages between sessions (its D42): the
   text starts with a label saying which pane sent it and that it isn't from
   you, and agents may pass only a few messages back and forth (Moe allows 6)
   before you write again.
@@ -82,6 +69,17 @@ tools. These lessons from Moe fit Roost.
   pane while another agent is running in the same checkout, offer a new
   worktree and branch for it, as Moe does (its D38). One agent per project
   keeps working in the folder itself.
+
+## Now: pop-up panes
+
+- **Pop up a pane for a moment.** A key opens a floating pane over the
+  window for something you need briefly, like lazygit or a shell, the way
+  tmux's `display-popup` does. The layout underneath doesn't change. It
+  closes when its program exits or with the same key. Another key docks it
+  into the layout as a regular pane beside the focused one, like Hyprland's
+  toggle floating. It isn't saved with the layout. Keep the floating pane in
+  the portable model in `core/`, outside the split tree, so the Mac app
+  gets it too.
 
 ## Next: Ghostty 1.4 and program status
 

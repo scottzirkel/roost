@@ -232,9 +232,27 @@ pub const Workspace = struct {
     }
 
     /// Route wired-action output into the first pane of `role` (agent/shell →
-    /// terminal injection; scratchpad → append). Returns true if delivered.
-    pub fn routeToRole(self: *Workspace, role: tree.Role, bytes: []const u8) bool {
-        return self.t.routeToRole(role, bytes);
+    /// terminal injection; scratchpad → append). An Agent pane holds it until
+    /// its agent is free, in place of any text waiting from the same
+    /// `source`. See `Tree.routeToRole`.
+    pub fn routeToRole(self: *Workspace, role: tree.Role, source: []const u8, bytes: []const u8) tree.Tree.Routed {
+        return self.t.routeToRole(role, source, bytes);
+    }
+
+    /// Send held text to agents that are free. See `Tree.deliverHeld`.
+    pub fn deliverHeld(self: *Workspace, now_ms: i64) void {
+        self.t.deliverHeld(now_ms);
+    }
+
+    /// How many texts wait for agents. See `Tree.heldCount`.
+    pub fn heldCount(self: *Workspace) usize {
+        return self.t.heldCount();
+    }
+
+    /// How many waiting texts went with a closed pane. See
+    /// `Tree.takeHeldDropped`.
+    pub fn takeHeldDropped(self: *Workspace) usize {
+        return self.t.takeHeldDropped();
     }
 
     /// Every open pane in tree order, for the "send output to pane" dropdown.

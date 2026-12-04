@@ -100,6 +100,7 @@ touching layout or app code.
 | `src/roost/core/scratch_sync.zig` | What the Scratchpad does when its file changes on disk: reload, ignore, or back up before the next save. |
 | `src/roost/hypr.zig` | Hyprland: each Roost window's workspace, and the rules and moves that put reopened windows back. |
 | `src/roost/core/services.zig` | Services' approvals, log paths, restart backoff, and what a reload hands over. |
+| `src/roost/core/held_text.zig` | Output waiting for an Agent pane's agent to be free: the queue, its limit, and when to paste and press Enter. |
 | `src/roost/core/resume.zig` | Starting an Agent pane with its saved conversation (resume, or ask first), and the list `roost close --all` saves. |
 | `src/roost/core/nvim.zig` | The Editor pane's Neovim: its listen address and the expression that opens a file at a line. |
 | `src/roost/core/git_head.zig` | Reads the checked-out branch from `.git/HEAD`, without running git. |
@@ -410,6 +411,26 @@ the agent while passing tests just notify.
   window. Output streams into a progress view, and a Stop button kills the
   command's process group.
 - Result popups are titled with the project the action ran in.
+- **Output for an Agent pane waits** in that pane's queue
+  (`core/held_text.zig`) until the agent is free, because a paste while
+  Claude works sits unsent in its input box, and a paste at a permission
+  prompt is thrown away. app.zig's 600 ms detection timer calls
+  `Tree.deliverHeld`. Once the agent has been done or idle for 1.5 s, the
+  oldest text is pasted, and with hooks Enter follows. That pause lets the
+  screen settle and lets the hook for a prompt you just sent arrive first.
+  Sending reports the agent as working at once, so a second text waits for
+  the next turn's end. Without hooks there's no Enter, since only a hook
+  says for sure that no prompt is showing.
+- **Your draft comes first.** A capture-phase key controller on the Agent
+  pane (`noteAgentKey`) marks that you're typing; a bare Enter clears it.
+  Held text waits while the mark is set, since Enter would send your draft
+  along with it.
+- **Nothing is dropped silently.** A newer run of the same action replaces
+  its waiting text in place (each text sent costs the agent a turn). Past 5
+  waiting, a sixth is refused with a notification. Text still waiting when
+  a pane closes is reported by the timer, and a reload hands its count to
+  the new build in `ROOST_HELD_NOT_SENT`, which reports it. None of it is
+  replayed. These rules follow Moe's queue for messages sent mid-turn.
 
 ## Services
 

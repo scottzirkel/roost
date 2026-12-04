@@ -372,6 +372,17 @@ default, and `on_success` / `on_failure` override it by exit code. Actions run
 in the background with live output and a Stop button, so a long test suite
 never blocks the window.
 
+Output for the agent waits until the agent is free. While it works or asks
+you something, the pane's header shows how many texts are waiting. When it
+finishes, Roost pastes the oldest and, with [hooks](#agent-notifications)
+installed, presses Enter, so the agent starts on it. Roost doesn't press
+Enter without hooks: only a hook can say for sure that no permission prompt
+is showing, and Enter there would answer "Yes". A newer run of the same
+action replaces its waiting output. Up to 5 texts can wait; past that, and
+whenever waiting text is dropped by a reload or a closed pane, a notification
+says so. While you're typing to the agent, the text waits until you press
+Enter.
+
 ### The Files pane
 
 `Ctrl+Shift+X` adds a Files pane running [yazi](https://yazi-rs.github.io). It

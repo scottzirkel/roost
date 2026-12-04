@@ -34,6 +34,7 @@ const detect = @import("core/agent_detect.zig");
 const hook_msg = @import("core/hook_msg.zig");
 const nvim = @import("core/nvim.zig");
 const pane_tree = @import("core/pane_tree.zig");
+const held_text = @import("core/held_text.zig");
 const resume_cmd = @import("core/resume.zig");
 const files_pane = @import("files_pane.zig");
 
@@ -289,6 +290,9 @@ pub const Tree = struct {
     /// self-inflicted requests so it only acts on a genuine child-exit / user
     /// close (which is how `closeSurface` auto-closes an exited pane).
     tearing_down: bool = false,
+    /// Texts that were waiting for an agent when its pane closed, not yet
+    /// reported (see `takeHeldDropped`).
+    held_dropped: usize = 0,
 
     /// Build the DEFAULT layout (first run / no saved state): see
     /// `Panes.buildDefault`. Focus starts on the Agent pane.
@@ -632,6 +636,7 @@ pub const Tree = struct {
         switch (node.*) {
             .leaf => |*l| {
                 cancelDwell(&l.view);
+                self.held_dropped += l.held.clear(self.alloc);
                 l.view.pane.destroy();
             },
             .split => |*s| {
@@ -842,27 +847,112 @@ pub const Tree = struct {
         self.focusNode(target);
     }
 
+    /// What `routeToRole` did with the text.
+    pub const Routed = enum {
+        sent,
+        /// Waiting for the agent to be free; `deliverHeld` sends it.
+        held,
+        /// Took the place of the waiting text from the same source.
+        replaced,
+        /// Refused: the agent already has `held_text.max_waiting` waiting.
+        full,
+        /// No pane to take it, or no memory to hold it.
+        failed,
+    };
+
     /// Route `bytes` into the first pane of `role` (the wired-actions output
     /// router). For terminal roles (`.agent`/`.shell`) it injects the text into
     /// the pane's terminal, preferring that exact role but falling back to ANY
     /// terminal — so e.g. failed-test output lands in the Agent pane for `claude`
-    /// to act on. For `.scratchpad` it appends to the scratchpad buffer. Returns
-    /// true if a target received it. The caller frames `bytes` (context header,
-    /// trailing newline to submit, etc.); we send them verbatim. Does NOT steal
-    /// focus — actions complete asynchronously, so yanking focus would be jarring.
-    pub fn routeToRole(self: *Tree, role: Role, bytes: []const u8) bool {
-        if (bytes.len == 0) return false;
+    /// to act on. Text for an Agent pane waits until its agent is free (see
+    /// `held_text`), replacing any text still waiting from the same `source`,
+    /// such as an earlier run of the same action. For `.scratchpad` it
+    /// appends to the scratchpad buffer. The caller frames `bytes`; we send
+    /// them verbatim. Does NOT steal focus — actions complete asynchronously,
+    /// so yanking focus would be jarring.
+    pub fn routeToRole(self: *Tree, role: Role, source: []const u8, bytes: []const u8) Routed {
+        if (bytes.len == 0) return .failed;
         if (role == .scratchpad) {
-            const leaf = self.panes.firstOfRole(.scratchpad) orelse return false;
-            if (leaf.leaf.view.pane != .scratchpad) return false;
+            const leaf = self.panes.firstOfRole(.scratchpad) orelse return .failed;
+            if (leaf.leaf.view.pane != .scratchpad) return .failed;
             leaf.leaf.view.pane.scratchpad.appendText(bytes);
-            return true;
+            return .sent;
         }
-        const target = self.firstTerminalLeafPreferringRole(role) orelse return false;
-        const z = self.alloc.dupeZ(u8, bytes) catch return false;
+        const target = self.firstTerminalLeafPreferringRole(role) orelse return .failed;
+        if (target.leaf.role == .agent) {
+            const pushed = target.leaf.held.push(self.alloc, source, bytes) catch |err| return switch (err) {
+                error.Full => .full,
+                error.OutOfMemory => .failed,
+            };
+            refreshAgentLabel(&target.leaf);
+            return switch (pushed) {
+                .added => .held,
+                .replaced => .replaced,
+            };
+        }
+        const z = self.alloc.dupeZ(u8, bytes) catch return .failed;
         defer self.alloc.free(z);
         target.leaf.view.pane.terminal.sendText(z);
-        return true;
+        return .sent;
+    }
+
+    /// Send held text to every Agent pane whose agent is free (see
+    /// `held_text.Queue.next`). Driven by app.zig's detection timer.
+    pub fn deliverHeld(self: *Tree, now_ms: i64) void {
+        var it = self.panes.leaves();
+        while (it.next()) |n| {
+            const leaf = &n.leaf;
+            if (leaf.role != .agent) continue;
+            const term = switch (leaf.view.pane) {
+                .terminal => |*t| t,
+                .scratchpad => continue,
+            };
+            if (!term.hasLiveProcess()) continue;
+            switch (leaf.held.next(leaf.agent.state, leaf.agent.hooked, now_ms)) {
+                .wait => continue,
+                .submit => {
+                    const entry = leaf.held.pop() orelse continue;
+                    defer entry.deinit(self.alloc);
+                    self.pasteInto(term, entry.text());
+                    // Enter sends it, as a person would.
+                    term.sendInput("\r");
+                    // It starts a turn. Show it now rather than when the
+                    // hook arrives, and don't send the next text before
+                    // this turn ends.
+                    leaf.agent.report(.working);
+                    log.info("held text: sent {d} bytes to agent pane {d}, {d} waiting", .{ entry.text().len, leaf.id, leaf.held.len });
+                },
+                .paste => {
+                    while (leaf.held.pop()) |entry| {
+                        defer entry.deinit(self.alloc);
+                        self.pasteInto(term, entry.text());
+                    }
+                    log.info("held text: pasted into agent pane {d} (no hooks, so no Enter)", .{leaf.id});
+                },
+            }
+            refreshAgentLabel(leaf);
+        }
+    }
+
+    fn pasteInto(self: *Tree, term: *TerminalPane, text: []const u8) void {
+        const z = self.alloc.dupeZ(u8, text) catch return;
+        defer self.alloc.free(z);
+        term.sendText(z);
+    }
+
+    /// How many texts wait across every Agent pane.
+    pub fn heldCount(self: *Tree) usize {
+        var n: usize = 0;
+        var it = self.panes.leaves();
+        while (it.next()) |node| n += node.leaf.held.len;
+        return n;
+    }
+
+    /// How many waiting texts were dropped with a closed pane since the last
+    /// call, for the caller to report.
+    pub fn takeHeldDropped(self: *Tree) usize {
+        defer self.held_dropped = 0;
+        return self.held_dropped;
     }
 
     /// A reference to one open pane: the leaf node plus its role. Returned by
@@ -990,7 +1080,7 @@ pub const Tree = struct {
     /// second-guessing it.
     pub fn setAgentStatus(self: *Tree, pane: ?u32, status: AgentStatus) void {
         const node = self.panes.reportStatus(pane, status) orelse return;
-        node.leaf.view.label.setText(status.badge());
+        refreshAgentLabel(&node.leaf);
     }
 
     /// Remember the Claude session an Agent pane's hooks reported.
@@ -1053,9 +1143,7 @@ pub const Tree = struct {
             @tagName(leaf.agent.state),
             leaf.agent.rule orelse "(edge)",
         });
-        if (AgentStatus.fromDetect(leaf.agent.state)) |status| {
-            leaf.view.label.setText(status.badge());
-        }
+        refreshAgentLabel(leaf);
         return leaf.agent.state == .done and std.mem.eql(u8, leaf.manifest.id, "claude");
     }
 
@@ -1258,6 +1346,7 @@ pub const Tree = struct {
         // close-request, which must not re-enter and double-free this node.
         if (self.highlighted == leaf) self.highlighted = null;
         cancelDwell(&leaf.leaf.view);
+        self.held_dropped += leaf.leaf.held.clear(self.alloc);
         self.tearing_down = true;
         leaf.leaf.view.pane.destroy();
         self.tearing_down = false;
@@ -1515,6 +1604,7 @@ fn onAgentKeyPressed(
     state: gdk.ModifierType,
     node: *Node,
 ) callconv(.c) c_int {
+    if (node.* == .leaf) noteAgentKey(&node.leaf, keyval, state);
     // A bare Ctrl+Z only. Ctrl+Z carries no shift so the keyval is lowercase
     // 'z' (or 'Z' under Caps Lock); reject any shift/alt/super combo so e.g.
     // Ctrl+Shift+Z is left untouched.
@@ -1525,6 +1615,42 @@ fn onAgentKeyPressed(
     if (node.* != .leaf or node.leaf.role != .agent or node.leaf.view.pane != .terminal) return 0;
     node.leaf.view.pane.terminal.sendInput("\x1f"); // Ctrl+_ → Claude Code undo
     return 1; // stop propagation: the embedded Surface never sees the Ctrl+Z
+}
+
+/// Track whether the agent's input box may hold your draft, so held text
+/// waits for you (see `held_text`). Typing marks a draft; a bare Enter sends
+/// it. Keys that never edit the box don't count: modifiers alone, Escape,
+/// paging, and shortcuts with Super or Ctrl+Shift (Roost's and Ghostty's).
+fn noteAgentKey(leaf: *Leaf, keyval: c_uint, state: gdk.ModifierType) void {
+    if (state.super_mask) return;
+    if (state.control_mask and state.shift_mask) return;
+    switch (keyval) {
+        // Shift_L … Hyper_R (incl. Caps Lock), and the ISO level shifts.
+        0xffe1...0xffee, 0xfe01...0xfe0f => return,
+        // Escape, Page_Up, Page_Down.
+        0xff1b, 0xff55, 0xff56 => return,
+        // Return, KP_Enter.
+        0xff0d, 0xff8d => if (!state.shift_mask and !state.control_mask and !state.alt_mask) {
+            leaf.held.noteSent();
+            return;
+        },
+        else => {},
+    }
+    leaf.held.noteTyping();
+}
+
+/// Set an Agent pane's header from its agent's state and its waiting texts.
+fn refreshAgentLabel(leaf: *Leaf) void {
+    const status = AgentStatus.fromDetect(leaf.agent.state) orelse .idle;
+    var buf: [96]u8 = undefined;
+    const text = held_text.label(&buf, status.badge(), leaf.held.len);
+    log.debug("agent pane {d} header: {s}", .{ leaf.id, text });
+    const label = leaf.view.label;
+    label.setText(text);
+    label.as(gtk.Widget).setTooltipText(if (leaf.held.len == 0)
+        null
+    else
+        "Output from your actions, waiting until the agent is free. Roost sends it when the agent finishes, after you press Enter on anything you're typing to it.");
 }
 
 /// Wrap a pane's content widget in a vertical box with a small role header.

@@ -42,6 +42,7 @@ const detect = @import("core/agent_detect.zig");
 const claude_hooks = @import("core/claude_hooks.zig");
 const control = @import("core/control.zig");
 const resume_core = @import("core/resume.zig");
+const held_text = @import("core/held_text.zig");
 const editor_remote = @import("editor_remote.zig");
 const services = @import("services.zig");
 const build_info = @import("build_info.zig");
@@ -117,6 +118,10 @@ const AppContext = struct {
 /// invisible. Detection is a fallback for un-hooked agents — hooked panes skip
 /// the work entirely — so it does not need to be instant.
 const detect_interval_ms: c_uint = 600;
+
+/// Texts that were waiting for an agent when the last build reloaded into
+/// this one, to report once the window is up (see `doReload`).
+var reload_held_not_sent: usize = 0;
 
 /// Cleared once the window is committed to closing (in `onWindowCloseRequest`).
 /// A wired action runs on a detached thread and posts output/result back via
@@ -403,6 +408,10 @@ pub fn run() !void {
     // Services a reload left running: taken out of the environment before
     // any pane starts, so a pane's shell doesn't inherit them.
     services.takeHandoff();
+    if (std.posix.getenv("ROOST_HELD_NOT_SENT")) |n| {
+        reload_held_not_sent = std.fmt.parseInt(usize, n, 10) catch 0;
+        _ = internal_os.unsetenv("ROOST_HELD_NOT_SENT");
+    }
     if (std.posix.getenv("ROOST_RESUME_SESSIONS")) |sessions| {
         tree.queueResumes(sessions);
         log.info("resuming agent sessions: {s}", .{sessions});
@@ -1085,6 +1094,14 @@ fn doReload(a: *AppContext) void {
         _ = internal_os.setenv("ROOST_RESUME_SESSIONS", z);
         log.info("reload will resume agent sessions: {s}", .{sessions});
     }
+    // Text still waiting for an agent isn't replayed after the reload, which
+    // would start work no one asked for then; the new build says so instead.
+    const held = a.workspace.heldCount();
+    if (held > 0) {
+        var held_buf: [24]u8 = undefined;
+        const z = std.fmt.bufPrintZ(&held_buf, "{d}", .{held}) catch "";
+        _ = internal_os.setenv("ROOST_HELD_NOT_SENT", z);
+    }
     // Services keep running through the reload; the new build picks them up.
     if (services.handoff(a.alloc)) |running| {
         defer a.alloc.free(running);
@@ -1101,6 +1118,7 @@ fn doReload(a: *AppContext) void {
         log.warn("reload failed; staying put err={}", .{err});
         _ = internal_os.unsetenv("ROOST_RESUME_SESSIONS");
         _ = internal_os.unsetenv("ROOST_SERVICES");
+        _ = internal_os.unsetenv("ROOST_HELD_NOT_SENT");
         return;
     };
     // execve does not return on success — anything past here means it failed.
@@ -1731,6 +1749,12 @@ fn applyAttention(ctx: *AppContext) void {
 fn onDetectTick(data: ?*anyopaque) callconv(.c) c_int {
     const ctx: *AppContext = @ptrCast(@alignCast(data orelse return 0));
     if (ctx.workspace.pollAgents()) checkUnhookedTurn(ctx);
+    ctx.workspace.deliverHeld(std.time.milliTimestamp());
+    notifyHeldDropped(ctx, ctx.workspace.takeHeldDropped(), "and closed with its pane");
+    if (reload_held_not_sent > 0) {
+        notifyHeldDropped(ctx, reload_held_not_sent, "when Roost reloaded, so they weren't sent");
+        reload_held_not_sent = 0;
+    }
     applyAttention(ctx);
     // A hook reported a new Claude session: save it now, so a crash can't
     // lose the conversation to resume.
@@ -2660,16 +2684,43 @@ fn routeFinished(ar: *ActionRun) void {
             };
             const framed = frameActionOutput(ar.app_ctx.alloc, ar, role) orelse return;
             defer ar.app_ctx.alloc.free(framed);
-            _ = ar.app_ctx.workspace.routeToRole(role, framed);
+            switch (ar.app_ctx.workspace.routeToRole(role, ar.label, framed)) {
+                .sent, .held, .replaced, .failed => {},
+                .full => {
+                    var bbuf: [256]u8 = undefined;
+                    const body = std.fmt.bufPrint(&bbuf, "{d} texts already wait for the agent, so the output of \"{s}\" wasn't sent.", .{ held_text.max_waiting, ar.label }) catch "";
+                    notifyNotSent(ar.app_ctx, body);
+                },
+            }
         },
     }
 }
 
+/// Say that text meant for an agent wasn't sent (see `held_text`).
+fn notifyNotSent(a: *AppContext, body: []const u8) void {
+    const gapp = a.window.as(gtk.Window).getApplication() orelse return;
+    var tbuf: [256]u8 = undefined;
+    const name = a.current.displayName();
+    const title = (if (name.len > 0)
+        std.fmt.bufPrintZ(&tbuf, "{s} — text for the agent not sent", .{name})
+    else
+        std.fmt.bufPrintZ(&tbuf, "Text for the agent not sent", .{})) catch "Text for the agent not sent";
+    log.info("{s}: {s}", .{ title, body });
+    ipc.notifyApp(gapp.as(gio.Application), "roost-held", .roost, title, body);
+}
+
+/// Report waiting texts that were dropped: `n` of them, and `why`.
+fn notifyHeldDropped(a: *AppContext, n: usize, why: []const u8) void {
+    if (n == 0) return;
+    var bbuf: [256]u8 = undefined;
+    const body = std.fmt.bufPrint(&bbuf, "{d} {s} waiting for the agent {s}.", .{ n, if (n == 1) "text was" else "texts were", why }) catch "";
+    notifyNotSent(a, body);
+}
+
 /// Frame the captured output for a pane route (owned by `alloc`). The agent route
 /// gets a context header. It arrives as a bracketed paste, so its trailing
-/// newline does NOT submit it: Claude Code leaves it in the input box until
-/// you press Enter, and drops it while a permission prompt shows (probed
-/// 2026-11-17; see ROADMAP "Hold text meant for a busy agent"). The scratchpad
+/// newline does NOT submit it; an Agent pane holds it until the agent is free
+/// and then presses Enter itself (see `core/held_text.zig`). The scratchpad
 /// gets a markdown heading; the shell gets the raw output (no trailing
 /// newline, so the last line isn't auto-executed).
 fn frameActionOutput(alloc: std.mem.Allocator, ar: *ActionRun, role: tree.Role) ?[]u8 {

@@ -13,6 +13,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const detect = @import("agent_detect.zig");
+const held_text = @import("held_text.zig");
 const hook_msg = @import("hook_msg.zig");
 
 /// The roles a pane can have. To add one, add a variant and its `title`;
@@ -370,6 +371,10 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             /// steer it. Empty for other roles, and when the editor isn't
             /// Neovim.
             nvim: NvimAddr = .{},
+            /// Text waiting for an Agent pane's agent to be free; see
+            /// `held_text`. The platform frees what's left when the pane
+            /// goes.
+            held: held_text.Queue = .{},
             view: LeafView,
         };
 
