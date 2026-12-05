@@ -182,6 +182,21 @@ pub const Workspace = struct {
         };
     }
 
+    /// Add an Agent pane that runs in its own folder, `dir` (a worktree),
+    /// where `addRole` would put it. See `Tree.addAgentIn`.
+    pub fn addAgentIn(self: *Workspace, dir: []const u8) void {
+        if (self.window) |w| self.t.syncFocusFromWindow(w);
+        self.t.addAgentIn(dir) catch |err| {
+            log.warn("add agent in {s} failed err={}", .{ dir, err });
+        };
+    }
+
+    /// Whether an agent is running in the project's own folder
+    /// (`Tree.agentRunningInProject`).
+    pub fn agentRunningInProject(self: *Workspace) bool {
+        return self.t.agentRunningInProject();
+    }
+
     /// The Shell panes `roost shell` can pick from (`Tree.shellCandidates`).
     pub fn shellCandidates(self: *Workspace, buf: []shell_run.Candidate) []shell_run.Candidate {
         return self.t.shellCandidates(buf);

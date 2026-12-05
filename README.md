@@ -49,6 +49,9 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   that project's own layout.
 - **Git worktree command center** — `Ctrl+Shift+B` turns a branch name into
   `git worktree add …` and switches the whole workspace into the new worktree.
+  Add an Agent pane while another agent is running in the project, and Roost
+  offers the new one its own branch and worktree, so the two don't edit the
+  same files: as a pane in this window, or in a new window.
   `Ctrl+O` opens a chooser across recent projects and the current repo's
   worktrees.
 - **Agent-aware notifications** — wire Roost into Claude Code's hooks and the
@@ -371,7 +374,7 @@ Any other bar can run `roost status --all --watch` and read its JSON lines.
 | `Ctrl+Shift+R` / `D` | Split the focused pane right / down |
 | `Ctrl+Shift+T` | Flip the focused pane between beside and below its neighbor |
 | `Ctrl+Shift+Alt+R` / `D` | Split the focused pane's whole column / row |
-| `Ctrl+Shift+A` / `S` / `G` / `E` / `N` / `X` | Add an Agent / Shell / Git / Editor / Scratchpad / Files pane, beside a wide pane or below a tall one |
+| `Ctrl+Shift+A` / `S` / `G` / `E` / `N` / `X` | Add an Agent / Shell / Git / Editor / Scratchpad / Files pane, beside a wide pane or below a tall one. With an agent already running here, Agent asks first: **Worktree Here** (Enter), **New Window**, or **Same Folder** (Esc) |
 | `Ctrl+W` | Close the focused pane |
 | `Ctrl+Alt+R` | Reset to the default 2×2 layout |
 | `Ctrl+Shift+P` | Run a wired action |

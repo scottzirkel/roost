@@ -70,6 +70,16 @@ fn shortHead(alloc: Allocator, dir: []const u8) ?[]u8 {
     return alloc.dupe(u8, trimmed) catch null;
 }
 
+/// Whether `repo_root` has a local branch called `name`.
+pub fn branchExists(alloc: Allocator, repo_root: []const u8, name: []const u8) bool {
+    const ref = std.fmt.allocPrint(alloc, "refs/heads/{s}", .{name}) catch return false;
+    defer alloc.free(ref);
+    const out = proc.run(alloc, &.{ "git", "-C", repo_root, "show-ref", "--verify", "--quiet", ref }, null) catch return false;
+    defer alloc.free(out.stdout);
+    defer alloc.free(out.stderr);
+    return out.code == 0;
+}
+
 /// Create a new worktree+branch:
 /// `git -C <repo_root> worktree add <dest> -b <branch>`.
 ///

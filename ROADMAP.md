@@ -11,10 +11,6 @@ Moe (`~/projects/moe`) runs agents headless from a daemon and lets you steer
 them from any browser. Roost is the desk: the agent's own terminal beside your
 tools. These lessons from Moe fit Roost.
 
-- **A second agent in a folder gets its own worktree.** When you add an Agent
-  pane while another agent is running in the same checkout, offer a new
-  worktree and branch for it, as Moe does (its D38). One agent per project
-  keeps working in the folder itself.
 - **Save a handoff, then start fresh from it.** A long conversation gets
   slow and loses its early detail, so it's worth ending once a stretch of
   work is done. `roost handoff save` takes a handoff on stdin: where things

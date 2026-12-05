@@ -176,7 +176,48 @@ pub const NvimAddr = struct {
     }
 };
 
+/// The folder an Agent pane runs in when it isn't the project's: its own git
+/// worktree, so two agents don't edit the same files. Kept inline like
+/// `Session`, with room for the terminating zero the platform's spawn needs.
+pub const PaneDir = struct {
+    buf: [1024]u8 = undefined,
+    len: u16 = 0,
+
+    pub fn get(self: *const PaneDir) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    /// The folder, zero-terminated for spawning, or null for the project's.
+    pub fn getZ(self: *const PaneDir) ?[:0]const u8 {
+        if (self.len == 0) return null;
+        return self.buf[0..self.len :0];
+    }
+
+    /// Ignores a path that isn't absolute or won't fit.
+    pub fn set(self: *PaneDir, path: []const u8) void {
+        if (!valid(path)) return;
+        @memcpy(self.buf[0..path.len], path);
+        self.buf[path.len] = 0;
+        self.len = @intCast(path.len);
+    }
+
+    /// Whether `path` can be a pane's folder: absolute, with no zero byte,
+    /// and short enough to keep.
+    pub fn valid(path: []const u8) bool {
+        return path.len > 0 and path.len < 1024 and std.fs.path.isAbsolute(path) and
+            std.mem.indexOfScalar(u8, path, 0) == null;
+    }
+};
+
 // --- Saved layouts ----------------------------------------------------------
+
+/// What a saved layout keeps for one pane besides its role.
+pub const Saved = struct {
+    /// An Agent pane's last session (see `Session`), or "".
+    session: []const u8 = "",
+    /// An Agent pane's own folder (see `PaneDir`), or "" for the project's.
+    dir: []const u8 = "",
+};
 
 /// A saved layout as read from JSON. Recursive via heap pointers. Strings are
 /// kept as read; `PaneTree.build` checks the role and orientation names.
@@ -186,6 +227,8 @@ pub const SerNode = union(enum) {
         /// An Agent pane's last session (see `Session`), or "". Offered for
         /// resuming when the project opens (see `core/resume.zig`).
         session: []const u8 = "",
+        /// An Agent pane's own folder (see `PaneDir`), or "".
+        dir: []const u8 = "",
     },
     split: struct {
         orientation: []const u8, // "horizontal" | "vertical"
@@ -231,7 +274,12 @@ fn serFromValue(arena: Allocator, value: std.json.Value) ParseError!*SerNode {
             (if (hook_msg.validSession(s)) try arena.dupe(u8, s) else "")
         else
             "";
-        node.* = .{ .leaf = .{ .role = try arena.dupe(u8, role_str), .session = session } };
+        // So is a folder that can't be one: the pane runs in the project's.
+        const dir: []const u8 = if (stringField(obj, "dir")) |d|
+            (if (PaneDir.valid(d)) try arena.dupe(u8, d) else "")
+        else
+            "";
+        node.* = .{ .leaf = .{ .role = try arena.dupe(u8, role_str), .session = session, .dir = dir } };
         return node;
     }
     if (std.mem.eql(u8, type_str, "split")) {
@@ -262,11 +310,15 @@ fn stringField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
     };
 }
 
-/// Forget a parsed layout's sessions, for a layout that isn't the project's
-/// own (the user's default layout): its sessions belong to another project.
+/// Forget a parsed layout's sessions and Agent folders, for a layout that
+/// isn't the project's own (the user's default layout): they belong to
+/// another project.
 pub fn dropSessions(node: *SerNode) void {
     switch (node.*) {
-        .leaf => |*l| l.session = "",
+        .leaf => |*l| {
+            l.session = "";
+            l.dir = "";
+        },
         .split => |*sp| {
             dropSessions(sp.start);
             dropSessions(sp.end);
@@ -369,6 +421,9 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             /// The Claude Code session in an Agent pane, from its hooks, so a
             /// reload can resume it. Empty until a hook reports one.
             session: Session = .{},
+            /// An Agent pane's own folder, such as a worktree, or empty when
+            /// it runs in the project's like every other pane.
+            dir: PaneDir = .{},
             /// Where an Editor pane's Neovim listens, so `roost open` can
             /// steer it. Empty for other roles, and when the editor isn't
             /// Neovim.
@@ -423,7 +478,7 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
 
         /// Build the nodes of a saved layout, depth first, start before end.
         /// `factory` makes them, with these methods:
-        ///   `leaf(Role, saved_session: []const u8) Allocator.Error!*Node`
+        ///   `leaf(Role, Saved) Allocator.Error!*Node`
         ///   `split(Orientation, start: *Node, end: *Node, ratio: f64) Allocator.Error!*Node`
         ///   `discard(*Node) void`, for a subtree built before a later part
         ///   failed.
@@ -432,7 +487,7 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             switch (ser.*) {
                 .leaf => |l| {
                     const role = Role.fromKey(l.role) orelse return error.Invalid;
-                    return factory.leaf(role, l.session);
+                    return factory.leaf(role, .{ .session = l.session, .dir = l.dir });
                 },
                 .split => |s| {
                     const orientation = Orientation.fromKey(s.orientation) orelse return error.Invalid;
@@ -880,13 +935,18 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
         fn writeNode(w: *std.Io.Writer, node: *const Node, ratio: RatioFn) std.Io.Writer.Error!void {
             switch (node.*) {
                 .leaf => |*l| {
-                    // A session id is letters, digits and dashes, so it needs
-                    // no JSON escaping.
-                    const session = l.session.get();
-                    if (l.role == .agent and session.len > 0)
-                        try w.print("{{\"type\":\"leaf\",\"role\":\"{s}\",\"session\":\"{s}\"}}", .{ l.role.key(), session })
-                    else
-                        try w.print("{{\"type\":\"leaf\",\"role\":\"{s}\"}}", .{l.role.key()});
+                    try w.print("{{\"type\":\"leaf\",\"role\":\"{s}\"", .{l.role.key()});
+                    if (l.role == .agent) {
+                        // A session id is letters, digits and dashes, so it
+                        // needs no JSON escaping; a folder might.
+                        const session = l.session.get();
+                        if (session.len > 0) try w.print(",\"session\":\"{s}\"", .{session});
+                        if (l.dir.len > 0) {
+                            try w.writeAll(",\"dir\":");
+                            try std.json.Stringify.value(l.dir.get(), .{}, w);
+                        }
+                    }
+                    try w.writeAll("}");
                 },
                 .split => |*s| {
                     try w.print(
@@ -915,11 +975,12 @@ const TestFactory = struct {
     /// Fail with OutOfMemory on this leaf number, to test cleanup.
     fail_at: ?u32 = null,
 
-    fn leaf(f: *TestFactory, role: Role, saved: []const u8) Allocator.Error!*T.Node {
+    fn leaf(f: *TestFactory, role: Role, saved: Saved) Allocator.Error!*T.Node {
         if (f.fail_at) |n| if (n == f.next_id) return error.OutOfMemory;
         const n = try f.alloc.create(T.Node);
         n.* = .{ .leaf = .{ .role = role, .id = f.next_id, .view = {} } };
-        n.leaf.session.set(saved);
+        n.leaf.session.set(saved.session);
+        n.leaf.dir.set(saved.dir);
         f.next_id += 1;
         return n;
     }
@@ -993,10 +1054,10 @@ test "moving focus picks the pane overlapping most, then the nearest" {
     var f: TestFactory = .{ .alloc = testing.allocator };
     // Agent fills the left half. The right half has a short Git pane on
     // top (30%) and Editor | Files below it.
-    const agent = try f.leaf(.agent, "");
-    const git = try f.leaf(.git, "");
-    const editor = try f.leaf(.editor, "");
-    const files = try f.leaf(.files, "");
+    const agent = try f.leaf(.agent, .{});
+    const git = try f.leaf(.git, .{});
+    const editor = try f.leaf(.editor, .{});
+    const files = try f.leaf(.files, .{});
     const bottom = try f.split(.horizontal, editor, files, 0.5);
     const right = try f.split(.vertical, git, bottom, 0.3);
     var t = T.init(try f.split(.horizontal, agent, right, 0.5));
@@ -1017,9 +1078,9 @@ test "a dragged divider changes what lies in a direction" {
     var f: TestFactory = .{ .alloc = testing.allocator };
     // Agent fills the left half. The right column's divider sits at 0.9,
     // so Shell is a thin strip below Git.
-    const agent = try f.leaf(.agent, "");
-    const git = try f.leaf(.git, "");
-    const shell = try f.leaf(.shell, "");
+    const agent = try f.leaf(.agent, .{});
+    const git = try f.leaf(.git, .{});
+    const shell = try f.leaf(.shell, .{});
     var t = T.init(try f.split(.horizontal, agent, try f.split(.vertical, git, shell, 0.9), 0.5));
     defer freeTree(testing.allocator, t.root);
 
@@ -1096,7 +1157,7 @@ test "a split put in a pane's slot wraps it" {
 
     const git = t.firstOfRole(.git).?;
     const slot = t.slotOf(git);
-    const editor = try f.leaf(.editor, "");
+    const editor = try f.leaf(.editor, .{});
     t.place(slot, try f.split(.horizontal, git, editor, 0.5));
     var buf: [8]Role = undefined;
     try testing.expectEqualSlices(Role, &.{ .agent, .shell, .git, .editor, .scratchpad }, roles(&t, &buf));
@@ -1122,9 +1183,9 @@ test "resizing finds the nearest divider on the axis" {
 
 test "hook events land on the Agent pane they name" {
     var f: TestFactory = .{ .alloc = testing.allocator };
-    const a1 = try f.leaf(.agent, "");
-    const shell = try f.leaf(.shell, "");
-    const a2 = try f.leaf(.agent, "");
+    const a1 = try f.leaf(.agent, .{});
+    const shell = try f.leaf(.shell, .{});
+    const a2 = try f.leaf(.agent, .{});
     var t = T.init(try f.split(.horizontal, a1, try f.split(.vertical, shell, a2, 0.5), 0.5));
     defer freeTree(testing.allocator, t.root);
 
@@ -1141,10 +1202,10 @@ test "hook events land on the Agent pane they name" {
 
 test "the task shown is the most urgent agent's" {
     var f: TestFactory = .{ .alloc = testing.allocator };
-    const a1 = try f.leaf(.agent, "");
-    const a2 = try f.leaf(.agent, "");
-    const a3 = try f.leaf(.agent, "");
-    const shell = try f.leaf(.shell, "");
+    const a1 = try f.leaf(.agent, .{});
+    const a2 = try f.leaf(.agent, .{});
+    const a3 = try f.leaf(.agent, .{});
+    const shell = try f.leaf(.shell, .{});
     var t = T.init(try f.split(.horizontal, try f.split(.vertical, a1, a2, 0.5), try f.split(.vertical, a3, shell, 0.5), 0.5));
     defer freeTree(testing.allocator, t.root);
     for ([_]*T.Node{ a1, a2, a3 }) |a| a.leaf.manifest = &detect.claude;
@@ -1176,8 +1237,8 @@ test "the task shown is the most urgent agent's" {
 
 test "Agent sessions: change flag, list in tree order" {
     var f: TestFactory = .{ .alloc = testing.allocator };
-    const a1 = try f.leaf(.agent, "");
-    const a2 = try f.leaf(.agent, "");
+    const a1 = try f.leaf(.agent, .{});
+    const a2 = try f.leaf(.agent, .{});
     var t = T.init(try f.split(.horizontal, a1, a2, 0.5));
     defer freeTree(testing.allocator, t.root);
 
@@ -1196,8 +1257,8 @@ test "Agent sessions: change flag, list in tree order" {
 
 test "Agent sessions: a working agent without hooks saves the last one" {
     var f: TestFactory = .{ .alloc = testing.allocator };
-    const a1 = try f.leaf(.agent, "");
-    const a2 = try f.leaf(.agent, "");
+    const a1 = try f.leaf(.agent, .{});
+    const a2 = try f.leaf(.agent, .{});
     var t = T.init(try f.split(.horizontal, a1, a2, 0.5));
     defer freeTree(testing.allocator, t.root);
 
@@ -1250,6 +1311,40 @@ test "a layout saves and reads back the same" {
     try testing.expectEqualStrings("s-1", savedSessions(ser, &sbuf));
     dropSessions(ser);
     try testing.expectEqualStrings("", savedSessions(ser, &sbuf));
+}
+
+test "an Agent pane's own folder saves, reads back, and is checked" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    const a1 = try f.leaf(.agent, .{});
+    const a2 = try f.leaf(.agent, .{ .session = "last", .dir = "/p/app.worktrees/my \"fix\"" });
+    var t = T.init(try f.split(.horizontal, a1, a2, 0.5));
+    defer freeTree(testing.allocator, t.root);
+    try testing.expectEqual(@as(?[:0]const u8, null), a1.leaf.dir.getZ());
+    try testing.expectEqualStrings("/p/app.worktrees/my \"fix\"", a2.leaf.dir.getZ().?);
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try t.writeJson(&aw.writer, T.storedRatio);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "{\"type\":\"leaf\",\"role\":\"agent\"},") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"session\":\"last\",\"dir\":\"/p/app.worktrees/my \\\"fix\\\"\"}") != null);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ser = try parse(arena.allocator(), aw.written());
+    try testing.expectEqualStrings("/p/app.worktrees/my \"fix\"", ser.split.end.leaf.dir);
+    var f2: TestFactory = .{ .alloc = testing.allocator };
+    const t2 = T.init(try T.build(ser, &f2));
+    defer freeTree(testing.allocator, t2.root);
+    try testing.expectEqualStrings("/p/app.worktrees/my \"fix\"", t2.root.split.end.leaf.dir.get());
+    dropSessions(ser);
+    try testing.expectEqualStrings("", ser.split.end.leaf.dir);
+
+    // A relative folder is dropped; the pane runs in the project's.
+    const rel = try parse(arena.allocator(), "{\"type\":\"leaf\",\"role\":\"agent\",\"dir\":\"wt/x\"}");
+    try testing.expectEqualStrings("", rel.leaf.dir);
+    var d: PaneDir = .{};
+    d.set("x" ** 2000);
+    try testing.expectEqual(@as(u16, 0), d.len);
 }
 
 test "a broken layout fails to parse instead of crashing" {

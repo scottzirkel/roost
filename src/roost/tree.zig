@@ -38,6 +38,7 @@ const reload_wait = @import("core/reload_wait.zig");
 const shell_run = @import("core/shell_run.zig");
 const agent_msg = @import("core/agent_msg.zig");
 const resume_cmd = @import("core/resume.zig");
+const git_head = @import("core/git_head.zig");
 const files_pane = @import("core/files_pane.zig");
 
 const log = std.log.scoped(.roost_tree);
@@ -211,6 +212,13 @@ fn nvimAddrFor(id: u32) NvimAddr {
     return .of(addr);
 }
 
+/// Whether `path` is a folder that exists.
+fn isDir(path: []const u8) bool {
+    var d = std.fs.cwd().openDir(path, .{}) catch return false;
+    d.close();
+    return true;
+}
+
 /// The editor the Editor pane runs, from this process's environment.
 pub fn editorCommand() []const u8 {
     return nvim.editorFrom(std.posix.getenv("EDITOR"), std.posix.getenv("VISUAL"));
@@ -360,7 +368,7 @@ pub const Tree = struct {
     const Factory = struct {
         t: *Tree,
 
-        pub fn leaf(f: Factory, role: Role, saved: []const u8) Allocator.Error!*Node {
+        pub fn leaf(f: Factory, role: Role, saved: pane_tree.Saved) Allocator.Error!*Node {
             return f.t.makeLeafWith(role, saved);
         }
 
@@ -381,21 +389,31 @@ pub const Tree = struct {
 
     /// Allocate a leaf node for `role`, spawning its pane + header box.
     fn makeLeaf(self: *Tree, role: Role) Allocator.Error!*Node {
-        return self.makeLeafWith(role, "");
+        return self.makeLeafWith(role, .{});
     }
 
-    /// `makeLeaf`, for a pane restored from a layout that saved `saved`, an
-    /// Agent pane's last session. A queued resume (reload, `roost reopen`)
-    /// starts it right away; a saved one is offered first.
-    fn makeLeafWith(self: *Tree, role: Role, saved: []const u8) Allocator.Error!*Node {
+    /// `makeLeaf`, for a pane restored from a layout that saved `saved`: an
+    /// Agent pane's last session and its own folder. A queued resume (reload,
+    /// `roost reopen`) starts it right away; a saved one is offered first.
+    /// An Agent folder that's gone (a removed worktree) starts fresh in the
+    /// project's folder instead.
+    fn makeLeafWith(self: *Tree, role: Role, saved: pane_tree.Saved) Allocator.Error!*Node {
         const node = try self.alloc.create(Node);
         errdefer self.alloc.destroy(node);
 
         const id = next_pane_id;
         next_pane_id +%= 1;
-        const start: resume_cmd.Start = if (role == .agent) .of(resumes.next(), saved) else .{};
+        var dir: pane_tree.PaneDir = .{};
+        if (role == .agent) dir.set(saved.dir);
+        const dir_gone = dir.len > 0 and !isDir(dir.get());
+        if (dir_gone) {
+            log.info("agent pane's folder is gone, starting in the project: {s}", .{dir.get()});
+            dir = .{};
+        }
+        const queued = if (role == .agent) resumes.next() else null;
+        const start: resume_cmd.Start = if (role != .agent or dir_gone) .{} else .of(queued, saved.session);
         const nvim_addr: NvimAddr = if (role == .editor) nvimAddrFor(id) else .{};
-        var pane = self.spawnPane(role, id, start, nvim_addr.get());
+        var pane = self.spawnPane(role, id, start, nvim_addr.get(), dir.getZ());
         // Wire the close-request no-op on terminal panes if we have a handler.
         if (pane == .terminal) {
             if (self.close_cb) |cb| {
@@ -417,6 +435,8 @@ pub const Tree = struct {
             .view = .{ .pane = pane, .box = lb.box, .label = lb.label },
         } };
         if (start.session.len > 0) node.leaf.session.set(start.session);
+        node.leaf.dir = dir;
+        if (dir.len > 0) refreshAgentLabel(&node.leaf);
         node.leaf.nvim = nvim_addr;
         // Autosave wiring needs the pane's FINAL address (it was moved into the
         // node above), so connect the scratchpad's `changed` handler here.
@@ -430,8 +450,9 @@ pub const Tree = struct {
 
     /// Construct the pane content for a role. `id` becomes the terminal's
     /// `ROOST_PANE`; `start` says how an Agent pane picks up its last session;
-    /// `nvim_addr`, when not empty, is where an Editor pane's Neovim listens.
-    fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8) Pane {
+    /// `nvim_addr`, when not empty, is where an Editor pane's Neovim listens;
+    /// `agent_dir`, when not null, is an Agent pane's own folder.
+    fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8, agent_dir: ?[:0]const u8) Pane {
         // Ghostty copies the command, so a stack buffer is enough.
         var cmd_buf: [1024]u8 = undefined;
         var files_arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -448,7 +469,7 @@ pub const Tree = struct {
             // one; otherwise it falls back to the user's default shell (null).
             .agent => .{ .terminal = TerminalPane.initGhostty(.{
                 .command = if (self.agent_cmd) |c| .{ .shell = resume_cmd.command(&cmd_buf, c, start) orelse c } else null,
-                .cwd = self.cwd,
+                .cwd = agent_dir orelse self.cwd,
                 .title = role.title(),
                 .pane_id = id,
             }) },
@@ -1300,11 +1321,40 @@ pub const Tree = struct {
         return self.wrapInSplit(group, orientation, new_role);
     }
 
+    /// Add an Agent pane that runs in `dir` (its own worktree) beside the
+    /// focused pane, along its longer side, as `addRole` does. Focuses it.
+    pub fn addAgentIn(self: *Tree, dir: []const u8) Allocator.Error!void {
+        const leaf = self.panes.focused;
+        if (leaf.* != .leaf) return;
+        return self.wrapInSplitWith(leaf, self.longerSide(), .agent, .{ .dir = dir });
+    }
+
+    /// Whether an Agent pane in the project's own folder has its agent
+    /// running, so another agent there would share its files.
+    pub fn agentRunningInProject(self: *Tree) bool {
+        var it = self.panes.leaves();
+        while (it.next()) |n| {
+            const l = &n.leaf;
+            if (l.role != .agent or l.dir.len > 0) continue;
+            switch (l.view.pane) {
+                .terminal => |*t| if (t.hasLiveProcess()) return true,
+                .scratchpad => {},
+            }
+        }
+        return false;
+    }
+
     /// Put `target` (a pane, or a whole group) in a new split with a new
     /// `new_role` pane after it, in `target`'s old slot, and focus the new
     /// pane.
     fn wrapInSplit(self: *Tree, target: *Node, orientation: Orientation, new_role: Role) Allocator.Error!void {
-        const new_leaf = try self.makeLeaf(new_role);
+        return self.wrapInSplitWith(target, orientation, new_role, .{});
+    }
+
+    /// `wrapInSplit`, with what the new pane starts with (an Agent pane's own
+    /// folder).
+    fn wrapInSplitWith(self: *Tree, target: *Node, orientation: Orientation, new_role: Role, saved: pane_tree.Saved) Allocator.Error!void {
+        const new_leaf = try self.makeLeafWith(new_role, saved);
 
         // Detach the target's widget from its current slot so we can reparent
         // it under a fresh paned. Hold a ref so detaching (which drops the
@@ -1722,7 +1772,14 @@ fn clearEmptyDraft(alloc: Allocator, leaf: *Leaf, term: *TerminalPane) void {
 fn refreshAgentLabel(leaf: *Leaf) void {
     const status = AgentStatus.fromDetect(leaf.agent.state) orelse .idle;
     var buf: [96]u8 = undefined;
-    const text = held_text.label(&buf, status.badge(), leaf.held.len);
+    const base = held_text.label(&buf, status.badge(), leaf.held.len);
+    // An Agent pane in its own worktree names the branch it's on.
+    var full: [192]u8 = undefined;
+    var branch_buf: [128]u8 = undefined;
+    const text: [:0]const u8 = if (leaf.dir.len == 0) base else if (git_head.branch(&branch_buf, leaf.dir.get())) |b|
+        std.fmt.bufPrintZ(&full, "{s} · {s}", .{ base, b }) catch base
+    else
+        base;
     log.debug("agent pane {d} header: {s}", .{ leaf.id, text });
     const label = leaf.view.label;
     label.setText(text);

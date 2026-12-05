@@ -119,6 +119,7 @@ touching layout or app code.
 | `src/roost/core/shell_env.zig` | Your login shell's environment, as services and actions get it: the script the shell runs, and reading its output. |
 | `src/roost/core/resume.zig` | The Agent pane's command: each agent's resume flags, starting with its saved conversation (resume, or ask first), and the list `roost close --all` saves. |
 | `src/roost/core/files_pane.zig` | The Files pane's command: yazi at the project's `files-dir`, sorted by its `files-sort`, and the yazi config built for a sort. |
+| `src/roost/core/worktree.zig` | Where a new worktree goes (`<repo>.worktrees/<branch>`), and the branch name offered to a second agent. |
 | `src/roost/core/nvim.zig` | The Editor pane's command and its Neovim's listen address, and the expression that opens a file at a line. |
 | `src/roost/core/git_head.zig` | Reads the checked-out branch from `.git/HEAD`, without running git. |
 | `src/roost/core/claude_hooks.zig` | Checks and adds Claude Code hooks in `settings.json`, and tracks which ones run. |
@@ -165,6 +166,21 @@ What each pane runs is plain data too: the Agent pane's resume command
 - **Spatial focus.** Directional focus and swap lay the tree out as rectangles
   from each split's live ratio, then pick the pane with the most overlap in
   that direction. Swapping keeps each pane's size.
+- **A second agent gets its own worktree.** Adding an Agent pane while an
+  agent runs in an Agent pane in the project's folder, in a git repository,
+  opens a dialog first (`offerSecondAgentWorktree` in app.zig): **Worktree
+  Here** makes a branch and worktree and adds the pane running there,
+  **New Window** opens the worktree in a new window, and **Same Folder**
+  (also Esc) adds the pane as usual. It offers the first free `agent-N`
+  branch. Only this window's panes count; another window on the same
+  checkout doesn't.
+- **An Agent pane can have its own folder.** The leaf keeps it (`dir`, an
+  inline `PaneDir` in `core/pane_tree.zig`), the layout saves it as `"dir"`,
+  and the pane's agent starts there, so a resume continues the worktree's
+  own conversation. Its header names the worktree's branch, read from
+  `HEAD`. A saved folder that's gone (a removed worktree) starts the pane
+  fresh in the project's folder. Every other pane, and everything else in
+  the window (Git pane, status, branch), stays on the project's folder.
 - **Panes close when their process exits.** Closing the last pane quits.
 - **Ctrl+Z in an Agent pane is Claude Code's undo.** Ctrl+Z would suspend
   `claude` with no shell to resume it. A capture-phase key handler sends byte

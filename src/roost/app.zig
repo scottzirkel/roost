@@ -48,6 +48,7 @@ const reload_wait = @import("core/reload_wait.zig");
 const shell_run = @import("core/shell_run.zig");
 const project_scripts = @import("core/project_scripts.zig");
 const palette_rules = @import("core/palette.zig");
+const worktree = @import("core/worktree.zig");
 const editor_remote = @import("editor_remote.zig");
 const services = @import("services.zig");
 const shell_env = @import("shell_env.zig");
@@ -1255,7 +1256,7 @@ fn onReload(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c
     confirmDestructive(
         a,
         "Reload Roost?",
-        "Restarts this window into the latest build. Panes reopen from the saved layout, and Claude Code picks up its conversation if Roost's hooks are installed. Anything else running in the panes, like shells, ends.",
+        "Restarts this window into the latest build. Panes reopen from the saved layout, and the agent picks up its conversation. Anything else running in the panes, like shells, ends.",
         "Reload",
         doReload,
         false,
@@ -1883,6 +1884,7 @@ fn doResetLayout(a: *AppContext) void {
     saveLayout(a);
 }
 fn onAddAgent(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    if (offerSecondAgentWorktree(a)) return;
     a.workspace.addRole(.agent);
     saveLayout(a);
 }
@@ -2283,13 +2285,23 @@ fn onWorktreeResponse(
     const branch = std.mem.trim(u8, raw, &std.ascii.whitespace);
     if (branch.len == 0) return;
 
-    // dest = <dirname(repo_root)>/<basename(repo_root)>.worktrees/<branch>
-    const parent = std.fs.path.dirname(req.repo_root) orelse "/";
-    const name = std.fs.path.basename(req.repo_root);
-    const wt_dir = std.fmt.allocPrint(a.alloc, "{s}/{s}.worktrees", .{ parent, name }) catch return;
-    defer a.alloc.free(wt_dir);
-    const dest = std.fs.path.join(a.alloc, &.{ wt_dir, branch }) catch return;
+    const dest = createWorktree(a, req.repo_root, branch) orelse return;
     defer a.alloc.free(dest);
+
+    // Chooser "New Worktree…" opens the fresh worktree detached (this window
+    // stays put); Ctrl+Shift+B switches this window into it.
+    if (req.new_window) {
+        openProjectNewWindow(a, dest);
+    } else {
+        rebuildWorkspace(a, dest);
+    }
+}
+
+/// Create a new branch and its worktree beside `repo_root` (see
+/// `core/worktree.zig`). Returns the worktree's folder, owned by the caller,
+/// or null after telling the user why it couldn't.
+fn createWorktree(a: *AppContext, repo_root: []const u8, branch: []const u8) ?[]u8 {
+    const dest = worktree.path(a.alloc, repo_root, branch) catch return null;
 
     // Ensure the parent of `dest` exists; git creates the leaf worktree dir.
     if (std.fs.path.dirname(dest)) |d| {
@@ -2298,8 +2310,9 @@ fn onWorktreeResponse(
         };
     }
 
-    if (git.addWorktree(a.alloc, req.repo_root, dest, branch)) |err_msg| {
+    if (git.addWorktree(a.alloc, repo_root, dest, branch)) |err_msg| {
         defer a.alloc.free(err_msg);
+        a.alloc.free(dest);
         // Friendlier wording for the common case; fall back to git's stderr.
         if (std.mem.indexOf(u8, err_msg, "already exists") != null) {
             var buf: [512]u8 = undefined;
@@ -2312,23 +2325,124 @@ fn onWorktreeResponse(
         } else {
             errorAlert(a.window, "Could not create worktree", err_msg);
         }
-        return;
+        return null;
     }
 
     // addWorktree returns null on success — but OOM in its failure-message alloc
     // ALSO returns null, so confirm the worktree dir really exists before we
-    // switch into it (a missing dest means creation actually failed).
+    // use it (a missing dest means creation actually failed).
     std.fs.cwd().access(dest, .{}) catch {
+        a.alloc.free(dest);
         errorAlert(a.window, "Could not create worktree", "The worktree could not be created.");
-        return;
+        return null;
+    };
+    return dest;
+}
+
+// --- A second agent in the same checkout -----------------------------------
+// Two agents in one folder edit the same files. When an Agent pane is added
+// while another agent runs in the project's folder, offer it a branch and
+// worktree of its own: as a pane here, or in a new window.
+
+/// State threaded through the second-agent dialog. The `entry` is owned by the
+/// dialog; `repo_root` and this struct are freed in the response callback.
+const SecondAgentReq = struct {
+    a: *AppContext,
+    entry: *gtk.Entry,
+    repo_root: []u8,
+};
+
+/// When an agent is already running in the project's own folder, and the
+/// project is a git repository, ask where the new agent should work and
+/// return true; `onSecondAgentResponse` adds it. Otherwise return false, and
+/// the caller adds the pane in the project's folder as usual.
+fn offerSecondAgentWorktree(a: *AppContext) bool {
+    if (!a.workspace.agentRunningInProject()) return false;
+    if (a.current.path.len == 0 or !commandOnPath("git")) return false;
+    const repo_root = git.repoRoot(a.alloc, a.current.path) orelse return false;
+    const req = a.alloc.create(SecondAgentReq) catch {
+        a.alloc.free(repo_root);
+        return false;
     };
 
-    // Chooser "New Worktree…" opens the fresh worktree detached (this window
-    // stays put); Ctrl+Shift+B switches this window into it.
-    if (req.new_window) {
+    const entry = gobject.ext.newInstance(gtk.Entry, .{});
+    entry.setPlaceholderText("branch-name");
+    entry.setActivatesDefault(1); // Enter makes the worktree here
+    var name_buf: [32]u8 = undefined;
+    const Taken = struct {
+        a: *AppContext,
+        root: []const u8,
+        fn check(self: @This(), name: []const u8) bool {
+            if (git.branchExists(self.a.alloc, self.root, name)) return true;
+            const dest = worktree.path(self.a.alloc, self.root, name) catch return true;
+            defer self.a.alloc.free(dest);
+            std.fs.cwd().access(dest, .{}) catch return false;
+            return true;
+        }
+    };
+    if (worktree.suggestBranch(&name_buf, Taken{ .a = a, .root = repo_root }, Taken.check)) |name| {
+        var z_buf: [33]u8 = undefined;
+        if (std.fmt.bufPrintZ(&z_buf, "{s}", .{name})) |z| entry.getBuffer().setText(z, -1) else |_| {}
+    }
+
+    req.* = .{ .a = a, .entry = entry, .repo_root = repo_root };
+
+    const dialog = adw.AlertDialog.new(
+        "Another agent is working here",
+        "Two agents in one folder can edit the same files. Give this one its own branch and worktree, in this window or a new one?",
+    );
+    dialog.setExtraChild(entry.as(gtk.Widget));
+    dialog.addResponse("same", "Same Folder");
+    dialog.addResponse("window", "New Window");
+    dialog.addResponse("here", "Worktree Here");
+    dialog.setResponseAppearance("here", .suggested);
+    dialog.setDefaultResponse("here");
+    // Esc adds the agent as asked, in the project's folder.
+    dialog.setCloseResponse("same");
+    dialog.choose(a.window.as(gtk.Widget), null, onSecondAgentResponse, req);
+    // Focus the name, selected, so typing replaces it and Enter accepts it.
+    _ = entry.as(gtk.Widget).grabFocus();
+    return true;
+}
+
+/// `gio.AsyncReadyCallback` for the second-agent dialog: add the Agent pane in
+/// the project's folder, or create the worktree and start the agent there, as
+/// a pane in this window or in a new window. Frees the request in every path.
+fn onSecondAgentResponse(
+    source: ?*gobject.Object,
+    res: *gio.AsyncResult,
+    data: ?*anyopaque,
+) callconv(.c) void {
+    const req: *SecondAgentReq = @ptrCast(@alignCast(data orelse return));
+    const a = req.a;
+    defer {
+        a.alloc.free(req.repo_root);
+        a.alloc.destroy(req);
+    }
+
+    const dialog = gobject.ext.cast(adw.AlertDialog, source orelse return) orelse return;
+    const response = std.mem.span(dialog.chooseFinish(res));
+    const here = std.mem.eql(u8, response, "here");
+    const new_window = std.mem.eql(u8, response, "window");
+    if (!here and !new_window) {
+        a.workspace.addRole(.agent);
+        saveLayout(a);
+        return;
+    }
+
+    const raw = std.mem.span(req.entry.getBuffer().getText());
+    const branch = std.mem.trim(u8, raw, &std.ascii.whitespace);
+    if (branch.len == 0) {
+        errorAlert(a.window, "No branch name", "Type a name for the new agent's branch.");
+        return;
+    }
+    const dest = createWorktree(a, req.repo_root, branch) orelse return;
+    defer a.alloc.free(dest);
+    if (new_window) {
         openProjectNewWindow(a, dest);
     } else {
-        rebuildWorkspace(a, dest);
+        a.workspace.addAgentIn(dest);
+        saveLayout(a);
     }
 }
 

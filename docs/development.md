@@ -116,9 +116,11 @@ A good isolated instance:
 - **Never pops up a dialog.** Roost's dialogs open as their own windows, class
   `GTK Application`, which the test window's rule doesn't catch. A dialog a
   test triggers (through `org.gtk.Actions` on the private bus, say) shows on
-  the user's screen and takes their typing. Before triggering one, switch on
-  a rule for that dialog's title, sending it to the test's special workspace,
-  and switch it off right after.
+  the user's screen and takes their typing. A rule on the dialog's
+  `initial_title` doesn't stop it either: tried on 2026-12-04, the
+  second-agent dialog still opened on the user's workspace. So don't open a
+  dialog from a test. Test what it leads to another way, such as a saved
+  layout that already holds the result.
 - **Has its own runtime folder when testing `roost close --all`.** The CLI
   finds windows by their sockets in `$XDG_RUNTIME_DIR`, so in the real one
   it would close the user's windows too. Set `XDG_RUNTIME_DIR` to a short
@@ -148,9 +150,8 @@ A good isolated instance:
   ```
 
   Roost's own dialogs, such as the reload confirmation, open as separate
-  windows with class `GTK Application`. A rule for one (for example
-  `initial_title = "^Reload Roost.$"`) would also catch the user's real
-  dialogs. Switch it on only for the second the test needs it.
+  windows with class `GTK Application`, and no rule has kept one hidden; see
+  "Never pops up a dialog" above.
 
 Synthetic key presses (`hl.dsp.send_key_state`) didn't reach a parked window
 in testing. Drive behavior another way:
