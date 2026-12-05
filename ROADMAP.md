@@ -16,10 +16,14 @@ tools. These lessons from Moe fit Roost.
   work is done. `roost handoff save` takes a handoff on stdin: where things
   stand, what to read first and the next steps. Roost keeps it with the
   project, outside the repo, and saving again replaces it. The Agent pane
-  then offers to start a new conversation from it: a fresh `claude` whose
-  first message is the handoff, after a line saying when it was saved and
-  to check it against the code. As Moe learned (its D64), the agent note
-  says to save one only when you ask, and to state only what it checked.
+  then offers to start a new conversation from it, in two places (decided
+  2026-12-04): the question when the project opens gains a third choice
+  (resume, start from the handoff, or start fresh), and a **Start Fresh
+  from Handoff** action in the menu and palette works any time. Either
+  starts a fresh `claude` whose first message is the handoff, after a line
+  saying when it was saved and to check it against the code. As Moe
+  learned (its D64), the agent note says to save one only when you ask,
+  and to state only what it checked.
 
 ## Now: pop-up panes
 
