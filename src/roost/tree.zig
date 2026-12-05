@@ -40,6 +40,7 @@ const agent_msg = @import("core/agent_msg.zig");
 const resume_cmd = @import("core/resume.zig");
 const git_head = @import("core/git_head.zig");
 const files_pane = @import("core/files_pane.zig");
+const handoff = @import("core/handoff.zig");
 
 const log = std.log.scoped(.roost_tree);
 
@@ -286,6 +287,13 @@ pub const Tree = struct {
     /// Texts that were waiting for an agent when its pane closed, not yet
     /// reported (see `takeHeldDropped`).
     held_dropped: usize = 0,
+    /// True while the panes a project opens with are being built: their
+    /// Agent panes offer a saved handoff in their question. A pane added
+    /// later doesn't.
+    building: bool = false,
+    /// The next Agent pane starts from its folder's handoff without asking
+    /// (Start Fresh from Handoff with no agent running there).
+    next_from_handoff: bool = false,
 
     /// Build the DEFAULT layout (first run / no saved state): see
     /// `Panes.buildDefault`. Focus starts on the Agent pane.
@@ -338,6 +346,7 @@ pub const Tree = struct {
             .cwd = cwd,
             .scratch_path = owned_scratch,
             .scratch_autosave = scratch.autosave,
+            .building = true,
         };
     }
 
@@ -349,6 +358,7 @@ pub const Tree = struct {
     /// Adopt a freshly built tree: the model takes `root` (focused on its
     /// first leaf) and the container shows its widget.
     fn show(self: *Tree, root: *Node) void {
+        self.building = false;
         self.panes = .init(root);
         self.setRootWidget(root);
     }
@@ -411,7 +421,16 @@ pub const Tree = struct {
             dir = .{};
         }
         const queued = if (role == .agent) resumes.next() else null;
-        const start: resume_cmd.Start = if (role != .agent or dir_gone) .{} else .of(queued, saved.session);
+        var start: resume_cmd.Start = if (role != .agent or dir_gone) .{} else .of(queued, saved.session);
+        // The folder's handoff: offered when the project opens, or used now
+        // for Start Fresh from Handoff. The path lives in this frame, which
+        // outlasts the spawn.
+        var handoff_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (role == .agent and !dir_gone and (self.building or self.next_from_handoff)) {
+            if (self.handoffFor(&handoff_buf, dir.get())) |h| {
+                start = if (self.next_from_handoff) .{ .mode = .handoff, .handoff = h } else start.offering(h);
+            }
+        }
         const nvim_addr: NvimAddr = if (role == .editor) nvimAddrFor(id) else .{};
         var pane = self.spawnPane(role, id, start, nvim_addr.get(), dir.getZ());
         // Wire the close-request no-op on terminal panes if we have a handler.
@@ -457,8 +476,9 @@ pub const Tree = struct {
     /// it starts instead of the project's.
     fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8, own_dir: ?[:0]const u8) Pane {
         const cwd = own_dir orelse self.cwd;
-        // Ghostty copies the command, so a stack buffer is enough.
-        var cmd_buf: [1024]u8 = undefined;
+        // Ghostty copies the command, so a stack buffer is enough. Room for
+        // the question with a handoff (`resume_cmd.command`).
+        var cmd_buf: [4096]u8 = undefined;
         var files_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer files_arena.deinit();
         // yazi at the folder's `files-dir` and sort (see
@@ -858,7 +878,13 @@ pub const Tree = struct {
                 .scratchpad => continue,
             };
             if (!term.hasLiveProcess()) continue;
-            if (leaf.held.len > 0) clearEmptyDraft(self.alloc, leaf, term);
+            if (leaf.held.len > 0 or leaf.restart.pending()) clearEmptyDraft(self.alloc, leaf, term);
+            // Starting over from a handoff goes first; held text waits for
+            // the new conversation.
+            if (leaf.restart.pending()) {
+                self.stepRestart(leaf, term, now_ms);
+                continue;
+            }
             switch (leaf.held.next(leaf.agent.state, leaf.agent.hooked, now_ms)) {
                 .wait => continue,
                 .submit => {
@@ -885,6 +911,42 @@ pub const Tree = struct {
             }
             refreshAgentLabel(leaf);
         }
+    }
+
+    /// Move an Agent pane's Start Fresh from Handoff along: `/clear` once
+    /// the agent is free, then the handoff once the new conversation starts.
+    fn stepRestart(self: *Tree, leaf: *Leaf, term: *TerminalPane, now_ms: i64) void {
+        const state = leaf.agent.state;
+        const ready = leaf.agent.hooked and !leaf.held.drafting and (state == .done or state == .idle);
+        switch (leaf.restart.next(ready, leaf.session.get(), now_ms)) {
+            .wait => return,
+            .clear => {
+                self.pasteInto(term, "/clear");
+                term.sendInput("\r");
+                log.info("agent pane {d}: /clear, for its handoff", .{leaf.id});
+            },
+            .send => {
+                var buf: [std.fs.max_path_bytes]u8 = undefined;
+                const h = self.handoffFor(&buf, leaf.dir.get()) orelse {
+                    log.warn("agent pane {d}: its handoff is gone, so nothing was sent", .{leaf.id});
+                    refreshAgentLabel(leaf);
+                    return;
+                };
+                const text = std.fs.cwd().readFileAlloc(self.alloc, h.path, handoff.max_bytes * 2) catch |e| {
+                    log.warn("agent pane {d}: couldn't read its handoff: {}", .{ leaf.id, e });
+                    refreshAgentLabel(leaf);
+                    return;
+                };
+                defer self.alloc.free(text);
+                const msg = handoff.message(self.alloc, text, h.saved, std.time.timestamp()) catch return;
+                defer self.alloc.free(msg);
+                self.pasteInto(term, msg);
+                term.sendInput("\r");
+                leaf.agent.report(.working);
+                log.info("agent pane {d}: sent its handoff ({d} bytes)", .{ leaf.id, msg.len });
+            },
+        }
+        refreshAgentLabel(leaf);
     }
 
     fn pasteInto(self: *Tree, term: *TerminalPane, text: []const u8) void {
@@ -1380,6 +1442,62 @@ pub const Tree = struct {
         return false;
     }
 
+    /// The folder a pane with own folder `dir` runs in: `dir`, or the
+    /// project's for "".
+    pub fn folderOf(self: *Tree, dir: []const u8) []const u8 {
+        return if (dir.len > 0) dir else self.cwd orelse "";
+    }
+
+    /// The handoff saved for the pane folder `dir` ("" for the project's),
+    /// its path written in `buf`, or null when there's none or the agent
+    /// can't start from one.
+    pub fn handoffFor(self: *Tree, buf: []u8, dir: []const u8) ?resume_cmd.Start.Handoff {
+        const rule = resume_cmd.ruleFor(self.agent_cmd orelse return null) orelse return null;
+        if (!rule.first_message) return null;
+        const folder = self.folderOf(dir);
+        if (folder.len == 0) return null;
+        const file = handoffFile(buf, folder) orelse return null;
+        const saved = handoff.savedAt(file) orelse return null;
+        return .{ .path = file, .saved = saved, .now = std.time.timestamp() };
+    }
+
+    pub const HandoffStart = enum {
+        /// The Agent pane there starts over once its agent is free.
+        queued,
+        /// No agent ran there, so a new Agent pane starts from the handoff.
+        opened,
+        /// The agent there has no hooks, which starting over in place needs.
+        needs_hooks,
+        failed,
+    };
+
+    /// Start Fresh from Handoff for the pane folder `dir` ("" for the
+    /// project's). An Agent pane running there starts its conversation over
+    /// once the agent is free (`handoff.Restart`); with none, a new Agent
+    /// pane starts from the handoff. The caller checks there is one.
+    pub fn startFromHandoff(self: *Tree, dir: []const u8) HandoffStart {
+        var it = self.panes.leaves();
+        while (it.next()) |n| {
+            const l = &n.leaf;
+            if (l.role != .agent or !std.mem.eql(u8, l.dir.get(), dir)) continue;
+            const live = switch (l.view.pane) {
+                .terminal => |*t| t.hasLiveProcess(),
+                .scratchpad => false,
+            };
+            if (!live) continue;
+            if (!l.agent.hooked) return .needs_hooks;
+            l.restart.begin();
+            refreshAgentLabel(l);
+            self.focusNode(n);
+            log.info("agent pane {d} starts over from its handoff once free", .{l.id});
+            return .queued;
+        }
+        self.next_from_handoff = true;
+        defer self.next_from_handoff = false;
+        self.addAgentIn(dir) catch return .failed;
+        return .opened;
+    }
+
     /// Put `target` (a pane, or a whole group) in a new split with a new
     /// `new_role` pane after it, in `target`'s old slot, and focus the new
     /// pane.
@@ -1810,7 +1928,12 @@ fn clearEmptyDraft(alloc: Allocator, leaf: *Leaf, term: *TerminalPane) void {
 fn refreshAgentLabel(leaf: *Leaf) void {
     const status = AgentStatus.fromDetect(leaf.agent.state) orelse .idle;
     var buf: [96]u8 = undefined;
-    const base = held_text.label(&buf, status.badge(), leaf.held.len);
+    var with_restart: [96]u8 = undefined;
+    const badge = if (leaf.restart.pending())
+        std.fmt.bufPrint(&with_restart, "{s} · starting fresh", .{status.badge()}) catch status.badge()
+    else
+        status.badge();
+    const base = held_text.label(&buf, badge, leaf.held.len);
     var full: [192]u8 = undefined;
     const text = withBranch(&full, base, leaf);
     log.debug("agent pane {d} header: {s}", .{ leaf.id, text });
@@ -1820,6 +1943,11 @@ fn refreshAgentLabel(leaf: *Leaf) void {
         null
     else
         "Messages from other agents and output from your actions, waiting until the agent is free. Roost sends them one per turn when the agent finishes, after you press Enter on anything you're typing to it.");
+}
+
+/// Where the handoff for `folder` is kept (`handoff.path`), in `buf`.
+pub fn handoffFile(buf: []u8, folder: []const u8) ?[]const u8 {
+    return handoff.path(buf, std.posix.getenv("XDG_STATE_HOME"), std.posix.getenv("HOME"), folder);
 }
 
 /// `base`, plus the branch when the pane has its own folder (a worktree):

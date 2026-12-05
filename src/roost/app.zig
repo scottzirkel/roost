@@ -43,6 +43,7 @@ const detect = @import("core/agent_detect.zig");
 const claude_hooks = @import("core/claude_hooks.zig");
 const control = @import("core/control.zig");
 const resume_core = @import("core/resume.zig");
+const handoff = @import("core/handoff.zig");
 const held_text = @import("core/held_text.zig");
 const reload_wait = @import("core/reload_wait.zig");
 const shell_run = @import("core/shell_run.zig");
@@ -97,6 +98,12 @@ const AppContext = struct {
     /// The header-bar dropdown (menu button) listing the actions by label. Held
     /// so a project switch can rebuild its menu. null until the bar is installed.
     actions_menu: ?*gtk.MenuButton = null,
+    /// A handoff is saved for the focused pane's folder, so the action menu
+    /// and palette offer Start Fresh from Handoff, saved `handoff_age`.
+    /// Checked as either opens (`checkHandoff`).
+    handoff_offered: bool = false,
+    handoff_age_buf: [32]u8 = undefined,
+    handoff_age: []const u8 = "",
     /// Header activity button (spinner + running action name), shown only while
     /// actions run; clicking it opens the live-output modal. null until installed.
     activity_button: ?*gtk.Button = null,
@@ -1615,6 +1622,7 @@ fn setupShortcuts(
         map.addAction(rs.as(gio.Action));
     }
     addAction(map, "show-actions", onShowActions, app_ctx);
+    addAction(map, "start-from-handoff", onStartFromHandoff, app_ctx);
 
     // Toggle focus-follows-mouse (Ctrl+Shift+M). STATEFUL boolean action so the
     // header-bar toggle button and the accelerator share one source of truth.
@@ -2702,7 +2710,8 @@ fn reloadActions(a: *AppContext) void {
 /// header bar exists.
 fn rebuildActionMenu(a: *AppContext) void {
     const button = a.actions_menu orelse return;
-    if (a.actions.len == 0 and a.suggestions.len == 0) {
+    checkHandoff(a);
+    if (a.actions.len == 0 and a.suggestions.len == 0 and !a.handoff_offered) {
         button.setMenuModel(null);
         button.as(gtk.Widget).setVisible(0);
         return;
@@ -2719,6 +2728,12 @@ fn rebuildActionMenu(a: *AppContext) void {
         const section = gio.Menu.new();
         defer section.unref();
         section.appendSubmenu("Project Scripts", scripts.as(gio.MenuModel));
+        menu.appendSection(null, section.as(gio.MenuModel));
+    }
+    if (a.handoff_offered) {
+        const section = gio.Menu.new();
+        defer section.unref();
+        section.append("Start Fresh from Handoff", "win.start-from-handoff");
         menu.appendSection(null, section.as(gio.MenuModel));
     }
     button.setMenuModel(menu.as(gio.MenuModel));
@@ -3306,6 +3321,7 @@ fn onControlRequest(ctx: *anyopaque, req: control.Request, reply: *ipc.Server.Pe
             _ = glib.timeoutAdd(150, onCloseRequested, a);
         },
         .reload => |r| controlReload(a, r, reply),
+        .handoff_save => |h| controlHandoffSave(a, h, reply),
         else => reply.finish(.{ .@"error" = "This request isn't one the window answers here." }),
     }
 }
@@ -3832,6 +3848,71 @@ fn onActivityClosed(_: *adw.Dialog, act: *Activity) callconv(.c) void {
     ca.destroy(act);
 }
 
+// --- Handoffs (rules in core/handoff.zig) ----------------------------------
+
+/// Note whether a handoff is saved for the focused pane's folder, and its
+/// age, for the action menu and palette.
+fn checkHandoff(a: *AppContext) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const h = a.workspace.focusedHandoff(&buf);
+    a.handoff_offered = h != null;
+    a.handoff_age = if (h) |x| handoff.age(&a.handoff_age_buf, x.saved, x.now) else "";
+}
+
+fn onStartFromHandoff(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    startFromHandoff(a);
+}
+
+/// Start Fresh from Handoff: the agent in the focused pane's folder starts a
+/// new conversation from the handoff saved there (`Tree.startFromHandoff`).
+fn startFromHandoff(a: *AppContext) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (a.workspace.focusedHandoff(&buf) == null) return showNotice(
+        a,
+        "No Handoff Saved",
+        "There's no handoff for this pane's folder, or the agent isn't Claude Code. Ask the agent to write one: it saves it with roost handoff save.",
+    );
+    switch (a.workspace.startFromHandoff()) {
+        .queued, .opened => {},
+        .needs_hooks => showNotice(
+            a,
+            "Claude's Hooks Are Needed",
+            "Starting over in the Agent pane needs Roost's Claude Code hooks, which say when the agent is free. Install them in Settings, then restart the agent.",
+        ),
+        .failed => showNotice(a, "Couldn't Start from the Handoff", "Roost couldn't open an Agent pane for it."),
+    }
+}
+
+/// A message with a Close button. Esc and Enter close it.
+fn showNotice(a: *AppContext, heading: [*:0]const u8, body: [*:0]const u8) void {
+    const d = adw.AlertDialog.new(heading, body);
+    d.addResponse("close", "Close");
+    d.setDefaultResponse("close");
+    d.setCloseResponse("close");
+    d.choose(a.window.as(gtk.Widget), null, null, null);
+}
+
+/// `roost handoff save`: keep the handoff for the asking pane's folder.
+fn controlHandoffSave(a: *AppContext, h: control.Request.HandoffSave, reply: *ipc.Server.Pending) void {
+    const folder = a.workspace.folderOf(a.workspace.paneDir(h.pane));
+    if (folder.len == 0) return reply.finish(.{ .@"error" = "This window has no project folder to keep a handoff for." });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const file = tree.handoffFile(&buf, folder) orelse
+        return reply.finish(.{ .@"error" = "There's no state folder to keep it in: set HOME or XDG_STATE_HOME." });
+    handoff.save(file, h.text) catch |e| {
+        log.warn("handoff save failed: {s}: {}", .{ file, e });
+        var why: [std.fs.max_path_bytes + 64]u8 = undefined;
+        return reply.finish(.{ .@"error" = std.fmt.bufPrint(&why, "Couldn't write {s}: {s}.", .{ file, @errorName(e) }) catch "Couldn't write the handoff." });
+    };
+    log.info("saved a handoff for {s}", .{folder});
+    rebuildActionMenu(a);
+    var text: [std.fs.max_path_bytes + 256]u8 = undefined;
+    reply.finish(.{
+        .ok = true,
+        .text = std.fmt.bufPrint(&text, "Saved the handoff to {s}. Start Fresh from Handoff, in the action menu or the palette (Ctrl+Shift+P), starts a new conversation from it.", .{file}) catch "Saved the handoff.",
+    });
+}
+
 // --- Action palette (Ctrl+Shift+P) -----------------------------------------
 
 /// Heap state for the action palette, freed when its dialog closes. Holds the
@@ -3850,27 +3931,40 @@ const Palette = struct {
 /// What a palette row runs.
 const PaletteItem = union(enum) {
     action: actions.Action,
+    /// Start Fresh from Handoff, after your actions while there's a handoff.
+    handoff,
     script: project_scripts.Script,
 
     fn label(self: PaletteItem) []const u8 {
         return switch (self) {
             .action => |act| act.label,
+            .handoff => handoff_label,
             .script => |script| script.name,
         };
     }
 };
 
+const handoff_label = "Start Fresh from Handoff";
+
+/// Row i: `a.actions[i]`, then Start Fresh from Handoff when offered, then
+/// the scripts.
 fn paletteItem(a: *AppContext, row_index: c_int) ?PaletteItem {
     if (row_index < 0) return null;
-    const i: usize = @intCast(row_index);
+    var i: usize = @intCast(row_index);
     if (i < a.actions.len) return .{ .action = a.actions[i] };
-    if (i - a.actions.len < a.suggestions.len) return .{ .script = a.suggestions[i - a.actions.len] };
+    i -= a.actions.len;
+    if (a.handoff_offered) {
+        if (i == 0) return .handoff;
+        i -= 1;
+    }
+    if (i < a.suggestions.len) return .{ .script = a.suggestions[i] };
     return null;
 }
 
 fn runPaletteItem(a: *AppContext, item: PaletteItem) void {
     switch (item) {
         .action => |act| runAction(a, act, null, a.workspace.focusedDir()),
+        .handoff => startFromHandoff(a),
         .script => |script| runSuggestion(a, script),
     }
 }
@@ -3882,7 +3976,8 @@ fn onShowActions(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callco
 fn presentActionPalette(a: *AppContext) void {
     // The files may have changed since the menu last read them.
     loadSuggestions(a);
-    if (a.actions.len == 0 and a.suggestions.len == 0) {
+    checkHandoff(a);
+    if (a.actions.len == 0 and a.suggestions.len == 0 and !a.handoff_offered) {
         const d = adw.AlertDialog.new("No actions configured", "Define actions in ~/.config/roost/actions.json or <project>/.roost/actions.json. Scripts in a project's package.json, composer.json, Makefile or justfile show up here too.");
         d.addResponse("close", "Close");
         d.setDefaultResponse("close");
@@ -3941,6 +4036,11 @@ fn fillPalette(palette: *Palette) void {
     const a = palette.a;
     palette.list.removeAll();
     for (a.actions) |act| palette.list.append(paletteRow(palette, act.label, act.command, false));
+    if (a.handoff_offered) {
+        var buf: [96]u8 = undefined;
+        const what = std.fmt.bufPrint(&buf, "a new conversation from the handoff saved {s}", .{a.handoff_age}) catch "a new conversation from the handoff";
+        palette.list.append(paletteRow(palette, handoff_label, what, false));
+    }
     for (a.suggestions) |script| palette.list.append(paletteRow(palette, script.name, script.command, true));
 }
 
@@ -3996,7 +4096,7 @@ fn paletteFilter(row: *gtk.ListBoxRow, data: ?*anyopaque) callconv(.c) c_int {
 fn paletteHeader(row: *gtk.ListBoxRow, before: ?*gtk.ListBoxRow, data: ?*anyopaque) callconv(.c) void {
     const palette: *Palette = @ptrCast(@alignCast(data orelse return));
     const is_script = (paletteItem(palette.a, row.getIndex()) orelse return) == .script;
-    const after_action = if (before) |b| (paletteItem(palette.a, b.getIndex()) orelse return) == .action else true;
+    const after_action = if (before) |b| (paletteItem(palette.a, b.getIndex()) orelse return) != .script else true;
     if (!is_script or !after_action) return row.setHeader(null);
     if (row.getHeader() != null) return;
     const label = gtk.Label.new("Project scripts: run one, or save it as an action");
@@ -4027,7 +4127,9 @@ fn onPaletteSearchActivate(_: *gtk.SearchEntry, palette: *Palette) callconv(.c) 
     defer rows.deinit(a.alloc);
     var i: c_int = 0;
     while (paletteItem(a, i)) |item| : (i += 1) {
-        rows.append(a.alloc, .{ .label = item.label(), .script = item == .script }) catch return;
+        // Like a script, the handoff goes only by its whole name: Enter on
+        // an empty search must never clear the agent's conversation.
+        rows.append(a.alloc, .{ .label = item.label(), .script = item != .action }) catch return;
     }
     const pick = palette_rules.enterPick(palette.query[0..palette.query_len], rows.items) orelse return;
     const item = paletteItem(a, @intCast(pick)) orelse return;
@@ -4054,7 +4156,7 @@ fn onPaletteSave(button: *gtk.Button, palette: *Palette) callconv(.c) void {
     const row: *gtk.ListBoxRow = @ptrCast(@alignCast(row_w));
     const script = switch (paletteItem(a, row.getIndex()) orelse return) {
         .script => |script| script,
-        .action => return,
+        .action, .handoff => return,
     };
     var buf: [512]u8 = undefined;
     if (saveSuggestion(a, script, &buf)) |why| {

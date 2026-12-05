@@ -22,6 +22,7 @@ const tree = @import("tree.zig");
 const reload_wait = @import("core/reload_wait.zig");
 const shell_run = @import("core/shell_run.zig");
 const agent_msg = @import("core/agent_msg.zig");
+const resume_cmd = @import("core/resume.zig");
 const TerminalPane = @import("terminal_pane.zig").TerminalPane;
 const Tree = tree.Tree;
 const Surface = @import("../apprt/gtk/class/surface.zig").Surface;
@@ -294,6 +295,23 @@ pub const Workspace = struct {
     pub fn focusedDir(self: *Workspace) []const u8 {
         if (self.window) |w| self.t.syncFocusFromWindow(w);
         return self.t.focusedDir();
+    }
+
+    /// The handoff saved for the focused pane's folder, its path in `buf`
+    /// (`Tree.handoffFor`).
+    pub fn focusedHandoff(self: *Workspace, buf: []u8) ?resume_cmd.Start.Handoff {
+        return self.t.handoffFor(buf, self.focusedDir());
+    }
+
+    /// Start Fresh from Handoff in the focused pane's folder
+    /// (`Tree.startFromHandoff`).
+    pub fn startFromHandoff(self: *Workspace) tree.Tree.HandoffStart {
+        return self.t.startFromHandoff(self.focusedDir());
+    }
+
+    /// The folder a pane with own folder `dir` runs in (`Tree.folderOf`).
+    pub fn folderOf(self: *Workspace, dir: []const u8) []const u8 {
+        return self.t.folderOf(dir);
     }
 
     /// Every pane, for `roost send` to pick from. See `Tree.sendCandidates`.

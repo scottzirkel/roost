@@ -5,26 +5,6 @@ things work lives in [docs/architecture.md](docs/architecture.md).
 
 Last updated 2026-12-04.
 
-## Now: ideas from Moe
-
-Moe (`~/projects/moe`) runs agents headless from a daemon and lets you steer
-them from any browser. Roost is the desk: the agent's own terminal beside your
-tools. These lessons from Moe fit Roost.
-
-- **Save a handoff, then start fresh from it.** A long conversation gets
-  slow and loses its early detail, so it's worth ending once a stretch of
-  work is done. `roost handoff save` takes a handoff on stdin: where things
-  stand, what to read first and the next steps. Roost keeps it with the
-  project, outside the repo, and saving again replaces it. The Agent pane
-  then offers to start a new conversation from it, in two places (decided
-  2026-12-04): the question when the project opens gains a third choice
-  (resume, start from the handoff, or start fresh), and a **Start Fresh
-  from Handoff** action in the menu and palette works any time. Either
-  starts a fresh `claude` whose first message is the handoff, after a line
-  saying when it was saved and to check it against the code. As Moe
-  learned (its D64), the agent note says to save one only when you ask,
-  and to state only what it checked.
-
 ## Now: pop-up panes
 
 - **Pop up a pane for a moment.** A key opens a floating pane over the

@@ -81,6 +81,9 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   Cursor's agent and Amp. `roost close --all` and `roost reopen` close every window and bring
   them all back, conversations included. `roost reload --all` moves every
   window to a new build, each once its agent is done.
+- **Start fresh from a handoff** — when a conversation has run long, the
+  agent saves where things stand with `roost handoff save`, and **Start Fresh
+  from Handoff** begins a new conversation from it.
 - **Many agents at once** — every Agent pane tracks its own state, and the
   window title rolls up whichever one most wants you (`🔔` > `✓` > `●`), so a
   Roost window that needs you says so from the taskbar.
@@ -212,6 +215,35 @@ conversation in the project folder with their own flag, such as `codex resume
 --last` or `opencode --continue`. Roost offers that once the agent has
 worked in the pane. Agents it supports: `claude`, `codex`, `opencode`,
 `gemini`, `qwen`, `crush`, `cursor-agent` and `amp`.
+
+### Starting fresh from a handoff
+
+A long conversation gets slow and loses its early detail, so it's worth
+ending one once a stretch of work is done. Ask the agent to write a handoff:
+where things stand, what to read first and the next steps. It saves it with
+`roost handoff save`, which keeps it for the folder the agent runs in (the
+project's, or its worktree's), outside the repo. Saving again replaces it.
+
+Then start a new conversation from it, either way:
+
+- **Start Fresh from Handoff**, in the action menu or the palette
+  (`Ctrl+Shift+P`). Once the agent is free, Roost types `/clear` in the
+  Agent pane and sends the handoff as the new conversation's first message.
+  With no agent running in that folder, a new Agent pane starts from it.
+- When you open the project, the question gains a choice:
+
+  ```text
+  Resume your last conversation in this pane?
+    Enter: resume it
+    h: start a new one from the handoff saved 3 hours ago
+    n: start a new one
+  ```
+
+Either way the first message is the handoff, after a line saying when it was
+saved and to check it against the code. It works with Claude Code, and
+starting over in the pane needs Roost's hooks. The agent learns about
+`roost handoff save` with the other commands, and saves one only when you
+ask.
 
 ### Closing and reopening every window
 

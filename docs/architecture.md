@@ -117,7 +117,8 @@ touching layout or app code.
 | `src/roost/core/caller.zig` | Whether a request came from a process inside the window, for the requests only its own panes may send. |
 | `src/roost/core/reload_wait.zig` | When a window asked to reload by `roost reload` may go ahead, and what it's waiting for, in words. |
 | `src/roost/core/shell_env.zig` | Your login shell's environment, as services and actions get it: the script the shell runs, and reading its output. |
-| `src/roost/core/resume.zig` | The Agent pane's command: each agent's resume flags, starting with its saved conversation (resume, or ask first), and the list `roost close --all` saves. |
+| `src/roost/core/resume.zig` | The Agent pane's command: each agent's resume flags, starting with its saved conversation (resume, or ask first) or a handoff, and the list `roost close --all` saves. |
+| `src/roost/core/handoff.zig` | Handoffs: where one is kept, saving it, the line before it in the agent's first message, and starting a running agent over from one. |
 | `src/roost/core/files_pane.zig` | The Files pane's command: yazi at the project's `files-dir`, sorted by its `files-sort`, and the yazi config built for a sort. |
 | `src/roost/core/worktree.zig` | Where a new worktree goes (`<repo>.worktrees/<branch>`), and the branch name offered to a second agent. |
 | `src/roost/core/nvim.zig` | The Editor pane's command and its Neovim's listen address, and the expression that opens a file at a line. |
@@ -277,6 +278,29 @@ What each pane runs is plain data too: the Agent pane's resume command
   does `roost reopen`, which sets `ROOST_RESUME_SAVED` and queues the saved
   layout's sessions the same way. Otherwise a saved session is asked about,
   and no session starts fresh.
+- **Handoffs** (`core/handoff.zig`). `roost handoff save` sends
+  `handoff-save` with the text and the caller's `ROOST_PANE`, and the window
+  writes it for that pane's folder to
+  `$XDG_STATE_HOME/roost/handoffs/<folder name>-<hash of path>.md`, by way
+  of a temporary file, so a crash never leaves half of one. The file's
+  modified time is when it was saved. Outside the repo, so it never shows in
+  `git status`. Only from the window's own panes, like `run` and `shell`.
+- **The question offers the handoff.** Agent panes built while a project
+  opens (`Tree.building`) add the folder's handoff to their question
+  (`Start.offering` in `core/resume.zig`); panes added later don't ask. The
+  handoff choice runs `exec claude "$(printf '%s\n\n' '<intro>'; cat
+  '<file>')"`, so the shell reads the file as the agent starts, and the
+  command stays short. Only agents whose rule has `first_message` take a
+  first message as an argument, so only Claude is offered one.
+- **Start Fresh from Handoff starts over in the pane** (`handoff.Restart`).
+  Once the agent's hooks say it's done or idle, for 1.5 s, and you aren't
+  typing to it, Roost pastes `/clear` and presses Enter. When the
+  SessionStart hook reports the new session, or after 5 s, it pastes the
+  intro and the handoff and presses Enter. Text held for the agent waits
+  meanwhile. It stays in the pane because closing a pane can crash on
+  NVIDIA (the close crash in development.md), and it needs hooks because
+  only they say for sure the agent is free. With no agent running in the
+  focused pane's folder, a new Agent pane starts with the handoff command.
 - **`roost close --all`** asks every window for `close`. The window answers,
   then quits 150 ms later through the normal quit path minus its question, so
   it saves the layout with its sessions. The CLI first writes the projects to
@@ -469,9 +493,10 @@ The window replies with one line of JSON and closes.
   it: with some prompt themes, zsh's integration marks a continuation prompt
   like a fresh one (its line-init fallback, `133;P;k=i`), so the pane would
   look empty. One you leave that way yourself can't be told apart.
-- **`run` and `shell` come only from the window's own panes**
-  (`core/caller.zig`). They run commands in the window's project, so only
-  its own agent, or you, should send them. The window reads which process
+- **`run`, `shell` and `handoff-save` come only from the window's own
+  panes** (`core/caller.zig`). The first two run commands in the window's
+  project, and a handoff becomes an agent's first message, so only its own
+  agent, or you, should send them. The window reads which process
   connected (`SO_PEERCRED`) and walks up its parents through
   `/proc/<pid>/stat`. A process in one of its panes, or a tool its agent
   ran, reaches the window's own pid; anything else is refused and told to

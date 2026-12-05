@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 
 const detect = @import("agent_detect.zig");
 const held_text = @import("held_text.zig");
+const handoff = @import("handoff.zig");
 const hook_msg = @import("hook_msg.zig");
 const resume_cmd = @import("resume.zig");
 
@@ -433,6 +434,9 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             /// `held_text`. The platform frees what's left when the pane
             /// goes.
             held: held_text.Queue = .{},
+            /// Start Fresh from Handoff, waiting for the agent to be free
+            /// (`handoff.Restart`).
+            restart: handoff.Restart = .{},
             view: LeafView,
         };
 

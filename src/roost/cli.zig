@@ -9,6 +9,7 @@
 //!     roost scratch append [text]  add to it: the text, or stdin
 //!     roost scratch replace [text] swap all of it for new text
 //!     roost scratch clear          empty it
+//!     roost handoff save           keep a handoff (stdin) to start fresh from
 //!     roost output <pane|action>   the end of a pane's screen or an action's output
 //!     roost run                    list this window's wired actions
 //!     roost run <action> [--wait]  run one, and with --wait report how it went
@@ -32,6 +33,7 @@ const posix = std.posix;
 const control = @import("core/control.zig");
 const agent_msg = @import("core/agent_msg.zig");
 const resume_core = @import("core/resume.zig");
+const handoff = @import("core/handoff.zig");
 const hypr = @import("hypr.zig");
 
 const scratch_usage =
@@ -51,6 +53,21 @@ const scratch_usage =
     \\One Ctrl+Z in the Scratchpad undoes an append, a replace or a clear.
     \\A replace or clear also saves the old notes to a backup file first,
     \\and says where, so they survive a reload.
+    \\
+;
+
+const handoff_usage =
+    \\usage: roost handoff save < handoff.md
+    \\
+    \\Keeps the handoff on stdin for the folder this pane runs in (the
+    \\project's, or its worktree's), replacing the last one. A handoff says
+    \\where the work stands, what to read first and the next steps.
+    \\
+    \\The window then offers to start a new conversation from it: pick
+    \\Start Fresh from Handoff in the action menu or palette (Ctrl+Shift+P),
+    \\or press h when the project next opens and asks to resume. The
+    \\agent's first message is the handoff, after a line saying when it was
+    \\saved and to check it against the code. Needs Claude Code.
     \\
 ;
 
@@ -210,7 +227,7 @@ pub fn command() ?u8 {
 /// Keep in sync with the list in `scripts/roost-launch`, which passes these
 /// straight through instead of opening a window.
 fn isCommand(word: []const u8) bool {
-    const words = [_][]const u8{ "status", "scratch", "output", "run", "open", "shell", "send", "close", "reopen", "reload" };
+    const words = [_][]const u8{ "status", "scratch", "handoff", "output", "run", "open", "shell", "send", "close", "reopen", "reload" };
     for (words) |w| if (std.mem.eql(u8, word, w)) return true;
     return false;
 }
@@ -233,6 +250,12 @@ pub fn run(args: []const [:0]const u8) u8 {
         var in = stdin.reader(&in_buf);
         const piped = if (stdin.isTty()) null else &in.interface;
         break :code scratch(a, rest, paneSocket(), piped, &out.interface, &err.interface);
+    } else if (std.mem.eql(u8, cmd, "handoff")) code: {
+        const stdin = std.fs.File.stdin();
+        var in_buf: [4096]u8 = undefined;
+        var in = stdin.reader(&in_buf);
+        const piped = if (stdin.isTty()) null else &in.interface;
+        break :code handoffCmd(a, rest, paneSocket(), paneId(), piped, &out.interface, &err.interface);
     } else if (std.mem.eql(u8, cmd, "output"))
         output(a, rest, paneSocket(), &out.interface, &err.interface)
     else if (std.mem.eql(u8, cmd, "run"))
@@ -360,6 +383,53 @@ fn scratch(
         out.writeAll(text) catch return 1;
         if (text.len > 0 and text[text.len - 1] != '\n') out.writeByte('\n') catch return 1;
     }
+    return 0;
+}
+
+/// `roost handoff save`: keep the handoff on `stdin` for the folder of pane
+/// `pane` (ROOST_PANE) in the window at `sock` (ROOST_SOCK). `stdin` is null
+/// when it's a terminal, so it doesn't sit waiting.
+fn handoffCmd(
+    a: std.mem.Allocator,
+    args: []const [:0]const u8,
+    sock: ?[]const u8,
+    pane: u32,
+    stdin: ?*std.Io.Reader,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+) u8 {
+    const sub = if (args.len > 0) args[0] else "";
+    if (isHelp(sub)) {
+        out.writeAll(handoff_usage) catch {};
+        return 0;
+    }
+    if (!std.mem.eql(u8, sub, "save") or args.len > 1) {
+        if (sub.len == 0)
+            err.writeAll("roost handoff: say save.\n\n") catch {}
+        else
+            err.print("roost handoff: unknown command '{s}'\n\n", .{std.mem.join(a, " ", args) catch sub}) catch {};
+        err.writeAll(handoff_usage) catch {};
+        return 2;
+    }
+    const in = stdin orelse {
+        err.writeAll("roost handoff save: pipe the handoff in, for example roost handoff save <<'EOF' ... EOF.\n") catch {};
+        return 2;
+    };
+    // Read a little past the limit, so a long one says so instead of being
+    // cut short.
+    const raw = in.allocRemaining(a, .limited(handoff.max_bytes * 2)) catch |e| {
+        if (e == error.StreamTooLong)
+            err.writeAll("roost handoff save: " ++ comptime handoff.refusal(error.TooLong) ++ "\n") catch {}
+        else
+            err.writeAll("roost handoff save: couldn't read stdin.\n") catch {};
+        return 1;
+    };
+    const text = handoff.clean(raw) catch |e| {
+        err.print("roost handoff save: {s}\n", .{handoff.refusal(e)}) catch {};
+        return 1;
+    };
+    const r = askWindow(a, "handoff save", sock, .{ .handoff_save = .{ .text = text, .pane = pane } }, scratch_timeout_ms, err) orelse return 1;
+    writeLine(out, r.text orelse "Saved the handoff.") catch return 1;
     return 0;
 }
 
@@ -1479,6 +1549,7 @@ test "options: flags, help, and mistakes" {
     try testing.expectEqualStrings("--watch", parseOptions(&.{"--watch"}).bad);
     try testing.expect(isCommand("status"));
     try testing.expect(isCommand("scratch"));
+    try testing.expect(isCommand("handoff"));
     try testing.expect(isCommand("output"));
     try testing.expect(isCommand("run"));
     try testing.expect(isCommand("open"));
@@ -1622,6 +1693,70 @@ fn scratchAgainst(
     const t = try std.Thread.spawn(.{}, fakeWindow, .{ fd, want, reply });
     defer t.join();
     return scratch(a, args, path, stdin, out, err);
+}
+
+/// Run `roost handoff` like `scratchAgainst`.
+fn handoffAgainst(
+    args: []const [:0]const u8,
+    stdin: ?*std.Io.Reader,
+    want: []const u8,
+    reply: []const u8,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+) !u8 {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmp.dir.realpath(".", &dir_buf);
+    if (dir.len + "/roost-1.sock".len >= 108) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ dir, "roost-1.sock" });
+    const fd = try listen(path);
+    defer posix.close(fd);
+    const t = try std.Thread.spawn(.{}, fakeWindow, .{ fd, want, reply });
+    defer t.join();
+    return handoffCmd(a, args, path, 7, stdin, out, err);
+}
+
+test "handoff: save sends stdin with the pane, and prints the window's answer" {
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [256]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var in: std.Io.Reader = .fixed("\n## Where things stand\n\n- done\n\n");
+    const code = try handoffAgainst(&.{"save"}, &in, "handoff-save {\"text\":\"## Where things stand\\n\\n- done\",\"pane\":7}\n", "{\"ok\":true,\"text\":\"Saved the handoff to /s/h.md.\"}\n", &out, &err);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqualStrings("Saved the handoff to /s/h.md.\n", out.buffered());
+    try testing.expectEqualStrings("", err.buffered());
+}
+
+test "handoff: mistakes are caught before asking a window" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out_buf: [2048]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [2048]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    // No stdin: say how.
+    try testing.expectEqual(@as(u8, 2), handoffCmd(a, &.{"save"}, "/nonexistent", 1, null, &out, &err));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "pipe the handoff in") != null);
+    err.end = 0;
+    var blank: std.Io.Reader = .fixed(" \n ");
+    try testing.expectEqual(@as(u8, 1), handoffCmd(a, &.{"save"}, "/nonexistent", 1, &blank, &out, &err));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "is empty") != null);
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 2), handoffCmd(a, &.{}, "/nonexistent", 1, null, &out, &err));
+    try testing.expectEqual(@as(u8, 2), handoffCmd(a, &.{"show"}, "/nonexistent", 1, null, &out, &err));
+    try testing.expectEqual(@as(u8, 0), handoffCmd(a, &.{"--help"}, "/nonexistent", 1, null, &out, &err));
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), "Start Fresh from Handoff") != null);
+    // Outside Roost: no window to keep it with.
+    err.end = 0;
+    var text: std.Io.Reader = .fixed("## Next");
+    try testing.expectEqual(@as(u8, 1), handoffCmd(a, &.{"save"}, null, 0, &text, &out, &err));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "not in a Roost pane") != null);
 }
 
 test "scratch: read prints the text, ending in a newline" {

@@ -15,15 +15,23 @@
 //! Either way `<agent> <resume flags> || <agent>` starts fresh when the agent
 //! can't find the conversation.
 //!
+//! A handoff saved for the pane's folder (`core/handoff.zig`) adds a choice
+//! to the question when the project opens: start a new conversation from
+//! it. With no conversation to resume, the question offers just that.
+//!
 //! Plain std, so a Mac Roost can use it too.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const detect = @import("agent_detect.zig");
 const hook_msg = @import("hook_msg.zig");
+const handoff = @import("handoff.zig");
+const nvim = @import("nvim.zig");
 
-/// How an Agent pane with a saved session starts.
-pub const Mode = enum { fresh, resume_now, ask };
+/// How an Agent pane starts: fresh, resuming its session now, asking first,
+/// or from the handoff now (Start Fresh from Handoff, when no agent runs in
+/// the folder).
+pub const Mode = enum { fresh, resume_now, ask, handoff };
 
 /// The session saved for an agent whose hooks don't name one: continue the
 /// last conversation in the pane's folder. Never a Claude session id, which
@@ -43,12 +51,17 @@ pub const Rule = struct {
     /// The flag that resumes a session by its id, or "" when the agent has
     /// no hooks to name one.
     by_id: []const u8 = "",
+    /// The agent takes its first message as its last argument and stays
+    /// open after answering, which starting from a handoff needs.
+    first_message: bool = false,
 };
 
 pub const rules = [_]Rule{
     // `--help`: "Continue the most recent conversation in the current
     // directory".
-    .{ .names = &.{ "claude", "claude-code" }, .continue_last = "--continue", .by_id = "--resume" },
+    // `--help`: "claude [options] [prompt]" starts an interactive session
+    // with the prompt as its first message.
+    .{ .names = &.{ "claude", "claude-code" }, .continue_last = "--continue", .by_id = "--resume", .first_message = true },
     // `resume --help`: sessions are filtered by folder unless `--all`.
     .{ .names = &.{"codex"}, .continue_last = "resume --last" },
     // Source (2.4.4): lists the newest session whose `directory` is this
@@ -80,10 +93,21 @@ pub fn ruleFor(cmd: []const u8) ?*const Rule {
 }
 
 /// How an Agent pane starts: fresh, or with a session to resume now or to
-/// offer first.
+/// offer first, or from a handoff.
 pub const Start = struct {
     session: []const u8 = "",
     mode: Mode = .fresh,
+    /// The handoff saved for the pane's folder, offered by `.ask` and used
+    /// by `.handoff`. Ignored for an agent without `Rule.first_message`.
+    handoff: ?Handoff = null,
+
+    pub const Handoff = struct {
+        /// The handoff's file, read by the shell when the agent starts.
+        path: []const u8,
+        /// When it was saved and the time now, in seconds since 1970.
+        saved: i64,
+        now: i64,
+    };
 
     /// A session queued by a reload or `roost reopen` resumes now; one saved
     /// in the layout is offered first; anything else starts fresh.
@@ -92,30 +116,86 @@ pub const Start = struct {
         if (hook_msg.validSession(saved)) return .{ .session = saved, .mode = .ask };
         return .{};
     }
+
+    /// Offer the folder's handoff in the question when the project opens:
+    /// beside a session to resume, or alone. A resume a reload or `roost
+    /// reopen` asked for goes ahead without one.
+    pub fn offering(self: Start, h: Handoff) Start {
+        return switch (self.mode) {
+            .resume_now, .handoff => self,
+            .fresh, .ask => .{ .session = self.session, .mode = .ask, .handoff = h },
+        };
+    }
 };
 
 /// The shell command for an Agent pane running `cmd`, started as `start`
 /// says, or null when it doesn't fit in `buf`. An agent with no `Rule`
 /// starts fresh. `start.session` must be a valid session id (letters,
-/// digits, dashes), which is safe in the shell as is.
+/// digits, dashes), which is safe in the shell as is. The questions run
+/// `exec` on the agent, so it's the pane's process whichever way it starts.
 pub fn command(buf: []u8, cmd: []const u8, start: Start) ?[:0]const u8 {
     const rule = ruleFor(cmd);
-    if (start.mode == .fresh or start.session.len == 0 or rule == null)
-        return std.fmt.bufPrintZ(buf, "{s}", .{cmd}) catch null;
+    const plain = std.fmt.bufPrintZ(buf, "{s}", .{cmd}) catch null;
     var args_buf: [128]u8 = undefined;
-    const args = resumeArgs(&args_buf, rule.?, start.session) orelse return null;
+    const args: ?[]const u8 = if (start.session.len == 0 or rule == null)
+        null
+    else
+        resumeArgs(&args_buf, rule.?, start.session) orelse return null;
+    const h: ?Start.Handoff = if (rule != null and rule.?.first_message) start.handoff else null;
+    var from_buf: [1024]u8 = undefined;
+    const from: ?[]const u8 = if (h) |x| fromHandoff(&from_buf, cmd, x) orelse return null else null;
+    var age_buf: [32]u8 = undefined;
+    const age = if (h) |x| handoff.age(&age_buf, x.saved, x.now) else "";
+
     return switch (start.mode) {
-        .fresh => unreachable,
-        .resume_now => std.fmt.bufPrintZ(buf, "{s} {s} || {s}", .{ cmd, args, cmd }) catch null,
-        // Enter resumes; "n" starts fresh. `exec` so the agent is the pane's
-        // process either way, as it is without the question.
-        .ask => std.fmt.bufPrintZ(
-            buf,
-            "printf '\\nResume your last conversation in this pane? [Y/n] '; read -r roost_answer; " ++
-                "case \"$roost_answer\" in [nN]*) exec {s} ;; esac; {s} {s} || exec {s}",
-            .{ cmd, cmd, args, cmd },
-        ) catch null,
+        .fresh => plain,
+        .resume_now => if (args) |a|
+            std.fmt.bufPrintZ(buf, "{s} {s} || {s}", .{ cmd, a, cmd }) catch null
+        else
+            plain,
+        .handoff => if (from) |f| std.fmt.bufPrintZ(buf, "{s}", .{f}) catch null else plain,
+        .ask => if (args != null and from != null)
+            // Enter resumes, "h" starts from the handoff, "n" starts fresh.
+            std.fmt.bufPrintZ(
+                buf,
+                "printf '\\nResume your last conversation in this pane?\\n  Enter: resume it\\n  h: start a new one from the handoff saved {s}\\n  n: start a new one\\n> '; read -r roost_answer; " ++
+                    "case \"$roost_answer\" in [nN]*) exec {s} ;; [hH]*) {s} ;; esac; {s} {s} || exec {s}",
+                .{ age, cmd, from.?, cmd, args.?, cmd },
+            ) catch null
+        else if (args) |a|
+            // Enter resumes; "n" starts fresh.
+            std.fmt.bufPrintZ(
+                buf,
+                "printf '\\nResume your last conversation in this pane? [Y/n] '; read -r roost_answer; " ++
+                    "case \"$roost_answer\" in [nN]*) exec {s} ;; esac; {s} {s} || exec {s}",
+                .{ cmd, cmd, a, cmd },
+            ) catch null
+        else if (from) |f|
+            // Enter starts from the handoff; "n" starts fresh.
+            std.fmt.bufPrintZ(
+                buf,
+                "printf '\\nStart a new conversation from the handoff saved {s}? [Y/n] '; read -r roost_answer; " ++
+                    "case \"$roost_answer\" in [nN]*) exec {s} ;; esac; {s}",
+                .{ age, cmd, f },
+            ) catch null
+        else
+            plain,
     };
+}
+
+/// `exec <cmd> "<first message>"`, where the shell reads the message from
+/// the handoff's file as the agent starts: `handoff.intro`, a blank line,
+/// then the handoff.
+fn fromHandoff(buf: []u8, cmd: []const u8, h: Start.Handoff) ?[]const u8 {
+    var intro_buf: [256]u8 = undefined;
+    const intro = handoff.intro(&intro_buf, h.saved, h.now);
+    var w: std.Io.Writer = .fixed(buf);
+    w.print("exec {s} \"$(printf '%s\\n\\n' ", .{cmd}) catch return null;
+    nvim.shellQuote(&w, intro) catch return null;
+    w.writeAll("; cat ") catch return null;
+    nvim.shellQuote(&w, h.path) catch return null;
+    w.writeAll(")\"") catch return null;
+    return w.buffered();
 }
 
 /// The arguments that pick `session` back up: by its id when the agent
@@ -253,6 +333,14 @@ test "ruleFor: by the program's name" {
     try testing.expectEqual(@as(?*const Rule, null), ruleFor(""));
 }
 
+test "Start.offering: asks about the handoff unless a resume was asked for" {
+    const h: Start.Handoff = .{ .path = "/h.md", .saved = 0, .now = 0 };
+    try testing.expectEqual(Mode.ask, Start.of(null, "").offering(h).mode);
+    try testing.expectEqualStrings("abc", Start.of(null, "abc").offering(h).session);
+    try testing.expectEqual(Mode.resume_now, Start.of("abc", "").offering(h).mode);
+    try testing.expectEqual(@as(?Start.Handoff, null), Start.of("abc", "").offering(h).handoff);
+}
+
 test "Start.of: queued resumes now, saved asks, else fresh" {
     try testing.expectEqual(Mode.resume_now, Start.of("abc", "").mode);
     try testing.expectEqualStrings("abc", Start.of("abc", "xyz").session);
@@ -308,6 +396,74 @@ test "command: the question runs in a real shell" {
         child.stdin.?.close();
         child.stdin = null;
         const out = try child.stdout.?.readToEndAlloc(testing.allocator, 4096);
+        defer testing.allocator.free(out);
+        _ = try child.wait();
+        try testing.expect(std.mem.endsWith(u8, out, c[1]));
+    }
+}
+
+test "command: a handoff adds a choice, or is the only one" {
+    var buf: [2048]u8 = undefined;
+    const id = "0b5c2f8e-1234-4abc-9def-000000000001";
+    const h: Start.Handoff = .{ .path = "/s/roost/handoffs/app-1.md", .saved = 0, .now = 3 * 3600 };
+    const both = command(&buf, "claude", Start.of(null, id).offering(h)).?;
+    try testing.expect(std.mem.indexOf(u8, both, "h: start a new one from the handoff saved 3 hours ago") != null);
+    try testing.expect(std.mem.indexOf(u8, both, "[hH]*) exec claude \"$(printf '%s\\n\\n' 'This is a handoff") != null);
+    try testing.expect(std.mem.indexOf(u8, both, "; cat '/s/roost/handoffs/app-1.md')\"") != null);
+    try testing.expect(std.mem.endsWith(u8, both, "claude --resume " ++ id ++ " || exec claude"));
+    const only = command(&buf, "claude", Start.of(null, "").offering(h)).?;
+    try testing.expect(std.mem.startsWith(u8, only, "printf '\\nStart a new conversation from the handoff saved 3 hours ago? [Y/n] '"));
+    try testing.expect(std.mem.indexOf(u8, only, "--resume") == null);
+    const now = command(&buf, "claude --model x", .{ .mode = .handoff, .handoff = h }).?;
+    try testing.expect(std.mem.startsWith(u8, now, "exec claude --model x \"$(printf"));
+    // A reload's resume goes ahead without asking.
+    try testing.expectEqualStrings("claude --resume " ++ id ++ " || claude", command(&buf, "claude", Start.of(id, "").offering(h)).?);
+    // An agent that can't take a first message never sees it.
+    try testing.expectEqualStrings("codex", command(&buf, "codex", Start.of(null, "").offering(h)).?);
+    try testing.expect(std.mem.indexOf(u8, command(&buf, "codex", Start.of(null, last).offering(h)).?, "handoff") == null);
+    // A path with a quote stays one word.
+    const odd = command(&buf, "claude", .{ .mode = .handoff, .handoff = .{ .path = "/s/it's.md", .saved = 0, .now = 0 } }).?;
+    try testing.expect(std.mem.indexOf(u8, odd, "cat '/s/it'\\''s.md'") != null);
+}
+
+test "command: the handoff choice runs in a real shell" {
+    // A fake `claude` that prints its args, first on PATH, and a handoff.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "claude", .data = "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done; echo\n" });
+    {
+        const f = try tmp.dir.openFile("claude", .{});
+        defer f.close();
+        try f.chmod(0o755);
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "it's handoff.md", .data = "## Next\n- ship \"it\" $HOME `x`\n" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmp.dir.realpath(".", &dir_buf);
+    var env = std.process.EnvMap.init(testing.allocator);
+    defer env.deinit();
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}:/usr/bin:/bin", .{dir});
+    defer testing.allocator.free(path);
+    try env.put("PATH", path);
+    const file = try std.fs.path.join(testing.allocator, &.{ dir, "it's handoff.md" });
+    defer testing.allocator.free(file);
+
+    var buf: [2048]u8 = undefined;
+    const h: Start.Handoff = .{ .path = file, .saved = 1796438160, .now = 1796438160 + 120 };
+    const cmd = command(&buf, "claude", Start.of(null, "abc-123").offering(h)).?;
+    var intro_buf: [256]u8 = undefined;
+    const intro = handoff.intro(&intro_buf, h.saved, h.now);
+    const from = try std.fmt.allocPrint(testing.allocator, "[{s}\n\n## Next\n- ship \"it\" $HOME `x`]\n", .{intro});
+    defer testing.allocator.free(from);
+    inline for (.{ .{ "h\n", from }, .{ "\n", "[--resume][abc-123]\n" }, .{ "n\n", "\n" } }) |c| {
+        var child = std.process.Child.init(&.{ "/bin/sh", "-c", cmd }, testing.allocator);
+        child.env_map = &env;
+        child.stdin_behavior = .Pipe;
+        child.stdout_behavior = .Pipe;
+        try child.spawn();
+        try child.stdin.?.writeAll(c[0]);
+        child.stdin.?.close();
+        child.stdin = null;
+        const out = try child.stdout.?.readToEndAlloc(testing.allocator, 8192);
         defer testing.allocator.free(out);
         _ = try child.wait();
         try testing.expect(std.mem.endsWith(u8, out, c[1]));
