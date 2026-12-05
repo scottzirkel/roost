@@ -2357,7 +2357,7 @@ const SecondAgentReq = struct {
 /// return true; `onSecondAgentResponse` adds it. Otherwise return false, and
 /// the caller adds the pane in the project's folder as usual.
 fn offerSecondAgentWorktree(a: *AppContext) bool {
-    if (!a.workspace.agentRunningInProject()) return false;
+    if (!a.workspace.agentRunningHere()) return false;
     if (a.current.path.len == 0 or !commandOnPath("git")) return false;
     const repo_root = git.repoRoot(a.alloc, a.current.path) orelse return false;
     const req = a.alloc.create(SecondAgentReq) catch {
@@ -3277,7 +3277,11 @@ fn onControlRequest(ctx: *anyopaque, req: control.Request, reply: *ipc.Server.Pe
                 if (services.runFromControl(svc)) |why| return reply.finish(.{ .@"error" = why });
                 return reply.finish(.{ .ok = true });
             };
-            const action = findAction(a, r.label) orelse return finishNoAction(a, r.label, reply);
+            var action = findAction(a, r.label) orelse return finishNoAction(a, r.label, reply);
+            // In the asking pane's folder (its worktree), unless the action
+            // names its own.
+            const dir = a.workspace.paneDir(r.pane);
+            if (action.cwd == null and dir.len > 0) action.cwd = dir;
             if (r.wait) return runAction(a, action, reply);
             runAction(a, action, null);
             reply.finish(.{ .ok = true });
@@ -3319,14 +3323,17 @@ var shell_timer: c_uint = 0;
 const shell_tick_ms = 100;
 
 fn controlShell(a: *AppContext, r: control.Request.Shell, reply: *ipc.Server.Pending) void {
+    // The asking pane's folder: an agent in a worktree runs the command in
+    // a Shell pane in that worktree, never in the project's checkout.
+    const dir = a.workspace.paneDir(r.pane);
     var buf: [32]shell_run.Candidate = undefined;
-    const shells = a.workspace.shellCandidates(&buf);
+    const shells = a.workspace.shellCandidates(&buf, dir);
     for (shells) |*c| c.claimed = shellClaimed(c.id);
     const now = std.time.milliTimestamp();
     const pane: u32, const phase: shell_run.Run.Phase = switch (shell_run.pick(shells)) {
         .busy => |why| return reply.finish(.{ .@"error" = why }),
         .pane => |id| .{ id, .typed },
-        .open => .{ a.workspace.openShell() orelse return reply.finish(.{ .@"error" = "There's no Shell pane, and Roost couldn't open one." }), .opening },
+        .open => .{ a.workspace.openShell(dir) orelse return reply.finish(.{ .@"error" = "There's no Shell pane, and Roost couldn't open one." }), .opening },
     };
     const sr = a.alloc.create(ShellRun) catch return reply.finish(.{ .@"error" = "Out of memory." });
     sr.* = .{

@@ -236,11 +236,11 @@ pub fn run(args: []const [:0]const u8) u8 {
     } else if (std.mem.eql(u8, cmd, "output"))
         output(a, rest, paneSocket(), &out.interface, &err.interface)
     else if (std.mem.eql(u8, cmd, "run"))
-        runAction(a, rest, paneSocket(), &out.interface, &err.interface)
+        runAction(a, rest, paneSocket(), paneId(), &out.interface, &err.interface)
     else if (std.mem.eql(u8, cmd, "open"))
         open(a, rest, paneSocket(), cwdOrRoot(a), &out.interface, &err.interface)
     else if (std.mem.eql(u8, cmd, "shell"))
-        shell(a, rest, paneSocket(), &out.interface, &err.interface)
+        shell(a, rest, paneSocket(), paneId(), &out.interface, &err.interface)
     else if (std.mem.eql(u8, cmd, "send")) code: {
         const stdin = std.fs.File.stdin();
         var in_buf: [4096]u8 = undefined;
@@ -475,6 +475,8 @@ fn runAction(
     a: std.mem.Allocator,
     args: []const [:0]const u8,
     sock: ?[]const u8,
+    /// The asking pane's `ROOST_PANE`, or 0: the action runs in its folder.
+    pane: u32,
     out: *std.Io.Writer,
     err: *std.Io.Writer,
 ) u8 {
@@ -512,7 +514,7 @@ fn runAction(
         return 0;
     }
 
-    const r = askWindow(a, "run", sock, .{ .run = .{ .label = label, .wait = wait } }, if (wait) no_timeout else answer_timeout_ms * 4, err) orelse return 1;
+    const r = askWindow(a, "run", sock, .{ .run = .{ .label = label, .wait = wait, .pane = pane } }, if (wait) no_timeout else answer_timeout_ms * 4, err) orelse return 1;
     if (!wait) {
         err.print("roost run: started \"{s}\".\n", .{label}) catch {};
         return 0;
@@ -574,6 +576,9 @@ fn shell(
     a: std.mem.Allocator,
     args: []const [:0]const u8,
     sock: ?[]const u8,
+    /// The asking pane's `ROOST_PANE`, or 0: a Shell pane in its folder
+    /// takes the command.
+    pane: u32,
     out: *std.Io.Writer,
     err: *std.Io.Writer,
 ) u8 {
@@ -604,7 +609,7 @@ fn shell(
         err.writeAll(shell_usage) catch {};
         return 2;
     }
-    const r = askWindow(a, "shell", sock, .{ .shell = .{ .command = line, .wait = wait } }, if (wait) no_timeout else shell_timeout_ms, err) orelse return 1;
+    const r = askWindow(a, "shell", sock, .{ .shell = .{ .command = line, .wait = wait, .pane = pane } }, if (wait) no_timeout else shell_timeout_ms, err) orelse return 1;
     if (!wait) {
         err.writeAll("roost shell: running it in the Shell pane.\n") catch {};
         return 0;
@@ -1733,9 +1738,9 @@ fn commandAgainst(
     defer t.join();
     return switch (cmd) {
         .output => output(a, args, path, out, err),
-        .run => runAction(a, args, path, out, err),
+        .run => runAction(a, args, path, 3, out, err),
         .open => open(a, args, path, dir, out, err),
-        .shell => shell(a, args, path, out, err),
+        .shell => shell(a, args, path, 3, out, err),
     };
 }
 
@@ -1747,7 +1752,7 @@ test "shell: types a command, or waits and passes on its exit code" {
 
     // One quoted argument goes as it is; --wait may follow the command.
     try testing.expectEqual(@as(u8, 2), try commandAgainst(.shell, &.{ "make test | tail -n 3", "--wait" }, null,
-        \\shell {"command":"make test | tail -n 3","wait":true}
+        \\shell {"command":"make test | tail -n 3","wait":true,"pane":3}
         \\
     , "{\"code\":2,\"text\":\"FAIL x\"}\n", &out, &err));
     try testing.expectEqualStrings("FAIL x\n", out.buffered());
@@ -1757,7 +1762,7 @@ test "shell: types a command, or waits and passes on its exit code" {
     out.end = 0;
     err.end = 0;
     try testing.expectEqual(@as(u8, 0), try commandAgainst(.shell, &.{ "ls", "-la" }, null,
-        \\shell {"command":"ls -la","wait":false}
+        \\shell {"command":"ls -la","wait":false,"pane":3}
         \\
     , "{\"ok\":true}\n", &out, &err));
     try testing.expectEqualStrings("", out.buffered());
@@ -1766,14 +1771,14 @@ test "shell: types a command, or waits and passes on its exit code" {
     // After --, even --wait is part of the command.
     err.end = 0;
     try testing.expectEqual(@as(u8, 0), try commandAgainst(.shell, &.{ "--", "grep", "--wait", "f" }, null,
-        \\shell {"command":"grep --wait f","wait":false}
+        \\shell {"command":"grep --wait f","wait":false,"pane":3}
         \\
     , "{\"ok\":true}\n", &out, &err));
 
     // A busy pane: the window says why.
     err.end = 0;
     try testing.expectEqual(@as(u8, 1), try commandAgainst(.shell, &.{"make"}, null,
-        \\shell {"command":"make","wait":false}
+        \\shell {"command":"make","wait":false,"pane":3}
         \\
     , "{\"error\":\"The Shell pane is running something.\"}\n", &out, &err));
     try testing.expectEqualStrings("roost shell: The Shell pane is running something.\n", err.buffered());
@@ -1781,7 +1786,7 @@ test "shell: types a command, or waits and passes on its exit code" {
     // The window went away before answering a waited command.
     err.end = 0;
     try testing.expectEqual(@as(u8, 1), try commandAgainst(.shell, &.{ "--wait", "make" }, null,
-        \\shell {"command":"make","wait":true}
+        \\shell {"command":"make","wait":true,"pane":3}
         \\
     , "", &out, &err));
     try testing.expect(std.mem.indexOf(u8, err.buffered(), "before the command finished") != null);
@@ -1790,13 +1795,13 @@ test "shell: types a command, or waits and passes on its exit code" {
     defer arena.deinit();
     const a = arena.allocator();
     err.end = 0;
-    try testing.expectEqual(@as(u8, 2), shell(a, &.{}, "/nonexistent", &out, &err));
-    try testing.expectEqual(@as(u8, 2), shell(a, &.{ "--wait", " " }, "/nonexistent", &out, &err));
+    try testing.expectEqual(@as(u8, 2), shell(a, &.{}, "/nonexistent", 0, &out, &err));
+    try testing.expectEqual(@as(u8, 2), shell(a, &.{ "--wait", " " }, "/nonexistent", 0, &out, &err));
     err.end = 0;
-    try testing.expectEqual(@as(u8, 2), shell(a, &.{ "--wiat", "make" }, "/nonexistent", &out, &err));
+    try testing.expectEqual(@as(u8, 2), shell(a, &.{ "--wiat", "make" }, "/nonexistent", 0, &out, &err));
     try testing.expect(std.mem.indexOf(u8, err.buffered(), "unknown option '--wiat'") != null);
     out.end = 0;
-    try testing.expectEqual(@as(u8, 0), shell(a, &.{"--help"}, "/nonexistent", &out, &err));
+    try testing.expectEqual(@as(u8, 0), shell(a, &.{"--help"}, "/nonexistent", 0, &out, &err));
     try testing.expect(std.mem.startsWith(u8, out.buffered(), "usage: roost shell"));
 }
 
@@ -1839,7 +1844,7 @@ test "run: lists actions, starts one, or waits and passes on its exit code" {
 
     out.end = 0;
     try testing.expectEqual(@as(u8, 3), try commandAgainst(.run, &.{ "Run", "tests", "--wait" }, null,
-        \\run {"label":"Run tests","wait":true}
+        \\run {"label":"Run tests","wait":true,"pane":3}
         \\
     , "{\"code\":3,\"text\":\"1 failed\"}\n", &out, &err));
     try testing.expectEqualStrings("1 failed\n", out.buffered());
@@ -1848,7 +1853,7 @@ test "run: lists actions, starts one, or waits and passes on its exit code" {
     out.end = 0;
     err.end = 0;
     try testing.expectEqual(@as(u8, 0), try commandAgainst(.run, &.{"Lint"}, null,
-        \\run {"label":"Lint","wait":false}
+        \\run {"label":"Lint","wait":false,"pane":3}
         \\
     , "{\"ok\":true}\n", &out, &err));
     try testing.expectEqualStrings("", out.buffered());
@@ -1856,15 +1861,15 @@ test "run: lists actions, starts one, or waits and passes on its exit code" {
 
     err.end = 0;
     try testing.expectEqual(@as(u8, 1), try commandAgainst(.run, &.{"Deploy"}, null,
-        \\run {"label":"Deploy","wait":false}
+        \\run {"label":"Deploy","wait":false,"pane":3}
         \\
     , "{\"error\":\"There's no action named \\\"Deploy\\\".\"}\n", &out, &err));
     try testing.expectEqualStrings("roost run: There's no action named \"Deploy\".\n", err.buffered());
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqual(@as(u8, 2), runAction(arena.allocator(), &.{"--wait"}, "/nonexistent", &out, &err));
-    try testing.expectEqual(@as(u8, 2), runAction(arena.allocator(), &.{ "Lint", "--force" }, "/nonexistent", &out, &err));
+    try testing.expectEqual(@as(u8, 2), runAction(arena.allocator(), &.{"--wait"}, "/nonexistent", 0, &out, &err));
+    try testing.expectEqual(@as(u8, 2), runAction(arena.allocator(), &.{ "Lint", "--force" }, "/nonexistent", 0, &out, &err));
 }
 
 test "open: resolves the file against the caller's directory, with its line" {

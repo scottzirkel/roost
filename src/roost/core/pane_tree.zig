@@ -176,9 +176,10 @@ pub const NvimAddr = struct {
     }
 };
 
-/// The folder an Agent pane runs in when it isn't the project's: its own git
-/// worktree, so two agents don't edit the same files. Kept inline like
-/// `Session`, with room for the terminating zero the platform's spawn needs.
+/// The folder a pane runs in when it isn't the project's: a git worktree, so
+/// a second agent doesn't edit the same files as the first, and the panes
+/// opened beside it to watch its work. Kept inline like `Session`, with room
+/// for the terminating zero the platform's spawn needs.
 pub const PaneDir = struct {
     buf: [1024]u8 = undefined,
     len: u16 = 0,
@@ -215,7 +216,7 @@ pub const PaneDir = struct {
 pub const Saved = struct {
     /// An Agent pane's last session (see `Session`), or "".
     session: []const u8 = "",
-    /// An Agent pane's own folder (see `PaneDir`), or "" for the project's.
+    /// A pane's own folder (see `PaneDir`), or "" for the project's.
     dir: []const u8 = "",
 };
 
@@ -227,7 +228,7 @@ pub const SerNode = union(enum) {
         /// An Agent pane's last session (see `Session`), or "". Offered for
         /// resuming when the project opens (see `core/resume.zig`).
         session: []const u8 = "",
-        /// An Agent pane's own folder (see `PaneDir`), or "".
+        /// A pane's own folder (see `PaneDir`), or "".
         dir: []const u8 = "",
     },
     split: struct {
@@ -310,7 +311,7 @@ fn stringField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
     };
 }
 
-/// Forget a parsed layout's sessions and Agent folders, for a layout that
+/// Forget a parsed layout's sessions and pane folders, for a layout that
 /// isn't the project's own (the user's default layout): they belong to
 /// another project.
 pub fn dropSessions(node: *SerNode) void {
@@ -421,8 +422,8 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             /// The Claude Code session in an Agent pane, from its hooks, so a
             /// reload can resume it. Empty until a hook reports one.
             session: Session = .{},
-            /// An Agent pane's own folder, such as a worktree, or empty when
-            /// it runs in the project's like every other pane.
+            /// The pane's own folder, such as a worktree, or empty when it
+            /// runs in the project's. Never set on a Scratchpad.
             dir: PaneDir = .{},
             /// Where an Editor pane's Neovim listens, so `roost open` can
             /// steer it. Empty for other roles, and when the editor isn't
@@ -681,6 +682,13 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             self.sessions_changed = true;
         }
 
+        /// The folder of the pane with this id: its own (see `PaneDir`), or ""
+        /// for the project's, also when there's no such pane.
+        pub fn dirOf(self: *const Self, pane: u32) []const u8 {
+            const node = self.byId(pane) orelse return "";
+            return node.leaf.dir.get();
+        }
+
         /// Mark an Agent pane as having a conversation to continue, for an
         /// agent whose hooks don't name its session: the platform calls it
         /// once screen reading sees the agent working. The pane then picks
@@ -936,15 +944,13 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             switch (node.*) {
                 .leaf => |*l| {
                     try w.print("{{\"type\":\"leaf\",\"role\":\"{s}\"", .{l.role.key()});
-                    if (l.role == .agent) {
-                        // A session id is letters, digits and dashes, so it
-                        // needs no JSON escaping; a folder might.
-                        const session = l.session.get();
-                        if (session.len > 0) try w.print(",\"session\":\"{s}\"", .{session});
-                        if (l.dir.len > 0) {
-                            try w.writeAll(",\"dir\":");
-                            try std.json.Stringify.value(l.dir.get(), .{}, w);
-                        }
+                    // A session id is letters, digits and dashes, so it needs
+                    // no JSON escaping; a folder might.
+                    const session = l.session.get();
+                    if (l.role == .agent and session.len > 0) try w.print(",\"session\":\"{s}\"", .{session});
+                    if (l.dir.len > 0) {
+                        try w.writeAll(",\"dir\":");
+                        try std.json.Stringify.value(l.dir.get(), .{}, w);
                     }
                     try w.writeAll("}");
                 },
@@ -1345,6 +1351,24 @@ test "an Agent pane's own folder saves, reads back, and is checked" {
     var d: PaneDir = .{};
     d.set("x" ** 2000);
     try testing.expectEqual(@as(u16, 0), d.len);
+}
+
+test "any pane can have its own folder, and dirOf finds it" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    const a1 = try f.leaf(.agent, .{ .dir = "/p/wt/a2" });
+    const g = try f.leaf(.git, .{ .dir = "/p/wt/a2" });
+    const sh = try f.leaf(.shell, .{});
+    var t = T.init(try f.split(.horizontal, a1, try f.split(.vertical, g, sh, 0.5), 0.5));
+    defer freeTree(testing.allocator, t.root);
+    try testing.expectEqualStrings("/p/wt/a2", t.dirOf(g.leaf.id));
+    try testing.expectEqualStrings("", t.dirOf(sh.leaf.id));
+    try testing.expectEqualStrings("", t.dirOf(999));
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try t.writeJson(&aw.writer, T.storedRatio);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "{\"type\":\"leaf\",\"role\":\"git\",\"dir\":\"/p/wt/a2\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "{\"type\":\"leaf\",\"role\":\"shell\"}") != null);
 }
 
 test "a broken layout fails to parse instead of crashing" {

@@ -191,15 +191,23 @@ pub const Workspace = struct {
         };
     }
 
-    /// Whether an agent is running in the project's own folder
-    /// (`Tree.agentRunningInProject`).
-    pub fn agentRunningInProject(self: *Workspace) bool {
-        return self.t.agentRunningInProject();
+    /// Whether an agent is already running in the folder a pane added now
+    /// would start in: the focused pane's (`Tree.focusedDir`).
+    pub fn agentRunningHere(self: *Workspace) bool {
+        if (self.window) |w| self.t.syncFocusFromWindow(w);
+        return self.t.agentRunningIn(self.t.focusedDir());
     }
 
-    /// The Shell panes `roost shell` can pick from (`Tree.shellCandidates`).
-    pub fn shellCandidates(self: *Workspace, buf: []shell_run.Candidate) []shell_run.Candidate {
-        return self.t.shellCandidates(buf);
+    /// The folder of the pane with id `pane`, or "" for the project's
+    /// (`Tree.paneDir`).
+    pub fn paneDir(self: *Workspace, pane: u32) []const u8 {
+        return self.t.paneDir(pane);
+    }
+
+    /// The Shell panes in `dir` that `roost shell` can pick from
+    /// (`Tree.shellCandidates`).
+    pub fn shellCandidates(self: *Workspace, buf: []shell_run.Candidate, dir: []const u8) []shell_run.Candidate {
+        return self.t.shellCandidates(buf, dir);
     }
 
     /// The terminal of the pane with this id, or null once it's closed.
@@ -207,11 +215,11 @@ pub const Workspace = struct {
         return self.t.terminalById(id);
     }
 
-    /// Open a Shell pane beside the focused one without moving focus, and
-    /// return its id.
-    pub fn openShell(self: *Workspace) ?u32 {
+    /// Open a Shell pane in `dir` ("" for the project's folder) beside the
+    /// focused one without moving focus, and return its id.
+    pub fn openShell(self: *Workspace, dir: []const u8) ?u32 {
         if (self.window) |w| self.t.syncFocusFromWindow(w);
-        return self.t.openShellBesideFocused();
+        return self.t.openShellIn(dir);
     }
 
     /// Flip the focused pane's split between beside and below.

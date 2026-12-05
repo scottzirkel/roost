@@ -392,10 +392,10 @@ pub const Tree = struct {
         return self.makeLeafWith(role, .{});
     }
 
-    /// `makeLeaf`, for a pane restored from a layout that saved `saved`: an
-    /// Agent pane's last session and its own folder. A queued resume (reload,
-    /// `roost reopen`) starts it right away; a saved one is offered first.
-    /// An Agent folder that's gone (a removed worktree) starts fresh in the
+    /// `makeLeaf`, with what the pane starts with: an Agent pane's last
+    /// session, and any pane's own folder (`saved`). A queued resume (reload,
+    /// `roost reopen`) starts it right away; a saved one is offered first. A
+    /// folder that's gone (a removed worktree) starts the pane fresh in the
     /// project's folder instead.
     fn makeLeafWith(self: *Tree, role: Role, saved: pane_tree.Saved) Allocator.Error!*Node {
         const node = try self.alloc.create(Node);
@@ -404,10 +404,10 @@ pub const Tree = struct {
         const id = next_pane_id;
         next_pane_id +%= 1;
         var dir: pane_tree.PaneDir = .{};
-        if (role == .agent) dir.set(saved.dir);
+        if (role != .scratchpad) dir.set(saved.dir);
         const dir_gone = dir.len > 0 and !isDir(dir.get());
         if (dir_gone) {
-            log.info("agent pane's folder is gone, starting in the project: {s}", .{dir.get()});
+            log.info("{s} pane's folder is gone, starting in the project: {s}", .{ role.key(), dir.get() });
             dir = .{};
         }
         const queued = if (role == .agent) resumes.next() else null;
@@ -436,7 +436,9 @@ pub const Tree = struct {
         } };
         if (start.session.len > 0) node.leaf.session.set(start.session);
         node.leaf.dir = dir;
-        if (dir.len > 0) refreshAgentLabel(&node.leaf);
+        if (dir.len > 0) {
+            if (role == .agent) refreshAgentLabel(&node.leaf) else labelWithBranch(&node.leaf, role.title());
+        }
         node.leaf.nvim = nvim_addr;
         // Autosave wiring needs the pane's FINAL address (it was moved into the
         // node above), so connect the scratchpad's `changed` handler here.
@@ -451,16 +453,18 @@ pub const Tree = struct {
     /// Construct the pane content for a role. `id` becomes the terminal's
     /// `ROOST_PANE`; `start` says how an Agent pane picks up its last session;
     /// `nvim_addr`, when not empty, is where an Editor pane's Neovim listens;
-    /// `agent_dir`, when not null, is an Agent pane's own folder.
-    fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8, agent_dir: ?[:0]const u8) Pane {
+    /// `own_dir`, when not null, is the pane's own folder (a worktree), where
+    /// it starts instead of the project's.
+    fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8, own_dir: ?[:0]const u8) Pane {
+        const cwd = own_dir orelse self.cwd;
         // Ghostty copies the command, so a stack buffer is enough.
         var cmd_buf: [1024]u8 = undefined;
         var files_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer files_arena.deinit();
-        // yazi at the project's folder and sort (see `core/files_pane.zig`),
-        // or the shell when yazi isn't installed.
+        // yazi at the folder's `files-dir` and sort (see
+        // `core/files_pane.zig`), or the shell when yazi isn't installed.
         const files_command: ?[:0]const u8 = if (role == .files and files_cmd != null)
-            files_pane.paneCommand(files_arena.allocator(), files_cmd.?, self.cwd orelse "", .fromProcess())
+            files_pane.paneCommand(files_arena.allocator(), files_cmd.?, cwd orelse "", .fromProcess())
         else
             null;
         if (files_command) |c| log.debug("files pane command: [{s}]", .{c});
@@ -469,19 +473,19 @@ pub const Tree = struct {
             // one; otherwise it falls back to the user's default shell (null).
             .agent => .{ .terminal = TerminalPane.initGhostty(.{
                 .command = if (self.agent_cmd) |c| .{ .shell = resume_cmd.command(&cmd_buf, c, start) orelse c } else null,
-                .cwd = agent_dir orelse self.cwd,
+                .cwd = cwd,
                 .title = role.title(),
                 .pane_id = id,
             }) },
             // Shell always runs the user's default shell.
             .shell => .{ .terminal = TerminalPane.initGhostty(.{
                 .title = role.title(),
-                .cwd = self.cwd,
+                .cwd = cwd,
                 .pane_id = id,
             }) },
             .git => .{ .terminal = TerminalPane.initGhostty(.{
                 .command = if (self.git_cmd) |c| .{ .shell = c } else null,
-                .cwd = self.cwd,
+                .cwd = cwd,
                 .title = role.title(),
                 .pane_id = id,
             }) },
@@ -489,13 +493,13 @@ pub const Tree = struct {
                 // $EDITOR via shell expansion, falling back to nvim then vi.
                 // Neovim also listens, for `roost open`.
                 .command = .{ .shell = nvim.paneCommand(&cmd_buf, nvim_addr) },
-                .cwd = self.cwd,
+                .cwd = cwd,
                 .title = role.title(),
                 .pane_id = id,
             }) },
             .files => .{ .terminal = TerminalPane.initGhostty(.{
                 .command = if (files_command) |c| .{ .shell = c } else null,
-                .cwd = self.cwd,
+                .cwd = cwd,
                 .title = role.title(),
                 .pane_id = id,
             }) },
@@ -918,16 +922,17 @@ pub const Tree = struct {
         return busy;
     }
 
-    /// Every Shell pane with a terminal, in tree order, as `roost shell`
-    /// picks from them (`shell_run.pick`). Fills `buf`; the caller marks
-    /// the ones a command is already on its way into.
-    pub fn shellCandidates(self: *Tree, buf: []shell_run.Candidate) []shell_run.Candidate {
+    /// Every Shell pane in `dir` ("" for the project's folder) with a
+    /// terminal, in tree order, as `roost shell` picks from them
+    /// (`shell_run.pick`). Fills `buf`; the caller marks the ones a command
+    /// is already on its way into.
+    pub fn shellCandidates(self: *Tree, buf: []shell_run.Candidate, dir: []const u8) []shell_run.Candidate {
         var n: usize = 0;
         var it = self.panes.leaves();
         while (it.next()) |node| {
             if (n == buf.len) break;
             const leaf = &node.leaf;
-            if (leaf.role != .shell) continue;
+            if (leaf.role != .shell or !std.mem.eql(u8, leaf.dir.get(), dir)) continue;
             const term = switch (leaf.view.pane) {
                 .terminal => |*t| t,
                 .scratchpad => continue,
@@ -947,12 +952,13 @@ pub const Tree = struct {
         };
     }
 
-    /// Open a Shell pane beside the focused one, as adding a pane does, but
-    /// leave focus where it was: whoever asked for it may be typing. Returns
-    /// the new pane's id.
-    pub fn openShellBesideFocused(self: *Tree) ?u32 {
+    /// Open a Shell pane in `dir` ("" for the project's folder) beside the
+    /// focused one, as adding a pane does, but leave focus where it was:
+    /// whoever asked for it may be typing. Returns the new pane's id.
+    pub fn openShellIn(self: *Tree, dir: []const u8) ?u32 {
         const before = self.panes.focused;
-        self.splitFocused(self.longerSide(), .shell) catch |err| {
+        if (before.* != .leaf) return null;
+        self.wrapInSplitWith(before, self.longerSide(), .shell, .{ .dir = dir }) catch |err| {
             log.warn("opening a Shell pane failed err={}", .{err});
             return null;
         };
@@ -1329,13 +1335,26 @@ pub const Tree = struct {
         return self.wrapInSplitWith(leaf, self.longerSide(), .agent, .{ .dir = dir });
     }
 
-    /// Whether an Agent pane in the project's own folder has its agent
-    /// running, so another agent there would share its files.
-    pub fn agentRunningInProject(self: *Tree) bool {
+    /// The focused pane's own folder, or "" for the project's: where a pane
+    /// added now starts.
+    pub fn focusedDir(self: *Tree) []const u8 {
+        const f = self.panes.focused;
+        return if (f.* == .leaf) f.leaf.dir.get() else "";
+    }
+
+    /// The folder of the pane with id `pane`, or "" for the project's (see
+    /// `Panes.dirOf`).
+    pub fn paneDir(self: *Tree, pane: u32) []const u8 {
+        return self.panes.dirOf(pane);
+    }
+
+    /// Whether an Agent pane in `dir` ("" for the project's folder) has its
+    /// agent running, so another agent there would share its files.
+    pub fn agentRunningIn(self: *Tree, dir: []const u8) bool {
         var it = self.panes.leaves();
         while (it.next()) |n| {
             const l = &n.leaf;
-            if (l.role != .agent or l.dir.len > 0) continue;
+            if (l.role != .agent or !std.mem.eql(u8, l.dir.get(), dir)) continue;
             switch (l.view.pane) {
                 .terminal => |*t| if (t.hasLiveProcess()) return true,
                 .scratchpad => {},
@@ -1347,8 +1366,10 @@ pub const Tree = struct {
     /// Put `target` (a pane, or a whole group) in a new split with a new
     /// `new_role` pane after it, in `target`'s old slot, and focus the new
     /// pane.
+    /// The new pane starts in the focused pane's folder, so a pane opened
+    /// beside a worktree's agent shows that worktree.
     fn wrapInSplit(self: *Tree, target: *Node, orientation: Orientation, new_role: Role) Allocator.Error!void {
-        return self.wrapInSplitWith(target, orientation, new_role, .{});
+        return self.wrapInSplitWith(target, orientation, new_role, .{ .dir = self.focusedDir() });
     }
 
     /// `wrapInSplit`, with what the new pane starts with (an Agent pane's own
@@ -1773,13 +1794,8 @@ fn refreshAgentLabel(leaf: *Leaf) void {
     const status = AgentStatus.fromDetect(leaf.agent.state) orelse .idle;
     var buf: [96]u8 = undefined;
     const base = held_text.label(&buf, status.badge(), leaf.held.len);
-    // An Agent pane in its own worktree names the branch it's on.
     var full: [192]u8 = undefined;
-    var branch_buf: [128]u8 = undefined;
-    const text: [:0]const u8 = if (leaf.dir.len == 0) base else if (git_head.branch(&branch_buf, leaf.dir.get())) |b|
-        std.fmt.bufPrintZ(&full, "{s} · {s}", .{ base, b }) catch base
-    else
-        base;
+    const text = withBranch(&full, base, leaf);
     log.debug("agent pane {d} header: {s}", .{ leaf.id, text });
     const label = leaf.view.label;
     label.setText(text);
@@ -1787,6 +1803,21 @@ fn refreshAgentLabel(leaf: *Leaf) void {
         null
     else
         "Messages from other agents and output from your actions, waiting until the agent is free. Roost sends them one per turn when the agent finishes, after you press Enter on anything you're typing to it.");
+}
+
+/// `base`, plus the branch when the pane has its own folder (a worktree):
+/// "Git · agent-2". In `buf`, or `base` when it doesn't fit.
+fn withBranch(buf: []u8, base: [:0]const u8, leaf: *const Leaf) [:0]const u8 {
+    if (leaf.dir.len == 0) return base;
+    var branch_buf: [128]u8 = undefined;
+    const b = git_head.branch(&branch_buf, leaf.dir.get()) orelse return base;
+    return std.fmt.bufPrintZ(buf, "{s} · {s}", .{ base, b }) catch base;
+}
+
+/// Set a pane's header to `title` plus its worktree's branch.
+fn labelWithBranch(leaf: *Leaf, title: [:0]const u8) void {
+    var buf: [192]u8 = undefined;
+    leaf.view.label.setText(withBranch(&buf, title, leaf));
 }
 
 /// Wrap a pane's content widget in a vertical box with a small role header.

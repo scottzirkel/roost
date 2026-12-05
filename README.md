@@ -51,7 +51,11 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   `git worktree add …` and switches the whole workspace into the new worktree.
   Add an Agent pane while another agent is running in the project, and Roost
   offers the new one its own branch and worktree, so the two don't edit the
-  same files: as a pane in this window, or in a new window.
+  same files: as a pane in this window, or in a new window. A worktree's
+  panes name its branch in their header ("Agent · agent-2"). Panes you add
+  beside one open in its worktree, so with its agent focused, `Ctrl+Shift+G`
+  shows its changes in lazygit. Its `roost shell` and `roost run` commands
+  run in the worktree too.
   `Ctrl+O` opens a chooser across recent projects and the current repo's
   worktrees.
 - **Agent-aware notifications** — wire Roost into Claude Code's hooks and the
@@ -326,8 +330,10 @@ keeps its scrollback, and where `Ctrl+C` stops it. Unlike `roost run`, it runs
 whatever it's given, so Claude Code still asks you first, and the agent is
 told never to add it to Claude's allow list. It types only into a Shell pane
 at an empty prompt, so it won't type into a running program or onto
-something you're typing; it says why instead. With no Shell pane, it opens
-one beside the focused pane, leaving your focus where it is. It needs the
+something you're typing; it says why instead. It uses a Shell pane in the
+asking agent's folder, so an agent in a worktree runs commands in its
+worktree. With no Shell pane there, it opens one beside the focused pane,
+leaving your focus where it is. It needs the
 shell integration Ghostty adds to bash, zsh and fish, which is on by
 default.
 

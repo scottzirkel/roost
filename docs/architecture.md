@@ -167,20 +167,30 @@ What each pane runs is plain data too: the Agent pane's resume command
   from each split's live ratio, then pick the pane with the most overlap in
   that direction. Swapping keeps each pane's size.
 - **A second agent gets its own worktree.** Adding an Agent pane while an
-  agent runs in an Agent pane in the project's folder, in a git repository,
-  opens a dialog first (`offerSecondAgentWorktree` in app.zig): **Worktree
+  agent runs in the folder the new pane would start in (the focused pane's),
+  in a git repository, opens a dialog first (`offerSecondAgentWorktree` in app.zig): **Worktree
   Here** makes a branch and worktree and adds the pane running there,
   **New Window** opens the worktree in a new window, and **Same Folder**
-  (also Esc) adds the pane as usual. It offers the first free `agent-N`
-  branch. Only this window's panes count; another window on the same
-  checkout doesn't.
-- **An Agent pane can have its own folder.** The leaf keeps it (`dir`, an
-  inline `PaneDir` in `core/pane_tree.zig`), the layout saves it as `"dir"`,
-  and the pane's agent starts there, so a resume continues the worktree's
-  own conversation. Its header names the worktree's branch, read from
-  `HEAD`. A saved folder that's gone (a removed worktree) starts the pane
-  fresh in the project's folder. Every other pane, and everything else in
-  the window (Git pane, status, branch), stays on the project's folder.
+  (also Esc) adds the pane in that folder. It offers the first free
+  `agent-N` branch. Only this window's panes count; another window on the
+  same checkout doesn't.
+- **A pane can have its own folder.** Any terminal pane, not a Scratchpad.
+  The leaf keeps it (`dir`, an inline `PaneDir` in `core/pane_tree.zig`),
+  the layout saves it as `"dir"`, and the pane starts there, so an Agent
+  pane's resume continues the worktree's own conversation. Its header names
+  the worktree's branch, read from `HEAD`: "Git · agent-2". A saved folder
+  that's gone (a removed worktree) starts the pane fresh in the project's
+  folder. The window itself (title, status, branch) stays on the project.
+- **New panes follow the focused pane's folder.** Adding or splitting a pane
+  (`wrapInSplit`) starts the new one in the focused pane's folder, so with a
+  worktree's agent focused, `Ctrl+Shift+G` opens lazygit on that worktree.
+  Panes already open stay where they are.
+- **Commands follow the asking pane's folder.** `roost shell` and `roost run`
+  send the caller's `ROOST_PANE`. `roost shell` types only into a Shell pane
+  in that pane's folder, and opens one there when there's none, so an agent
+  in a worktree never runs a command in the project's checkout. `roost run`
+  runs the action in that folder, unless the action names its own `cwd`.
+  Actions you start yourself run in the project's folder.
 - **Panes close when their process exits.** Closing the last pane quits.
 - **Ctrl+Z in an Agent pane is Claude Code's undo.** Ctrl+Z would suspend
   `claude` with no shell to resume it. A capture-phase key handler sends byte
