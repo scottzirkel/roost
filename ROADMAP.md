@@ -78,6 +78,19 @@ needs a Mac.
 
 ## Known issues
 
+- **Icons and text flash in a window that's out of focus.** The header
+  bar's icons and the pane names sometimes flash while a Roost window isn't
+  focused, and focusing it sometimes stops it. Seen 2026-12-04 on NVIDIA
+  (driver 615.78.08), GTK 4.24.1 and Hyprland 0.56.2. Not reproduced yet: a
+  hidden test window is never drawn. Two leads. Omarchy fades unfocused
+  windows to 96% opacity, so that's the only time Roost is see-through. And
+  libadwaita fades an unfocused window's header bar with a CSS filter, which
+  GTK draws off screen, but that can't explain the pane names. Next: keep
+  unfocused Roost windows opaque for a while with a Hyprland rule (`opacity
+  = "1 1"`), and separately run one window with `GSK_DEBUG=full-redraw`,
+  which makes GTK redraw the whole window every frame. Whichever stops it
+  points at the cause.
+
 - **A change in how an agent's screen looks goes unnoticed.** The hook
   checks catch hooks that stop running, and CI replays saved screens, so
   neither sees a new Claude Code release change its spinner or prompts.
