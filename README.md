@@ -55,7 +55,9 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   panes name its branch in their header ("Agent · agent-2"). Panes you add
   beside one open in its worktree, so with its agent focused, `Ctrl+Shift+G`
   shows its changes in lazygit. Its `roost shell` and `roost run` commands
-  run in the worktree too.
+  run in the worktree too, and so does an action you start from the menu or
+  palette while one of its panes is focused. The output goes to the
+  worktree's own Agent or Shell pane.
   `Ctrl+O` opens a chooser across recent projects and the current repo's
   worktrees.
 - **Agent-aware notifications** — wire Roost into Claude Code's hooks and the

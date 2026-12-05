@@ -2789,7 +2789,7 @@ fn onRunAction(_: *gio.SimpleAction, param: ?*glib.Variant, a: *AppContext) call
     if (idx_i < 0) return;
     const idx: usize = @intCast(idx_i);
     if (idx >= a.actions.len) return;
-    runAction(a, a.actions[idx], null);
+    runAction(a, a.actions[idx], null, a.workspace.focusedDir());
 }
 
 /// `win.run-suggestion(i)` handler: run `app_ctx.suggestions[i]`.
@@ -2806,7 +2806,7 @@ fn onRunSuggestion(_: *gio.SimpleAction, param: ?*glib.Variant, a: *AppContext) 
 /// command, which can't be taken for one of your actions, and it notifies,
 /// so its output opens in the Action Output view.
 fn runSuggestion(a: *AppContext, script: project_scripts.Script) void {
-    runAction(a, .{ .label = script.command, .command = script.command }, null);
+    runAction(a, .{ .label = script.command, .command = script.command }, null, a.workspace.focusedDir());
 }
 
 /// Save `script` as an action in the project's `.roost/actions.json`, then
@@ -2848,6 +2848,9 @@ const ActionRun = struct {
     project: []const u8,
     command: []u8,
     cwd: ?[]u8,
+    /// The pane folder it ran for (a worktree), or "" for the project's.
+    /// Output routed to a pane goes to one in this folder. Owned; "" isn't.
+    dir: []const u8 = "",
     route: actions.Route,
     on_success: ?actions.Route,
     on_failure: ?actions.Route,
@@ -2905,7 +2908,12 @@ fn actionWantsModal(action: actions.Action) bool {
 ///
 /// With a `waiter` (`roost run --wait`), the result goes back to that client
 /// instead of through the routes, and no modal opens for it.
-fn runAction(a: *AppContext, action: actions.Action, waiter: ?*ipc.Server.Pending) void {
+///
+/// `dir` is the folder it runs for: the asking pane's, or the focused pane's
+/// when you start it yourself ("" for the project's). It runs there unless
+/// the action names its own `cwd`, and output routed to a pane goes to one
+/// in that folder, so a worktree's test failures reach the worktree's agent.
+fn runAction(a: *AppContext, action: actions.Action, waiter: ?*ipc.Server.Pending, dir: []const u8) void {
     const ca = std.heap.c_allocator;
     const ar = ca.create(ActionRun) catch {
         log.warn("action '{s}': out of memory", .{action.label});
@@ -2923,8 +2931,10 @@ fn runAction(a: *AppContext, action: actions.Action, waiter: ?*ipc.Server.Pendin
         if (waiter) |w| w.finish(.{ .@"error" = "Roost ran out of memory." });
         return;
     };
-    // cwd: explicit override, else the project root, else inherit (null).
-    const cwd_src: ?[]const u8 = action.cwd orelse (if (a.current.path.len > 0) a.current.path else null);
+    // cwd: explicit override, else the pane's own folder, else the project
+    // root, else inherit (null).
+    const cwd_src: ?[]const u8 = action.cwd orelse
+        (if (dir.len > 0) dir else if (a.current.path.len > 0) a.current.path else null);
     const cwd: ?[]u8 = if (cwd_src) |c| (ca.dupe(u8, c) catch null) else null;
     const project_name: []const u8 = ca.dupe(u8, a.current.displayName()) catch "";
 
@@ -2934,6 +2944,7 @@ fn runAction(a: *AppContext, action: actions.Action, waiter: ?*ipc.Server.Pendin
         .project = project_name,
         .command = command,
         .cwd = cwd,
+        .dir = if (dir.len > 0) (ca.dupe(u8, dir) catch "") else "",
         .route = action.route,
         .on_success = action.on_success,
         .on_failure = action.on_failure,
@@ -3173,7 +3184,7 @@ fn routeFinished(ar: *ActionRun) void {
             };
             const framed = frameActionOutput(ar.app_ctx.alloc, ar, role) orelse return;
             defer ar.app_ctx.alloc.free(framed);
-            switch (ar.app_ctx.workspace.routeToRole(role, ar.label, framed)) {
+            switch (ar.app_ctx.workspace.routeToRole(role, ar.label, framed, ar.dir)) {
                 .sent, .held, .replaced, .failed => {},
                 .full => {
                     var bbuf: [256]u8 = undefined;
@@ -3277,13 +3288,11 @@ fn onControlRequest(ctx: *anyopaque, req: control.Request, reply: *ipc.Server.Pe
                 if (services.runFromControl(svc)) |why| return reply.finish(.{ .@"error" = why });
                 return reply.finish(.{ .ok = true });
             };
-            var action = findAction(a, r.label) orelse return finishNoAction(a, r.label, reply);
-            // In the asking pane's folder (its worktree), unless the action
-            // names its own.
+            const action = findAction(a, r.label) orelse return finishNoAction(a, r.label, reply);
+            // For the asking pane's folder, such as its worktree.
             const dir = a.workspace.paneDir(r.pane);
-            if (action.cwd == null and dir.len > 0) action.cwd = dir;
-            if (r.wait) return runAction(a, action, reply);
-            runAction(a, action, null);
+            if (r.wait) return runAction(a, action, reply, dir);
+            runAction(a, action, null, dir);
             reply.finish(.{ .ok = true });
         },
         .output => |o| controlOutput(a, o, reply),
@@ -3551,6 +3560,7 @@ fn freeActionRun(ar: *ActionRun) void {
     ca.free(ar.project);
     ca.free(ar.command);
     if (ar.cwd) |c| ca.free(c);
+    if (ar.dir.len > 0) ca.free(ar.dir);
     ar.output.deinit(ca);
     ca.destroy(ar);
 }
@@ -3860,7 +3870,7 @@ fn paletteItem(a: *AppContext, row_index: c_int) ?PaletteItem {
 
 fn runPaletteItem(a: *AppContext, item: PaletteItem) void {
     switch (item) {
-        .action => |act| runAction(a, act, null),
+        .action => |act| runAction(a, act, null, a.workspace.focusedDir()),
         .script => |script| runSuggestion(a, script),
     }
 }

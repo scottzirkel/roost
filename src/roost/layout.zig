@@ -285,8 +285,15 @@ pub const Workspace = struct {
     /// terminal injection; scratchpad → append). An Agent pane holds it until
     /// its agent is free, in place of any text waiting from the same
     /// `source`. See `Tree.routeToRole`.
-    pub fn routeToRole(self: *Workspace, role: tree.Role, source: []const u8, bytes: []const u8) tree.Tree.Routed {
-        return self.t.routeToRole(role, source, bytes);
+    pub fn routeToRole(self: *Workspace, role: tree.Role, source: []const u8, bytes: []const u8, dir: []const u8) tree.Tree.Routed {
+        return self.t.routeToRole(role, source, bytes, dir);
+    }
+
+    /// The focused pane's folder, or "" for the project's: where an action
+    /// you start, or a pane you add, works (`Tree.focusedDir`).
+    pub fn focusedDir(self: *Workspace) []const u8 {
+        if (self.window) |w| self.t.syncFocusFromWindow(w);
+        return self.t.focusedDir();
     }
 
     /// Every pane, for `roost send` to pick from. See `Tree.sendCandidates`.

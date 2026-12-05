@@ -810,13 +810,15 @@ pub const Tree = struct {
     /// router). For terminal roles (`.agent`/`.shell`) it injects the text into
     /// the pane's terminal, preferring that exact role but falling back to ANY
     /// terminal — so e.g. failed-test output lands in the Agent pane for `claude`
-    /// to act on. Text for an Agent pane waits until its agent is free (see
+    /// to act on. Only panes in `dir` count when it's a pane's own folder (a
+    /// worktree), and they come first for the project's (""), so a
+    /// worktree's results reach the worktree's agent and no other. Text for an Agent pane waits until its agent is free (see
     /// `held_text`), replacing any text still waiting from the same `source`,
     /// such as an earlier run of the same action. For `.scratchpad` it
     /// appends to the scratchpad buffer. The caller frames `bytes`; we send
     /// them verbatim. Does NOT steal focus — actions complete asynchronously,
     /// so yanking focus would be jarring.
-    pub fn routeToRole(self: *Tree, role: Role, source: []const u8, bytes: []const u8) Routed {
+    pub fn routeToRole(self: *Tree, role: Role, source: []const u8, bytes: []const u8, dir: []const u8) Routed {
         if (bytes.len == 0) return .failed;
         if (role == .scratchpad) {
             const leaf = self.panes.firstOfRole(.scratchpad) orelse return .failed;
@@ -824,7 +826,9 @@ pub const Tree = struct {
             leaf.leaf.view.pane.scratchpad.appendText(bytes);
             return .sent;
         }
-        const target = self.firstTerminalLeafPreferringRole(role) orelse return .failed;
+        const target = self.terminalIn(role, dir) orelse
+            (if (dir.len == 0) self.firstTerminalLeafPreferringRole(role) else null) orelse
+            return .failed;
         if (target.leaf.role == .agent) {
             const pushed = target.leaf.held.push(self.alloc, source, bytes, null) catch |err| return switch (err) {
                 error.Full => .full,
@@ -1065,6 +1069,19 @@ pub const Tree = struct {
 
     /// First terminal leaf whose role == `role` (tree order); if none, the first
     /// terminal leaf of ANY role; null if there are no terminal panes.
+    /// The first terminal pane in `dir` with `role`, else the first terminal
+    /// pane in `dir`, else null.
+    fn terminalIn(self: *Tree, role: Role, dir: []const u8) ?*Node {
+        var any: ?*Node = null;
+        var it = self.panes.leaves();
+        while (it.next()) |n| {
+            if (n.leaf.view.pane != .terminal or !std.mem.eql(u8, n.leaf.dir.get(), dir)) continue;
+            if (n.leaf.role == role) return n;
+            if (any == null) any = n;
+        }
+        return any;
+    }
+
     fn firstTerminalLeafPreferringRole(self: *Tree, role: Role) ?*Node {
         var any: ?*Node = null;
         var it = self.panes.leaves();

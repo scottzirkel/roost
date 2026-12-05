@@ -190,7 +190,11 @@ What each pane runs is plain data too: the Agent pane's resume command
   in that pane's folder, and opens one there when there's none, so an agent
   in a worktree never runs a command in the project's checkout. `roost run`
   runs the action in that folder, unless the action names its own `cwd`.
-  Actions you start yourself run in the project's folder.
+  An action you start yourself, from the menu or the palette, runs in the
+  focused pane's folder the same way. Either way its output, when routed to
+  an Agent or Shell pane, goes to one in that folder (`Tree.routeToRole`):
+  a worktree's results never reach the project's agent. Services stay on
+  the project's folder.
 - **Panes close when their process exits.** Closing the last pane quits.
 - **Ctrl+Z in an Agent pane is Claude Code's undo.** Ctrl+Z would suspend
   `claude` with no shell to resume it. A capture-phase key handler sends byte
