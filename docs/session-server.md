@@ -124,12 +124,17 @@ Never both, or the program reads two answers.
 
 - **The program exits:** the session ends, and the relay exits with its code.
 - **You close a pane:** the window tells the server to end that session.
-- **You quit the window:** its sessions keep running, and opening the
-  project again attaches to them (decided 2026-12-07).
+- **You quit the window:** its sessions end, as today. When something is
+  still running, the Quit dialog also offers Keep Running, and opening the
+  project again attaches to the sessions it kept (decided 2026-12-07).
+  Ending is the default because a kept session is invisible: an agent
+  mid-task keeps spending tokens, and a dev server keeps its port. Keeping
+  them doesn't help a reboot, which ends every process anyway; Shell text
+  and agent resume cover that.
 - **Reload or crash:** the relay dies with the window, which only detaches.
   The sessions keep running.
-- **Nobody reopens the project:** the sessions keep running until it's
-  reopened or the machine restarts, with no timer, since a timer would end
+- **Nobody reopens the project** after a crash, or after Keep Running: the
+  sessions keep running until it's reopened or the machine restarts, with no timer, since a timer would end
   work silently. `roost status --all` and the bar count the windows waiting
   to be reopened, the way they count closed windows today (decided
   2026-12-07).
