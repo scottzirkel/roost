@@ -324,6 +324,24 @@ What each pane runs is plain data too: the Agent pane's resume command
   does `roost reopen`, which sets `ROOST_RESUME_SAVED` and queues the saved
   layout's sessions the same way. Otherwise a saved session is asked about,
   and no session starts fresh.
+- **Shell panes keep their text** (`core/screen_history.zig`). Quit,
+  reload and switching project save each Shell pane's main screen and
+  scrollback, at most 10,000 rows, with Ghostty's own formatter
+  (`ScreenFormatter`, VT output): text, colors and links, but no modes,
+  cursor or palette, so palette colors follow the theme it's shown under.
+  Files go in `$XDG_STATE_HOME/roost/screens/<hash of project>/`, named by
+  the pane's place in tree order and its role (`3-shell.vt`). The layout is
+  saved at the same moment and built in the same order, so the places
+  match. Opening the project writes each file into its new pane with
+  `processOutput`, termio's own path for a program's output, from the
+  surface's `init` signal. Ghostty emits that right after it creates the
+  terminal, on the first resize, and before the program has had time to
+  print. Then the folder is removed, so history shows once, and a crash,
+  which saves nothing, can't bring back older history. The folder is 0700
+  and the files 0600, since scrollback can hold secrets. Only Shell panes:
+  the Agent's conversation comes back by resuming it, and the Git, Editor
+  and Files panes run full-screen programs, whose main screen holds only
+  leftovers such as lazygit's "Not in a git repository" question.
 - **Handoffs** (`core/handoff.zig`). `roost handoff save` sends
   `handoff-save` with the text and the caller's `ROOST_PANE`, and the window
   writes it for that pane's folder to

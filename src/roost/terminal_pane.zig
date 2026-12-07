@@ -42,6 +42,10 @@ pub const StartOptions = struct {
     pane_id: ?u32 = null,
     /// Title hint for the underlying surface.
     title: ?[:0]const u8 = null,
+    /// What the pane showed before a quit or reload (`core/screen_history.zig`),
+    /// as escape codes: shown first, before the program prints anything.
+    /// Borrowed; the pane keeps its own copy.
+    history: ?[]const u8 = null,
 };
 
 /// The terminal pane interface. The app/layout code depends ONLY on this.
@@ -120,6 +124,16 @@ pub const TerminalPane = union(enum) {
     pub fn captureText(self: *TerminalPane, alloc: std.mem.Allocator) ?[:0]const u8 {
         switch (self.*) {
             inline else => |*b| return b.captureText(alloc),
+        }
+    }
+
+    /// The main screen and up to `max_rows` rows of its scrollback, as escape
+    /// codes for the text and its colors but not the terminal's modes, for
+    /// `core/screen_history.zig`. Null when there's nothing on it or the
+    /// surface isn't up. Caller frees with `alloc.free`.
+    pub fn history(self: *TerminalPane, alloc: std.mem.Allocator, max_rows: usize) ?[]u8 {
+        switch (self.*) {
+            inline else => |*b| return b.history(alloc, max_rows),
         }
     }
 
@@ -279,7 +293,43 @@ pub const GhosttyTerminalPane = struct {
         var self: GhosttyTerminalPane = .{ .surface = surface, .pane_id = opts.pane_id };
         // Before the surface realizes: the child spawns then, with this env.
         self.applyConfig();
+        if (opts.history) |h| self.showHistoryFirst(h);
         return self;
+    }
+
+    /// Write `text` into the terminal as soon as Ghostty creates it, before
+    /// the program prints anything.
+    ///
+    /// The terminal doesn't exist yet: Ghostty creates it on the surface's
+    /// first resize and then emits `init`. Its IO thread starts the program
+    /// then too, but a program takes milliseconds to start and print, while
+    /// this runs straight after, on the main thread. `processOutput` is the
+    /// path the program's own output takes, and it holds the terminal's
+    /// lock, so the two can't interleave. If a program ever did print first,
+    /// the history would show below its first line, which is only cosmetic.
+    ///
+    /// `init` fires once. A pane closed before it ever showed leaks its copy,
+    /// which is rare and small.
+    fn showHistoryFirst(self: *GhosttyTerminalPane, text: []const u8) void {
+        const alloc = std.heap.c_allocator;
+        const owned = alloc.dupe(u8, text) catch return;
+        const held = alloc.create(History) catch {
+            alloc.free(owned);
+            return;
+        };
+        held.* = .{ .text = owned };
+        _ = Surface.signals.init.connect(self.surface, *History, onInitShowHistory, held, .{});
+    }
+
+    const History = struct { text: []u8 };
+
+    fn onInitShowHistory(surface: *Surface, held: *History) callconv(.c) void {
+        defer {
+            std.heap.c_allocator.free(held.text);
+            std.heap.c_allocator.destroy(held);
+        }
+        const core = surface.core() orelse return;
+        core.io.processOutput(held.text);
     }
 
     /// Give the surface the application's current config, plus `ROOST_PANE`
@@ -402,6 +452,38 @@ pub const GhosttyTerminalPane = struct {
         const screen = core.io.terminal.screens.active; // *Screen
         const sel = screen.selectAll() orelse return null; // empty screen
         return screen.selectionString(alloc, .{ .sel = sel, .trim = true }) catch return null;
+    }
+
+    fn history(self: *GhosttyTerminalPane, alloc: std.mem.Allocator, max_rows: usize) ?[]u8 {
+        const core = self.surface.core() orelse return null;
+        core.renderer_state.mutex.lockUncancelable(sys.io());
+        defer core.renderer_state.mutex.unlock(sys.io());
+        // The main screen even while a full-screen program shows the
+        // alternate one: that's where a shell's output is.
+        const screen = core.io.terminal.screens.get(.primary) orelse return null;
+        const all = screen.selectAll() orelse return null; // nothing on it
+        var first = all.start();
+        const last = all.end();
+        // Keep the last `max_rows` rows.
+        if (max_rows > 0) if (last.up(max_rows - 1)) |p| if (first.before(p)) {
+            first = p;
+            first.x = 0;
+        };
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        // Palette indexes stay indexes, so the text follows the theme it's
+        // shown under. No modes, cursor or palette: a new program starts
+        // below it.
+        var f: terminal.formatter.ScreenFormatter = .init(screen, .{ .emit = .vt, .unwrap = true, .trim = true });
+        f.content = .{ .selection = terminal.Selection.init(first, last, false) };
+        f.format(&out.writer) catch {
+            out.deinit();
+            return null;
+        };
+        if (out.written().len == 0) {
+            out.deinit();
+            return null;
+        }
+        return out.toOwnedSlice() catch null;
     }
 
     /// Capture only the active (visible) area. Same read path as `captureText`

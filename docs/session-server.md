@@ -223,10 +223,8 @@ when all of these hold:
 ## Screen history after a restart
 
 A restart ends every process, so the server can't help there. What can come
-back is what each pane showed. On quit, save each pane's screen and
-scrollback to disk with the same formatter, keeping only the main screen's
-text and colors, not its modes, since a new program starts there. On open,
-the pane's command prints that file before it starts, the way macOS
-Terminal restores a window's text. This doesn't need the server: the window
-can read its own Ghostty terminals today. Once the server exists, it can
-save the files instead.
+back is what each pane showed. That's built, without the server: Shell
+panes save their text on quit, reload and project switch, and show it again
+when the project opens (see
+[Windows and processes](architecture.md#windows-and-processes)). Once the
+server exists, it can save the files instead, from its mirror.

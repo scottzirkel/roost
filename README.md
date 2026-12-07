@@ -214,6 +214,19 @@ Resume your last conversation in this pane? [Y/n]
 Enter resumes it; `n` starts a fresh one. A reload (`Ctrl+Shift+Q`) and
 `roost reopen` resume without asking.
 
+### Shell panes keep their text
+
+When a window quits, reloads or switches project, each Shell pane's text is
+saved, with its colors: the last 10,000 lines. Opening the project shows it
+again, above a dim line saying when it was saved, and the new shell starts
+below it. So after a reboot, or a quit and reopen, you can still scroll back
+through what you ran. The shells themselves don't come back, and a crash
+saves nothing.
+
+It shows once: Roost removes the saved copy as the project opens. It's kept
+in `~/.local/state/roost/screens/`, readable only by you, since scrollback
+can hold secrets.
+
 With Roost's Claude Code hooks, Roost knows exactly which conversation the
 pane had. Other agents, and Claude without the hooks, pick up the last
 conversation in the project folder with their own flag, such as `codex resume

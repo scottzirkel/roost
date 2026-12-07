@@ -317,6 +317,11 @@ pub const Workspace = struct {
         return self.t.agentSessions(buf);
     }
 
+    /// Save what each Shell pane shows. See `Tree.saveHistory`.
+    pub fn saveHistory(self: *Workspace, dir: []const u8, footer: []const u8) void {
+        self.t.saveHistory(dir, footer);
+    }
+
     /// Poll every live agent pane's screen and refresh its badge. Driven by a
     /// timer in app.zig; see `Tree.pollAgents`.
     pub fn pollAgents(self: *Workspace) bool {

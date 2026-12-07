@@ -7,8 +7,8 @@ Last updated 2026-12-07.
 
 ## Now: decide whether panes outlive the window
 
-A reload or crash ends every pane's process and loses its scrollback. Only
-the agent's conversation and services come back. Rex keeps every session in a
+A reload or crash ends every pane's process. Only the agent's conversation,
+services and, after a reload or quit, Shell panes' text come back. Rex keeps every session in a
 server process, so nothing is lost and a reopened window picks up where it
 left off.
 

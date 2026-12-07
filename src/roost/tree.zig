@@ -40,6 +40,7 @@ const shell_run = @import("core/shell_run.zig");
 const agent_msg = @import("core/agent_msg.zig");
 const resume_cmd = @import("core/resume.zig");
 const git_head = @import("core/git_head.zig");
+const screen_history = @import("core/screen_history.zig");
 const files_pane = @import("core/files_pane.zig");
 const handoff = @import("core/handoff.zig");
 
@@ -74,6 +75,23 @@ pub fn queueResumes(list: []const u8) void {
 
 pub fn clearResumes() void {
     resumes.clear();
+}
+
+/// The folder whose screen history the panes about to be built show (see
+/// `core/screen_history.zig`). app.zig sets it before restoring a layout and
+/// clears it after. Main thread only.
+var history_buf: [std.fs.max_path_bytes]u8 = undefined;
+var history_dir: ?[]const u8 = null;
+
+/// Show the history saved in `dir` in the panes about to be built.
+pub fn showHistoryFrom(dir: []const u8) void {
+    if (dir.len > history_buf.len) return;
+    @memcpy(history_buf[0..dir.len], dir);
+    history_dir = history_buf[0..dir.len];
+}
+
+pub fn clearHistory() void {
+    history_dir = null;
 }
 
 /// What the Files pane runs: yazi when it's on PATH, else null for the shell.
@@ -303,6 +321,9 @@ pub const Tree = struct {
     /// The next Agent pane starts from its folder's handoff without asking
     /// (Start Fresh from Handoff with no agent running there).
     next_from_handoff: bool = false,
+    /// How many leaves were built so far while `building`: the next one's
+    /// place in tree order, which names its screen history file.
+    built: usize = 0,
 
     /// Build the DEFAULT layout (first run / no saved state): see
     /// `Panes.buildDefault`. Focus starts on the Agent pane.
@@ -448,7 +469,16 @@ pub const Tree = struct {
             }
         }
         const nvim_addr: NvimAddr = if (role == .editor) nvimAddrFor(id) else .{};
-        var pane = self.spawnPane(role, id, start, nvim_addr.get(), dir.getZ());
+        // Building a layout visits leaves in tree order, the order they were
+        // saved in, so the count is this pane's place.
+        const history: ?[]u8 = if (self.building) history: {
+            const place = self.built;
+            self.built += 1;
+            const from = history_dir orelse break :history null;
+            break :history screen_history.load(self.alloc, from, place, role);
+        } else null;
+        defer if (history) |h| self.alloc.free(h);
+        var pane = self.spawnPane(role, id, start, nvim_addr.get(), dir.getZ(), history);
         // Wire the close-request no-op on terminal panes if we have a handler.
         if (pane == .terminal) {
             if (self.close_cb) |cb| {
@@ -489,8 +519,9 @@ pub const Tree = struct {
     /// `ROOST_PANE`; `start` says how an Agent pane picks up its last session;
     /// `nvim_addr`, when not empty, is where an Editor pane's Neovim listens;
     /// `own_dir`, when not null, is the pane's own folder (a worktree), where
-    /// it starts instead of the project's.
-    fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8, own_dir: ?[:0]const u8) Pane {
+    /// it starts instead of the project's; `history`, when not null, is what
+    /// a Shell pane showed before (`core/screen_history.zig`).
+    fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8, own_dir: ?[:0]const u8, history: ?[]const u8) Pane {
         const cwd = own_dir orelse self.cwd;
         // Ghostty copies the command, so a stack buffer is enough. Room for
         // the question with a handoff (`resume_cmd.command`).
@@ -518,6 +549,7 @@ pub const Tree = struct {
                 .title = role.title(),
                 .cwd = cwd,
                 .pane_id = id,
+                .history = history,
             }) },
             .git => .{ .terminal = TerminalPane.initGhostty(.{
                 .command = if (self.git_cmd) |c| .{ .shell = c } else null,
@@ -1357,6 +1389,33 @@ pub const Tree = struct {
     /// to resume (see `queueResumes`).
     pub fn agentSessions(self: *Tree, buf: []u8) []const u8 {
         return self.panes.agentSessions(buf);
+    }
+
+    /// Save what each Shell pane shows in the folder at `dir`, replacing what
+    /// was there, each followed by `footer` (`core/screen_history.zig`).
+    /// Named by place in tree order, the order the layout is saved in.
+    /// Best-effort: a pane that fails is skipped.
+    pub fn saveHistory(self: *Tree, dir: []const u8, footer: []const u8) void {
+        screen_history.clear(dir);
+        var saved: usize = 0;
+        var place: usize = 0;
+        var it = self.panes.leaves();
+        while (it.next()) |n| : (place += 1) {
+            const leaf = &n.leaf;
+            if (!screen_history.keeps(leaf.role) or leaf.view.pane != .terminal) continue;
+            const text = leaf.view.pane.terminal.history(self.alloc, screen_history.max_rows) orelse continue;
+            defer self.alloc.free(text);
+            var name_buf: [32]u8 = undefined;
+            const name = screen_history.fileName(&name_buf, place, leaf.role) orelse continue;
+            const whole = std.mem.concat(self.alloc, u8, &.{ text, footer }) catch continue;
+            defer self.alloc.free(whole);
+            screen_history.save(dir, name, whole) catch |err| {
+                log.warn("could not save the {s} pane's history err={}", .{ leaf.role.key(), err });
+                continue;
+            };
+            saved += 1;
+        }
+        if (saved > 0) log.info("saved {d} panes' history in {s}", .{ saved, dir });
     }
 
     /// Poll every live agent pane's screen and update its badge.

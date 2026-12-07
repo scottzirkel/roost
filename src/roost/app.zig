@@ -53,6 +53,7 @@ const project_scripts = @import("core/project_scripts.zig");
 const palette_rules = @import("core/palette.zig");
 const worktree = @import("core/worktree.zig");
 const pull_request = @import("core/pull_request.zig");
+const screen_history = @import("core/screen_history.zig");
 const editor_remote = @import("editor_remote.zig");
 const services = @import("services.zig");
 const shell_env = @import("shell_env.zig");
@@ -491,11 +492,18 @@ pub fn run(environ: std.process.Environ) !void {
         }
     }
     process_env.unset("ROOST_RESUME_SAVED");
+    // What the panes showed when this project last closed or reloaded.
+    var history_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const history_dir = if (pane_cwd) |p| screen_history.dirFromEnv(&history_buf, p) else null;
+    if (history_dir) |d| tree.showHistoryFrom(d);
     workspace = Workspace.init(alloc, git_cmd, agent_cmd, pane_cwd, saved, .{
         .path = scratch_path,
         .autosave = cfg.scratchpad_autosave,
     });
     tree.clearResumes();
+    // Shown once: the panes hold their copies now.
+    tree.clearHistory();
+    if (history_dir) |d| screen_history.clear(d);
     layout_arena.deinit(); // SerNode no longer needed once the tree is built
     workspace.window = window.as(gtk.Window); // for live-focus sync on ops
     window.as(gtk.Window).setChild(workspace.root);
@@ -946,6 +954,7 @@ fn onWindowCloseRequest(_: *gtk.Window, app_ctx: *AppContext) callconv(.c) c_int
     // flag first so the children's exit idles no-op against the torn-down state.)
     stopActiveRuns();
     saveLayout(app_ctx);
+    saveHistory(app_ctx);
     // Services get Ctrl+C and a few seconds to clean up, like in a terminal.
     services.stopAllBlocking();
     exitNow(app_ctx);
@@ -1278,7 +1287,7 @@ fn onReload(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c
     confirmDestructive(
         a,
         "Reload Roost?",
-        "Restarts this window into the latest build. Panes reopen from the saved layout, and the agent picks up its conversation. Anything else running in the panes, like shells, ends.",
+        "Restarts this window into the latest build. Panes reopen from the saved layout, the agent picks up its conversation, and Shell panes show their text again. Anything else running in the panes ends.",
         "Reload",
         doReload,
         false,
@@ -1290,6 +1299,7 @@ fn onReload(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c
 /// the new image resumes each conversation in its pane (see `run`).
 fn doReload(a: *AppContext) void {
     saveLayout(a);
+    saveHistory(a);
     var sessions_buf: [1024]u8 = undefined;
     const sessions = a.workspace.agentSessions(&sessions_buf);
     if (sessions.len > 0) {
@@ -1441,6 +1451,31 @@ fn saveLayout(app_ctx: *AppContext) void {
     };
     defer app_ctx.alloc.free(bytes);
     project.writeLayout(app_ctx.alloc, app_ctx.current.path, bytes);
+}
+
+/// Save what each pane shows, for the next time this project opens
+/// (`core/screen_history.zig`). Called where the panes' processes are about
+/// to end: quit, reload and switching project. Pair it with `saveLayout`,
+/// since the files are named by each pane's place in that layout.
+fn saveHistory(app_ctx: *AppContext) void {
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = screen_history.dirFromEnv(&dir_buf, app_ctx.current.path) orelse return;
+    var when_buf: [64]u8 = undefined;
+    var footer_buf: [160]u8 = undefined;
+    app_ctx.workspace.saveHistory(dir, screen_history.footer(&footer_buf, localTimeNow(&when_buf)));
+}
+
+/// The local time now, such as "Dec 7 14:05", in `buf`, or "" if it can't
+/// be read.
+fn localTimeNow(buf: []u8) []const u8 {
+    const now = glib.DateTime.newNowLocal() orelse return "";
+    defer now.unref();
+    const text = now.format("%b %-d %H:%M") orelse return "";
+    defer glib.free(text);
+    const z = std.mem.span(text);
+    if (z.len > buf.len) return "";
+    @memcpy(buf[0..z.len], z);
+    return buf[0..z.len];
 }
 
 /// Surface `close-request` handler: auto-close the pane when its child process
@@ -2212,16 +2247,22 @@ fn rebuildWorkspace(app_ctx: *AppContext, new_path: []const u8) void {
     // 2x2, if it has none/invalid. (app_ctx.workspace + app_ctx.current are still
     // the OLD values here, which is exactly what saveLayout keys on.)
     saveLayout(app_ctx);
+    saveHistory(app_ctx);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const saved = loadLayout(alloc, arena.allocator(), new_project.path);
 
     const scratch_path = app_ctx.config.scratchpadPathFor(alloc, new_project.path);
     defer if (scratch_path) |p| alloc.free(p);
+    var history_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const history_dir = screen_history.dirFromEnv(&history_buf, new_project.path);
+    if (history_dir) |d| tree.showHistoryFrom(d);
     var new_ws = Workspace.init(alloc, app_ctx.git_cmd, app_ctx.agent_cmd, new_project.path, saved, .{
         .path = scratch_path,
         .autosave = app_ctx.config.scratchpad_autosave,
     });
+    tree.clearHistory();
+    if (history_dir) |d| screen_history.clear(d);
     new_ws.window = app_ctx.window.as(gtk.Window); // for live-focus sync on ops
     new_ws.connectCloseRequests(onSurfaceCloseRequest, app_ctx);
 
