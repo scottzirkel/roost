@@ -652,9 +652,9 @@ finished or failed with an escape code. Roost can't see it yet. Ghostty
 `program_status` as unimplemented, and nothing stores it. Only
 libghostty-vt's own terminal (`stream_terminal.zig`) hands it to a callback.
 The only in-process tap is Ghostty's inspector, which slows output to a byte
-at a time. So reading it waits for the session server on the
-[roadmap](../ROADMAP.md), which would be built on libghostty-vt, or for
-Ghostty to pass it to apps. Recheck when bumping Ghostty.
+at a time. So reading it waits for the planned
+[session server](session-server.md), which would be built on
+libghostty-vt, or for Ghostty to pass it to apps. Recheck when bumping Ghostty.
 
 ## Wired actions
 

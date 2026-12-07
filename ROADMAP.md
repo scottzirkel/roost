@@ -12,16 +12,21 @@ the agent's conversation and services come back. Rex keeps every session in a
 server process, so nothing is lost and a reopened window picks up where it
 left off.
 
-- [ ] Design spike: a small Roost session server per machine that owns each
-      pane's process and keeps its screen with libghostty-vt (Ghostty's
-      terminal core, now released as its own library). The window attaches
-      to it. It's the biggest change on this list: everything a program
-      sends (mouse, graphics, titles, shell integration) has to pass through
-      untouched. Decide before building the Mac shell, because the Mac app
-      would become a client of that server. It doesn't affect the rule that
-      the Linux and Mac installs don't sync: each machine has its own server.
-      Keep it local for now: Moe already reaches agents from a phone or
-      another computer.
+The design is in [docs/session-server.md](docs/session-server.md): a small
+server per window owns each pane's process and keeps a copy of its screen
+with libghostty-vt (Ghostty's terminal core as a library). The window's
+terminal runs `roost attach`, which relays bytes untouched, so it needs no
+change to Ghostty, and a new window gets a snapshot of the screen. One
+server per window, not per machine, so a server crash stays inside one
+window. Decide before building the Mac shell, because the Mac app would
+become a client of that server. Keep it local: Moe already reaches agents
+from a phone or another computer.
+
+- [ ] Prototype, for Agent panes only, behind a setting that is off by
+      default. It's a go if the round-trip snapshot test passes, keystrokes
+      take under 1 ms longer, large output is no more than 20% slower, and
+      Claude keeps working through a reload and a killed window. Waiting on
+      the go-ahead.
 - [ ] Read the program status protocol (OSC 7501) in that server. A
       program reports idle, working, waiting, finished or failed with an
       escape code, so nothing has to read its screen. Ghostty's app drops
