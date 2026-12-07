@@ -1755,22 +1755,35 @@ pub const Tree = struct {
         _ = sib_obj.ref();
         defer sib_obj.unref();
 
-        // Unhang the parent paned from wherever it lived (container for the
-        // root slot, or the grandparent paned), then empty it. In that order,
-        // as `rehangLeaf` does: the window still points its focus at the
-        // pane until the next frame, and emptying the paned first leaves its
-        // parent unable to find that focus, so GTK warns. Our ref finalizes
-        // the paned, now childless and unparented.
         const paned = removed.parent.split.view.paned;
-        const paned_obj = paned.as(gobject.Object);
-        _ = paned_obj.ref();
-        self.hideSlot(removed.slot);
-        paned.setStartChild(null);
-        paned.setEndChild(null);
-        paned_obj.unref();
+        switch (then) {
+            // Closing keeps the order it has always had: empty the paned, tear
+            // the pane down, then remove the paned from wherever it lived
+            // (container for the root slot, or the grandparent paned). This
+            // is where the NVIDIA close crash happens (development.md), so
+            // don't reorder it without a way to test there.
+            .destroy => {
+                paned.setStartChild(null);
+                paned.setEndChild(null);
+                self.destroyLeaf(leaf);
+                self.hideSlot(removed.slot);
+            },
+            // Floating unhangs the paned first, then empties it, as
+            // `rehangLeaf` does: the window still points its focus at the
+            // pane until the next frame, and emptying the paned first leaves
+            // its parent unable to find that focus, so GTK warns. Our ref
+            // keeps the paned alive across the unhang.
+            .keep => {
+                const paned_obj = paned.as(gobject.Object);
+                _ = paned_obj.ref();
+                defer paned_obj.unref();
+                self.hideSlot(removed.slot);
+                paned.setStartChild(null);
+                paned.setEndChild(null);
+            },
+        }
+        // The paned, now childless and unparented, is finalized by GTK.
         self.alloc.destroy(removed.parent);
-
-        if (then == .destroy) self.destroyLeaf(leaf);
 
         // Show the sibling in the slot the parent used to hold.
         self.showInSlot(removed.slot, removed.sibling);
