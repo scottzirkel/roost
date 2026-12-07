@@ -936,6 +936,133 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             split.split.orientation = split.split.orientation.flipped();
         }
 
+        // --- Moving a pane ----------------------------------------------
+
+        /// What moving the focused pane does (see `planMove`).
+        pub const Move = union(enum) {
+            /// Nothing: it's the only pane, or it already runs along that
+            /// whole edge.
+            none,
+            /// Trade places with this pane, its sibling in the same split.
+            swap: *Node,
+            /// Take the pane out and hang it in a new split (`rehang`).
+            rehang: Rehang,
+        };
+
+        /// Where `rehang` puts a pane.
+        pub const Rehang = struct {
+            /// The pane it goes beside, or null for the whole layout, which
+            /// puts it along an edge of the window.
+            beside: ?*Node,
+            orientation: Orientation,
+            /// Whether the moved pane takes the start side (left or top).
+            first: bool,
+            /// The moved pane's share of the new split.
+            share: f64,
+        };
+
+        /// What moving the focused pane toward `dir` does, like Hyprland's
+        /// movewindow. Unlike a swap, the layout changes shape around it.
+        ///
+        /// - Into the pane that way (`inDirection`): that pane splits along
+        ///   its longer side. Along the move, the moved pane takes the near
+        ///   half; across it, the half on its own side. So the bottom-right
+        ///   pane moved left into a full-height pane lands below it.
+        /// - Into its own sibling, it just trades places with it.
+        /// - With no pane beside it that way, it runs along that whole edge of
+        ///   the window, up to half of it.
+        ///
+        /// `aspect` is the window's width over its height, so the longer side
+        /// is the one on screen.
+        pub fn planMove(self: *const Self, dir: Direction, ratio: RatioFn, aspect: f64) Move {
+            const from = self.focused;
+            if (from.* != .leaf) return .none;
+            const parent = self.parentOf(from) orelse return .none;
+            const f = self.rectOf(from, ratio) orelse return .none;
+            const eps = 1e-6;
+
+            // A pane that way, and beside this one rather than only diagonal
+            // to it: a pane overlapping it on the other axis.
+            if (self.inDirection(dir, ratio)) |to| {
+                const r = self.rectOf(to, ratio).?;
+                const beside = switch (dir.axis()) {
+                    .horizontal => overlapLen(f.y, f.y + f.h, r.y, r.y + r.h),
+                    .vertical => overlapLen(f.x, f.x + f.w, r.x, r.x + r.w),
+                };
+                if (beside > eps) {
+                    if (parent.split.start == to or parent.split.end == to) return .{ .swap = to };
+                    const o: Orientation = if (r.w * aspect > r.h) .horizontal else .vertical;
+                    const first = if (o == dir.axis())
+                        dir.towardEnd()
+                    else if (o == .horizontal)
+                        f.cx() < r.cx() - eps
+                    else
+                        f.cy() < r.cy() - eps;
+                    return .{ .rehang = .{ .beside = to, .orientation = o, .first = first, .share = 0.5 } };
+                }
+            }
+
+            // Nothing beside it that way: run along that edge, unless it
+            // already does.
+            const spans = switch (dir.axis()) {
+                .horizontal => f.h >= 1 - eps,
+                .vertical => f.w >= 1 - eps,
+            };
+            const at_edge = switch (dir) {
+                .left => f.x <= eps,
+                .right => f.x + f.w >= 1 - eps,
+                .up => f.y <= eps,
+                .down => f.y + f.h >= 1 - eps,
+            };
+            if (spans and at_edge) return .none;
+            const extent = if (dir.axis() == .horizontal) f.w else f.h;
+            return .{ .rehang = .{
+                .beside = null,
+                .orientation = dir.axis(),
+                .first = !dir.towardEnd(),
+                .share = std.math.clamp(extent, 0.2, 0.5),
+            } };
+        }
+
+        /// What `rehang` changed, for the platform to show.
+        pub const Rehung = struct {
+            /// The pane's old split, reused: it now holds the pane and
+            /// `target`, and hangs in `slot`, where `target` was.
+            split: *Node,
+            target: *Node,
+            slot: Slot,
+            /// The pane's old sibling, which now hangs in `collapsed`, where
+            /// the old split was.
+            sibling: *Node,
+            collapsed: Slot,
+        };
+
+        /// Do a `Rehang` planned for `leaf`, which isn't the root: take it
+        /// out, so its sibling takes its split's place, then hang that split
+        /// where the target was, holding the target and `leaf`. Reusing the
+        /// split means nothing is made or freed. Focus stays on `leaf` if it
+        /// had it.
+        pub fn rehang(self: *Self, leaf: *Node, plan: Rehang) Rehung {
+            const had_focus = self.focused == leaf;
+            const removed = self.removeLeaf(leaf).?;
+            const target = plan.beside orelse self.root;
+            const slot = self.slotOf(target);
+            const s = &removed.parent.split;
+            s.orientation = plan.orientation;
+            s.ratio = if (plan.first) plan.share else 1 - plan.share;
+            s.start = if (plan.first) leaf else target;
+            s.end = if (plan.first) target else leaf;
+            self.place(slot, removed.parent);
+            if (had_focus) self.focused = leaf;
+            return .{
+                .split = removed.parent,
+                .target = target,
+                .slot = slot,
+                .sibling = removed.sibling,
+                .collapsed = removed.slot,
+            };
+        }
+
         // --- Saving -----------------------------------------------------
 
         /// Write the tree as layout JSON, with each split's share as `ratio`
@@ -1158,6 +1285,130 @@ test "swapping panes, as siblings and across columns" {
     t.swap(agent, scratch);
     try testing.expectEqualSlices(Role, &.{ .shell, .scratchpad, .git, .agent }, roles(&t, &buf));
     try testing.expectEqual(Role.agent, t.leafAt(3).?.leaf.role);
+}
+
+/// Plan a move of the focused pane in a 16:9 window and do it, as the
+/// platform would.
+fn moveFocusedPane(t: *T, dir: Direction) T.Move {
+    const plan = t.planMove(dir, T.storedRatio, 16.0 / 9.0);
+    switch (plan) {
+        .none => {},
+        .swap => |to| t.swap(t.focused, to),
+        .rehang => |r| _ = t.rehang(t.focused, r),
+    }
+    return plan;
+}
+
+test "moving a pane into its neighbor splits the neighbor, then swaps within it" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    var t = try defaultTree(&f);
+    defer freeTree(testing.allocator, t.root);
+    var buf: [8]Role = undefined;
+
+    // The Scratchpad (bottom right) moves left into Shell. A quarter of a
+    // 16:9 window is wider than tall, so Shell splits side by side, and the
+    // Scratchpad takes its right half, the one nearer where it came from.
+    // Git fills the right column.
+    const scratch = t.firstOfRole(.scratchpad).?;
+    const shell = t.firstOfRole(.shell).?;
+    const git = t.firstOfRole(.git).?;
+    t.focused = scratch;
+    const plan = moveFocusedPane(&t, .left);
+    try testing.expect(plan == .rehang);
+    try testing.expectEqualSlices(Role, &.{ .agent, .shell, .scratchpad, .git }, roles(&t, &buf));
+    try testing.expectEqual(git, t.root.split.end);
+    const pair = t.parentOf(scratch).?;
+    try testing.expectEqual(Orientation.horizontal, pair.split.orientation);
+    try testing.expectEqual(shell, pair.split.start);
+    try testing.expectEqual(scratch, t.focused);
+
+    // Left again: Shell is now its sibling, so they trade places.
+    try testing.expect(moveFocusedPane(&t, .left) == .swap);
+    try testing.expectEqualSlices(Role, &.{ .agent, .scratchpad, .shell, .git }, roles(&t, &buf));
+    try testing.expectEqual(scratch, t.focused);
+}
+
+test "moving a pane across a tall pane puts it on its own side" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    // Agent fills the left half: taller than wide in a 16:9 window. Git is
+    // above Shell on the right.
+    const agent = try f.leaf(.agent, .{});
+    const git = try f.leaf(.git, .{});
+    const shell = try f.leaf(.shell, .{});
+    var t = T.init(try f.split(.horizontal, agent, try f.split(.vertical, git, shell, 0.5), 0.5));
+    defer freeTree(testing.allocator, t.root);
+    var buf: [8]Role = undefined;
+
+    // Git, the top one, would land above Agent.
+    t.focused = git;
+    const up = t.planMove(.left, T.storedRatio, 16.0 / 9.0).rehang;
+    try testing.expectEqual(agent, up.beside.?);
+    try testing.expectEqual(Orientation.vertical, up.orientation);
+    try testing.expect(up.first);
+
+    // Shell, the bottom one, lands below it, and Git fills the right half.
+    t.focused = shell;
+    const plan = t.planMove(.left, T.storedRatio, 16.0 / 9.0).rehang;
+    try testing.expect(!plan.first);
+    const done = t.rehang(shell, plan);
+    try testing.expectEqualSlices(Role, &.{ .agent, .shell, .git }, roles(&t, &buf));
+    try testing.expectEqual(git, t.root.split.end);
+    try testing.expectEqual(git, done.sibling);
+    try testing.expect(done.collapsed == .end);
+    try testing.expectEqual(agent, done.target);
+    try testing.expectEqual(Orientation.vertical, done.split.split.orientation);
+    try testing.expectEqual(t.root.split.start, done.split);
+    try testing.expectEqual(shell, t.focused);
+}
+
+test "moving a pane with nothing beside it runs it along that edge" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    var t = try defaultTree(&f);
+    defer freeTree(testing.allocator, t.root);
+    var buf: [8]Role = undefined;
+
+    // The Scratchpad moves down: nothing is below it, so it becomes a
+    // full-width row along the bottom, keeping its half of the height.
+    const scratch = t.firstOfRole(.scratchpad).?;
+    t.focused = scratch;
+    const plan = moveFocusedPane(&t, .down).rehang;
+    try testing.expect(plan.beside == null);
+    try testing.expectEqual(Orientation.vertical, t.root.split.orientation);
+    try testing.expectEqual(scratch, t.root.split.end);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), t.root.split.ratio, 1e-9);
+    try testing.expectEqualSlices(Role, &.{ .agent, .shell, .git, .scratchpad }, roles(&t, &buf));
+
+    // It already runs along the bottom, so down again does nothing.
+    try testing.expect(moveFocusedPane(&t, .down) == .none);
+
+    // Git is up and to the right of it, but not beside it: right makes it a
+    // full-height column on the right instead, no wider than half.
+    const right = moveFocusedPane(&t, .right).rehang;
+    try testing.expect(right.beside == null);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), right.share, 1e-9);
+    try testing.expectEqual(Orientation.horizontal, t.root.split.orientation);
+    try testing.expectEqual(scratch, t.root.split.end);
+    try testing.expectEqual(@as(usize, 4), t.leafCount());
+}
+
+test "moving the only pane, or two panes, needs no new split" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    const agent = try f.leaf(.agent, .{});
+    var t = T.init(agent);
+    try testing.expect(t.planMove(.left, T.storedRatio, 1.0) == .none);
+
+    // Agent beside Git: Git moved up goes above Agent, at half height.
+    const git = try f.leaf(.git, .{});
+    t.root = try f.split(.horizontal, agent, git, 0.5);
+    defer freeTree(testing.allocator, t.root);
+    t.focused = git;
+    try testing.expect(moveFocusedPane(&t, .left) == .swap);
+    try testing.expectEqual(git, t.root.split.start);
+    const plan = moveFocusedPane(&t, .up).rehang;
+    try testing.expect(plan.first);
+    try testing.expectEqual(Orientation.vertical, t.root.split.orientation);
+    try testing.expectEqual(git, t.root.split.start);
+    try testing.expectEqual(agent, t.root.split.end);
 }
 
 test "a split put in a pane's slot wraps it" {

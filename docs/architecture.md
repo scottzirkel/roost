@@ -167,6 +167,16 @@ What each pane runs is plain data too: the Agent pane's resume command
 - **Spatial focus.** Directional focus and swap lay the tree out as rectangles
   from each split's live ratio, then pick the pane with the most overlap in
   that direction. Swapping keeps each pane's size.
+- **Moving a pane changes the layout's shape.** Swap never does: it only trades
+  two panes' places. Move (`planMove` and `rehang` in `core/pane_tree.zig`)
+  takes the pane out, so its sibling fills its space, and splits the pane
+  beside it that way along that pane's longer side, as Hyprland's movewindow
+  does. Along the move, the moved pane takes the near half; across it, the
+  half on its own side. Into its own sibling it trades places, so pressing the
+  key again keeps it going. With no pane beside it (a pane only diagonal to it
+  doesn't count), it runs along that whole edge of the window, at up to half
+  of it. `rehang` reuses the pane's old split node, so a move allocates
+  nothing; the GTK side gives it a new paned for its new direction.
 - **A second agent gets its own worktree.** Adding an Agent pane while an
   agent runs in the folder the new pane would start in (the focused pane's),
   in a git repository, opens a dialog first (`offerSecondAgentWorktree` in app.zig): **Worktree

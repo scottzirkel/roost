@@ -410,7 +410,8 @@ Any other bar can run `roost status --all --watch` and read its JSON lines.
 | `Alt+1` … `Alt+9` | Focus pane by index |
 | `Ctrl+Alt+←/→/↑/↓` | Focus pane by direction (`hjkl` aliases too) |
 | `Ctrl+Shift+←/→/↑/↓` | Resize the focused pane |
-| `Ctrl+Shift+Alt+←/→/↑/↓` | Swap the focused pane with its neighbor |
+| `Alt+Shift+←/→/↑/↓` | Move the focused pane into the pane that way, which splits to make room. With nothing beside it that way, it runs along that whole edge of the window (`HJKL` too) |
+| `Ctrl+Shift+Alt+←/→/↑/↓` | Swap the focused pane with its neighbor, keeping the layout's shape (`HJKL` too) |
 | `Ctrl+Shift+R` / `D` | Split the focused pane right / down |
 | `Ctrl+Shift+T` | Flip the focused pane between beside and below its neighbor |
 | `Ctrl+Shift+Alt+R` / `D` | Split the focused pane's whole column / row |

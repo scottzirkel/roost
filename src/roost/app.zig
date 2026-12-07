@@ -1461,6 +1461,9 @@ fn onSurfaceCloseRequest(surface: *Surface, data: ?*anyopaque) callconv(.c) void
 //     Ctrl+Alt+Left/Right/Up/Down   directional focus (spatial, Hyprland-style)
 //     Ctrl+Shift+Alt+Left/Right/Up/Down  swap focused pane with that neighbor
 //                               (focus follows the moved pane)
+//     Alt+Shift+Left/Right/Up/Down  move focused pane that way: into the pane
+//                               there, splitting it, or along that edge of the
+//                               window (the layout changes shape around it)
 //     Ctrl+Shift+Left/Right/Up/Down  resize focused pane by nudging the nearest
 //                               same-orientation divider IN the arrow direction
 //                               (Up grows a bottom pane / shrinks a top one);
@@ -1550,6 +1553,11 @@ fn setupShortcuts(
     addAction(map, "swap-right", onSwapRight, app_ctx);
     addAction(map, "swap-up", onSwapUp, app_ctx);
     addAction(map, "swap-down", onSwapDown, app_ctx);
+    // Move the focused pane, changing the layout's shape: Alt+Shift+Arrow.
+    addAction(map, "move-left", onMoveLeft, app_ctx);
+    addAction(map, "move-right", onMoveRight, app_ctx);
+    addAction(map, "move-up", onMoveUp, app_ctx);
+    addAction(map, "move-down", onMoveDown, app_ctx);
 
     // Resize the focused pane: Ctrl+Shift+Arrow (mini-Hyprland keymap).
     addAction(map, "resize-left", onResizeLeft, app_ctx);
@@ -1658,6 +1666,10 @@ fn setupShortcuts(
     setAccel2(gtk_app, "win.swap-right", "<Ctrl><Shift><Alt>Right", "<Ctrl><Shift><Alt>L");
     setAccel2(gtk_app, "win.swap-up", "<Ctrl><Shift><Alt>Up", "<Ctrl><Shift><Alt>K");
     setAccel2(gtk_app, "win.swap-down", "<Ctrl><Shift><Alt>Down", "<Ctrl><Shift><Alt>J");
+    setAccel2(gtk_app, "win.move-left", "<Alt><Shift>Left", "<Alt><Shift>H");
+    setAccel2(gtk_app, "win.move-right", "<Alt><Shift>Right", "<Alt><Shift>L");
+    setAccel2(gtk_app, "win.move-up", "<Alt><Shift>Up", "<Alt><Shift>K");
+    setAccel2(gtk_app, "win.move-down", "<Alt><Shift>Down", "<Alt><Shift>J");
     setAccel2(gtk_app, "win.resize-left", "<Ctrl><Shift>Left", "<Ctrl><Shift>H");
     setAccel2(gtk_app, "win.resize-right", "<Ctrl><Shift>Right", "<Ctrl><Shift>L");
     setAccel2(gtk_app, "win.resize-up", "<Ctrl><Shift>Up", "<Ctrl><Shift>K");
@@ -1770,6 +1782,28 @@ fn onSwapUp(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c
 }
 fn onSwapDown(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
     a.workspace.swapPane(.down);
+    saveLayout(a);
+}
+
+// Move the focused pane in a direction, changing the layout's shape
+// (Alt+Shift+Arrow).
+fn onMoveLeft(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    a.workspace.movePane(.left);
+    saveLayout(a);
+}
+
+fn onMoveRight(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    a.workspace.movePane(.right);
+    saveLayout(a);
+}
+
+fn onMoveUp(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    a.workspace.movePane(.up);
+    saveLayout(a);
+}
+
+fn onMoveDown(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    a.workspace.movePane(.down);
     saveLayout(a);
 }
 
@@ -2521,6 +2555,7 @@ const help_rows = [_]HelpRow{
     .{ .keys = "Alt+1 … Alt+9", .text = "Focus pane N by position" },
     .{ .keys = "Ctrl+Alt+←↓↑→  ·  hjkl", .text = "Focus pane in a direction" },
     .{ .text = "Move & resize" },
+    .{ .keys = "Alt+Shift+←↓↑→  ·  HJKL", .text = "Move pane into the pane or edge that way" },
     .{ .keys = "Ctrl+Shift+Alt+←↓↑→  ·  HJKL", .text = "Swap pane with that neighbor" },
     .{ .keys = "Ctrl+Shift+←↓↑→  ·  HJKL", .text = "Resize focused pane (push divider)" },
     .{ .text = "Split & arrange" },

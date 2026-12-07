@@ -536,12 +536,9 @@ pub const Tree = struct {
         ratio: f64,
     ) Allocator.Error!*Node {
         const node = try self.alloc.create(Node);
-        const paned = gtk.Paned.new(gtkOrientation(orientation));
+        const paned = newPaned(orientation);
         paned.setStartChild(widgetOf(start));
         paned.setEndChild(widgetOf(end));
-        paned.setResizeStartChild(1);
-        paned.setResizeEndChild(1);
-        paned.setWideHandle(1);
         node.* = .{ .split = .{
             .orientation = orientation,
             .ratio = ratio,
@@ -707,13 +704,76 @@ pub const Tree = struct {
 
     /// Swap the focused pane with the pane in `dir` (the same one `moveFocus`
     /// would land on), then keep focus on the moved pane so it travels with you
-    /// — exactly like Hyprland's "move window". No-op at an edge.
+    /// — like Hyprland's swapwindow. No-op at an edge.
     pub fn swapFocused(self: *Tree, dir: Direction) void {
         const from = self.panes.focused;
         if (from.* != .leaf) return;
         const target = self.panes.inDirection(dir, liveRatio) orelse return;
         self.swapNodes(from, target);
         self.focusNode(from);
+    }
+
+    /// Move the focused pane toward `dir`, like Hyprland's movewindow: into
+    /// the pane that way, splitting it, or along that edge of the window when
+    /// nothing is beside it (`Panes.planMove`). Into its own sibling it trades
+    /// places, as `swapFocused` does. Focus stays on the moved pane.
+    pub fn moveFocused(self: *Tree, dir: Direction) void {
+        const from = self.panes.focused;
+        if (from.* != .leaf) return;
+        const w = self.root_widget;
+        const width = w.getWidth();
+        const height = w.getHeight();
+        const aspect: f64 = if (width > 0 and height > 0)
+            @as(f64, @floatFromInt(width)) / @as(f64, @floatFromInt(height))
+        else
+            16.0 / 9.0;
+        switch (self.panes.planMove(dir, liveRatio, aspect)) {
+            .none => return,
+            .swap => |to| self.swapNodes(from, to),
+            .rehang => |plan| self.rehangLeaf(from, plan),
+        }
+        self.focusNode(from);
+    }
+
+    /// Do `Panes.rehang` and show it. The pane's old split is reused in the
+    /// model, but gets a new paned, so its divider starts fresh at the new
+    /// share instead of the old split's.
+    fn rehangLeaf(self: *Tree, leaf: *Node, plan: Panes.Rehang) void {
+        const moved = self.panes.rehang(leaf, plan);
+        const split = &moved.split.split;
+
+        // Hold a ref on each widget that comes off its parent below, so none
+        // is finalized before it's shown again.
+        const keep = [_]*gobject.Object{
+            widgetOf(leaf).as(gobject.Object),
+            widgetOf(moved.sibling).as(gobject.Object),
+            widgetOf(moved.target).as(gobject.Object),
+        };
+        for (keep) |o| _ = o.ref();
+        defer for (keep) |o| o.unref();
+
+        // Take the pane out: unhang its old paned, then empty it, and show
+        // the sibling where the paned hung. In that order, because the
+        // window still points its focus at the moved pane until the next
+        // frame: emptying the paned first would leave its parent unable to
+        // find that focus, and GTK warns. Our ref finalizes the paned.
+        const old = split.view.paned;
+        const old_obj = old.as(gobject.Object);
+        _ = old_obj.ref();
+        self.hideSlot(moved.collapsed);
+        old.setStartChild(null);
+        old.setEndChild(null);
+        old_obj.unref();
+        self.showInSlot(moved.collapsed, moved.sibling);
+
+        // Hang the split, with its new paned, where the target was.
+        const paned = newPaned(split.orientation);
+        split.view = .{ .paned = paned };
+        self.hideSlot(moved.slot);
+        paned.setStartChild(widgetOf(split.start));
+        paned.setEndChild(widgetOf(split.end));
+        applyRatioOnAllocate(paned, split.ratio);
+        self.showInSlot(moved.slot, moved.split);
     }
 
     /// The leaf whose header box is or contains `fw`. A pane's terminal or
@@ -1777,22 +1837,26 @@ pub const Tree = struct {
 
 /// A split's live start-child proportion for geometry (which pane lies in a
 /// direction), read from its GtkPaned divider so manual drags are honored.
-/// Falls back to 0.5 before the paned is allocated (divider unset / zero
-/// extent), which still yields correct grid geometry.
+/// Falls back to the share the split was made with before the paned is
+/// allocated (divider unset / zero extent), such as right after a move.
 fn liveRatio(split: *const Split) f64 {
     const paned = split.view.paned;
     const w = paned.as(gtk.Widget);
     const extent: c_int = if (split.orientation == .horizontal) w.getWidth() else w.getHeight();
-    if (extent <= 0) return 0.5;
+    if (extent <= 0) return split.ratio;
     const pos = paned.getPosition();
-    if (pos <= 0) return 0.5;
+    if (pos <= 0) return split.ratio;
     const r = @as(f64, @floatFromInt(pos)) / @as(f64, @floatFromInt(extent));
     return std.math.clamp(r, 0.05, 0.95);
 }
 
-/// A split's proportion for saving: see `currentRatio`.
+/// A split's proportion for saving: see `currentRatio`. Until GTK first
+/// places the divider, it's the share the split was made with: an action
+/// saves the layout right after making a split, before GTK sizes it.
 fn savedRatio(split: *const Split) f64 {
-    return currentRatio(split.view.paned);
+    const paned = split.view.paned;
+    if (panedIntProp(paned, "position-set") == 0) return split.ratio;
+    return currentRatio(paned);
 }
 
 /// Read a gtk.Paned's current divider proportion (position / max-position),
@@ -1992,6 +2056,15 @@ fn labeledBox(role: Role, content: *gtk.Widget) struct { box: *gtk.Box, label: *
     box.append(label.as(gtk.Widget));
     box.append(content);
     return .{ .box = box, .label = label };
+}
+
+/// An empty paned for a split, with both sides resizable and a wide handle.
+fn newPaned(orientation: Orientation) *gtk.Paned {
+    const paned = gtk.Paned.new(gtkOrientation(orientation));
+    paned.setResizeStartChild(1);
+    paned.setResizeEndChild(1);
+    paned.setWideHandle(1);
+    return paned;
 }
 
 /// Arrange for `paned` to set its divider to `ratio` of its extent as soon as

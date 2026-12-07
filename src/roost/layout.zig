@@ -115,11 +115,18 @@ pub const Workspace = struct {
         self.t.moveFocus(dir);
     }
 
-    /// Swap the focused pane with the pane in `dir` (Hyprland "move window").
+    /// Swap the focused pane with the pane in `dir` (Hyprland's swapwindow).
     /// Sync live focus first so it operates on the pane the user is actually in.
     pub fn swapPane(self: *Workspace, dir: Direction) void {
         if (self.window) |w| self.t.syncFocusFromWindow(w);
         self.t.swapFocused(dir);
+    }
+
+    /// Move the focused pane toward `dir`, changing the layout's shape around
+    /// it (Hyprland's movewindow; see `Tree.moveFocused`).
+    pub fn movePane(self: *Workspace, dir: Direction) void {
+        if (self.window) |w| self.t.syncFocusFromWindow(w);
+        self.t.moveFocused(dir);
     }
 
     /// Whether closing the focused pane right now would kill a running agent.
