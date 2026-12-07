@@ -129,6 +129,13 @@ pub const Workspace = struct {
         self.t.moveFocused(dir);
     }
 
+    /// The focused pane's role. Syncs live focus first, like
+    /// `focusedIsLiveAgent`.
+    pub fn focusedRole(self: *Workspace) Role {
+        if (self.window) |w| self.t.syncFocusFromWindow(w);
+        return self.t.panes.focused.leaf.role;
+    }
+
     /// Whether closing the focused pane right now would kill a running agent.
     /// Syncs live focus first (the user may have clicked into another pane).
     pub fn focusedIsLiveAgent(self: *Workspace) bool {
@@ -236,11 +243,18 @@ pub const Workspace = struct {
         self.t.toggleSplit();
     }
 
-    /// Close the focused leaf, collapsing its sibling up. Returns true if that
-    /// was the LAST pane (the caller should quit the app).
-    pub fn closeFocused(self: *Workspace) bool {
+    /// The focused pane's id, for `closePane`. Syncs live focus first.
+    pub fn focusedPaneId(self: *Workspace) u32 {
         if (self.window) |w| self.t.syncFocusFromWindow(w);
-        return self.t.closeFocused() == .closed_last;
+        return self.t.focusedId();
+    }
+
+    /// Close the pane with id `id`, collapsing its sibling up. Returns true if
+    /// that was the LAST pane (the caller should quit the app), or null if
+    /// it's already gone.
+    pub fn closePane(self: *Workspace, id: u32) ?bool {
+        const result = self.t.closeById(id) orelse return null;
+        return result == .closed_last;
     }
 
     /// Phase 3a "Send to Agent": send the focused scratchpad's text (selection

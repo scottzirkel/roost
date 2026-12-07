@@ -416,7 +416,7 @@ Any other bar can run `roost status --all --watch` and read its JSON lines.
 | `Ctrl+Shift+T` | Flip the focused pane between beside and below its neighbor |
 | `Ctrl+Shift+Alt+R` / `D` | Split the focused pane's whole column / row |
 | `Ctrl+Shift+A` / `S` / `G` / `E` / `N` / `X` | Add an Agent / Shell / Git / Editor / Scratchpad / Files pane, beside a wide pane or below a tall one. With an agent already running here, Agent asks first: **Worktree Here** (Enter), **New Window**, or **Same Folder** (Esc) |
-| `Ctrl+W` | Close the focused pane |
+| `Ctrl+W` | Close the focused pane, after asking: `Alt+C` closes it, `Enter` or `Esc` keeps it |
 | `Ctrl+Alt+R` | Reset to the default 2×2 layout |
 | `Ctrl+Shift+P` | Run a wired action |
 | `Ctrl+Shift+M` | Toggle focus-follows-mouse |

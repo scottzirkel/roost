@@ -124,6 +124,9 @@ const AppContext = struct {
     /// close, which then proceeds. Also set when closing the last pane (the user
     /// already acted on it), so Ctrl+W doesn't double-prompt.
     quit_confirmed: bool = false,
+    /// The pane the close prompt asked about, so confirming closes that pane
+    /// even if focus moved meanwhile (focus follows the mouse).
+    close_pane_id: ?u32 = null,
     /// The currently-open Settings dialog (set in `presentSettings`, cleared on
     /// its `closed` signal). Held so in-dialog row handlers can post a toast back
     /// to it. null whenever Settings is closed.
@@ -1481,8 +1484,8 @@ fn onSurfaceCloseRequest(surface: *Surface, data: ?*anyopaque) callconv(.c) void
 //                               unit, new pane to the Right (independent divider)
 //     Ctrl+Shift+Alt+D          same, vertically (new full-width row Down)
 //     Ctrl+W                    close focused pane (sibling collapses up); if
-//                               it was the last pane, quit cleanly. Confirms
-//                               first if the focused pane is a running agent.
+//                               it was the last pane, quit cleanly. Always
+//                               asks first: Alt+C closes, Enter or Esc keeps.
 //
 //   Add a pane by role (each adds a new pane below the focused one):
 //     Ctrl+Shift+A              add Agent
@@ -1519,7 +1522,8 @@ fn onSurfaceCloseRequest(surface: *Surface, data: ?*anyopaque) callconv(.c) void
 //
 // Collision notes: Ctrl+Shift+{R,D,A,S,G,E,N,W,B} and Ctrl+Alt+arrows avoid the
 // common shell/vim/lazygit single-key and Ctrl-only bindings. Ctrl+W is the
-// conventional "close pane" and is intercepted by us before the terminal.
+// conventional "close pane" and is intercepted by us before the terminal, so
+// it no longer deletes a word in a shell; closing asks first for that reason.
 
 /// Register all window-level shortcuts. Mechanism (unchanged): one
 /// `gio.SimpleAction` per command on the window's `win` group, each bound to an
@@ -1846,30 +1850,37 @@ fn onSplitGroupV(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callco
     saveLayout(a);
 }
 fn onClosePane(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
-    // Don't silently end a running agent: confirm first, then close. The
-    // focused pane is captured by `Tree.focused` (synced inside the check), and
-    // closing later acts on that same pane, so the dialog stealing focus is fine.
-    if (a.workspace.focusedIsLiveAgent()) {
-        confirmDestructive(
-            a,
-            "Close this agent pane?",
-            "An agent is still running here. Closing the pane ends it.",
-            "Close pane",
-            doClosePane,
-            false,
-        );
-        return;
-    }
-    doClosePane(a);
+    // Every close asks first, so a stray Ctrl+W, which deletes a word in a
+    // shell, never ends a pane. Enter and Esc keep it, and Alt+C closes it.
+    // The pane it asks about is kept by id, so confirming closes that pane
+    // even if focus moved to another one while the dialog was open.
+    const role = a.workspace.focusedRole();
+    a.close_pane_id = a.workspace.focusedPaneId();
+    const agent: []const u8 = if (a.workspace.focusedIsLiveAgent())
+        "An agent is still running here, and closing the pane ends it. "
+    else
+        "";
+    const last: []const u8 = if (a.workspace.paneCount() == 1)
+        "It's the last pane, so the window closes too. "
+    else
+        "";
+    var head_buf: [64]u8 = undefined;
+    const heading = std.fmt.bufPrintZ(&head_buf, "Close the {s} pane?", .{role.title()}) catch "Close this pane?";
+    var body_buf: [256]u8 = undefined;
+    const body = std.fmt.bufPrintZ(&body_buf, "{s}{s}Press Alt+C to close it, or Esc to keep it.", .{ agent, last }) catch "Press Alt+C to close it, or Esc to keep it.";
+    confirmDestructive(a, heading, body, "_Close pane", doClosePane, false);
 }
 
-/// Actually close the focused pane. Closing the last pane quits the app via the
+/// Close the pane the prompt asked about. Closing the last pane quits the app via the
 /// clean window-close path (which also saves the layout); otherwise save the
 /// collapsed layout.
 fn doClosePane(a: *AppContext) void {
-    if (a.workspace.closeFocused()) {
-        // The user explicitly closed the last pane (and already confirmed it if
-        // it was an agent), so don't make them re-answer the quit prompt.
+    const id = a.close_pane_id orelse return;
+    a.close_pane_id = null;
+    const last = a.workspace.closePane(id) orelse return;
+    if (last) {
+        // The user explicitly closed the last pane, and the close prompt
+        // already said the window closes too, so don't ask again to quit.
         a.quit_confirmed = true;
         a.window.as(gtk.Window).close();
     } else {
@@ -2563,7 +2574,7 @@ const help_rows = [_]HelpRow{
     .{ .keys = "Ctrl+Shift+T", .text = "Flip a pane between beside and below" },
     .{ .keys = "Ctrl+Shift+Alt+R  /  D", .text = "Split whole column / row as a unit" },
     .{ .keys = "Ctrl+Shift+A S G E N X", .text = "Add Agent / Shell / Git / Editor / Notes / Files" },
-    .{ .keys = "Ctrl+W", .text = "Close focused pane" },
+    .{ .keys = "Ctrl+W", .text = "Close focused pane (asks first: Alt+C closes)" },
     .{ .keys = "Ctrl+Alt+R", .text = "Reset layout to default 2×2" },
     .{ .text = "Project & worktree" },
     .{ .keys = "Ctrl+O", .text = "Open project / worktree chooser" },

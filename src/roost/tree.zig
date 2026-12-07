@@ -1620,25 +1620,33 @@ pub const Tree = struct {
         paned.setPosition(std.math.clamp(paned.getPosition() + delta, 0, max));
     }
 
-    /// Close the focused leaf. Its sibling collapses up to replace the parent
-    /// split. Returns `.closed_last` if this was the LAST pane (caller should
-    /// quit), else `.collapsed`. Focus moves to a neighboring leaf.
+    /// Close the pane with id `id`. Its sibling collapses up to replace the
+    /// parent split. Returns `.closed_last` if this was the LAST pane (caller
+    /// should quit), else `.collapsed`, or null if no pane has that id (it
+    /// closed some other way while the user was asked). Focus moves to a
+    /// neighboring leaf only if the pane had it.
     pub const CloseResult = enum { collapsed, closed_last };
 
-    pub fn closeFocused(self: *Tree) CloseResult {
-        return self.closeNode(self.panes.focused);
+    pub fn closeById(self: *Tree, id: u32) ?CloseResult {
+        const node = self.panes.byId(id) orelse return null;
+        return self.closeNode(node);
+    }
+
+    /// The focused pane's id, which `closeById` takes.
+    pub fn focusedId(self: *Tree) u32 {
+        return self.panes.focused.leaf.id;
     }
 
     /// Close the leaf whose terminal surface is `surface` (its child exited, or
     /// the user clicked the "process exited" Close button). Returns null if the
-    /// surface isn't in this tree, else the same `CloseResult` as `closeFocused`.
+    /// surface isn't in this tree, else the same `CloseResult` as `closeById`.
     pub fn closeSurface(self: *Tree, surface: *Surface) ?CloseResult {
         const node = self.findLeafForSurface(surface) orelse return null;
         return self.closeNode(node);
     }
 
     /// Collapse `leaf` out of the tree: its sibling takes over the parent split's
-    /// slot. Shared by `closeFocused` and `closeSurface`.
+    /// slot. Shared by `closeById` and `closeSurface`.
     fn closeNode(self: *Tree, leaf: *Node) CloseResult {
         if (leaf.* != .leaf) return .collapsed;
         const parent = self.panes.parentOf(leaf) orelse {
