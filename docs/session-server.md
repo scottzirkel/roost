@@ -124,9 +124,19 @@ Never both, or the program reads two answers.
 
 - **The program exits:** the session ends, and the relay exits with its code.
 - **You close a pane:** the window tells the server to end that session.
-- **You quit the window:** its sessions end, as today.
+- **You quit the window:** its sessions keep running, and opening the
+  project again attaches to them (decided 2026-12-07).
 - **Reload or crash:** the relay dies with the window, which only detaches.
   The sessions keep running.
+- **Nobody reopens the project:** the sessions keep running until it's
+  reopened or the machine restarts, with no timer, since a timer would end
+  work silently. `roost status --all` and the bar count the windows waiting
+  to be reopened, the way they count closed windows today (decided
+  2026-12-07).
+- **The machine restarts:** every session ends, server included. No design
+  keeps a process alive through a restart. What comes back is the layout,
+  each agent's conversation (resume), and, if saved to disk, each pane's
+  screen history (see below).
 
 ## What the server gives Roost besides survival
 
@@ -210,9 +220,13 @@ when all of these hold:
 3. Server upgrades by passing ptys over the socket. Then the Mac app, as a
    client.
 
-## Open questions
+## Screen history after a restart
 
-- After a crash, if the project is never reopened, how long should its
-  sessions keep running? Until reopened, or end them after some hours?
-- Should quitting a window keep its sessions for the next open, instead of
-  ending them as today?
+A restart ends every process, so the server can't help there. What can come
+back is what each pane showed. On quit, save each pane's screen and
+scrollback to disk with the same formatter, keeping only the main screen's
+text and colors, not its modes, since a new program starts there. On open,
+the pane's command prints that file before it starts, the way macOS
+Terminal restores a window's text. This doesn't need the server: the window
+can read its own Ghostty terminals today. Once the server exists, it can
+save the files instead.
