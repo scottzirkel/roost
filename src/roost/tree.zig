@@ -246,8 +246,16 @@ pub const Tree = struct {
     /// the top) just swap the container's child, so we never reparent a
     /// widget directly off the GtkWindow (which has special child semantics).
     container: *gtk.Box,
-    /// The widget to set as the window's child: the stable container.
+    /// The widget to set as the window's child: an overlay whose main child
+    /// is `container`, with the pop-ups and their backdrop on top of it.
     root_widget: *gtk.Widget,
+    /// Holds the layout and, over it, the backdrop and every pop-up's box. A
+    /// hidden pop-up stays here, invisible, so its terminal isn't torn down
+    /// and set up again each time it shows.
+    overlay: *gtk.Overlay,
+    /// Dims the layout while a pop-up shows, and takes its clicks: a click
+    /// there hides the pop-up, and the pointer can't focus a pane under it.
+    backdrop: *gtk.Widget,
     /// The widget currently appended into `container` (the current root node's
     /// widget). Tracked so `setRootWidget` can `remove` it before appending
     /// the next.
@@ -333,6 +341,11 @@ pub const Tree = struct {
         const container = gtk.Box.new(.vertical, 0);
         container.as(gtk.Widget).setVexpand(1);
         container.as(gtk.Widget).setHexpand(1);
+        const overlay = gtk.Overlay.new();
+        overlay.setChild(container.as(gtk.Widget));
+        _ = gtk.Overlay.signals.get_child_position.connect(overlay, ?*anyopaque, onPopupPosition, null, .{});
+        const backdrop = newBackdrop();
+        overlay.addOverlay(backdrop);
         // Dupe the scratchpad path into owned storage: panes can be created after
         // init (add-scratchpad), so it must outlive this call.
         const owned_scratch: ?[]u8 = if (scratch.path) |p| (alloc.dupe(u8, p) catch null) else null;
@@ -340,7 +353,9 @@ pub const Tree = struct {
             .alloc = alloc,
             .panes = undefined,
             .container = container,
-            .root_widget = container.as(gtk.Widget),
+            .root_widget = overlay.as(gtk.Widget),
+            .overlay = overlay,
+            .backdrop = backdrop,
             .git_cmd = git_cmd,
             .agent_cmd = agent_cmd,
             .cwd = cwd,
@@ -569,6 +584,10 @@ pub const Tree = struct {
                 n.leaf.view.pane.terminal.connectCloseRequest(?*anyopaque, callback, data);
             }
         }
+        for (self.panes.popups.values) |p| {
+            const n = p orelse continue;
+            n.leaf.view.pane.terminal.connectCloseRequest(?*anyopaque, callback, data);
+        }
     }
 
     /// Free the whole tree's node allocations. Does NOT destroy widgets; the
@@ -580,6 +599,7 @@ pub const Tree = struct {
         // teardown so the handler ignores them all (we're freeing the tree).
         self.tearing_down = true;
         self.destroyNode(self.panes.root);
+        for (self.panes.popups.values) |p| if (p) |n| self.destroyNode(n);
         self.freeScratchPath();
         self.* = undefined;
     }
@@ -591,6 +611,10 @@ pub const Tree = struct {
         while (it.next()) |n| {
             const pane = &n.leaf.view.pane;
             if (pane.* == .terminal and pane.terminal.matchesSurface(surface)) return n;
+        }
+        for (self.panes.popups.values) |p| {
+            const n = p orelse continue;
+            if (n.leaf.view.pane.terminal.matchesSurface(surface)) return n;
         }
         return null;
     }
@@ -641,7 +665,11 @@ pub const Tree = struct {
 
     // --- Focus ------------------------------------------------------------
 
+    /// Focus `node`, a pane in the layout. A pop-up showing hides first:
+    /// anything that takes you to the layout puts the pop-up away.
     pub fn focusNode(self: *Tree, node: *Node) void {
+        std.debug.assert(!self.panes.isPopup(node));
+        self.hidePopupView();
         self.panes.focused = node;
         node.leaf.view.pane.focus();
     }
@@ -665,6 +693,10 @@ pub const Tree = struct {
     pub fn applyTitleVisibility(self: *Tree) void {
         var it = self.panes.leaves();
         while (it.next()) |n| n.leaf.view.label.as(gtk.Widget).setVisible(@intFromBool(show_pane_titles));
+        for (self.panes.popups.values) |p| {
+            const n = p orelse continue;
+            n.leaf.view.label.as(gtk.Widget).setVisible(@intFromBool(show_pane_titles));
+        }
     }
 
     /// Move focus one step in `dir` (see `Panes.inDirection`). No-op at an
@@ -828,7 +860,14 @@ pub const Tree = struct {
     /// reads better than a flicker to "nothing focused".
     pub fn updateHighlightFromWindow(self: *Tree, window: *gtk.Window) void {
         const fw = window.getFocus() orelse return;
-        if (self.leafHolding(fw)) |n| self.highlightLeaf(n);
+        const n = self.leafHolding(fw) orelse return;
+        self.highlightLeaf(n);
+        // Focus reached the layout some way other than `focusNode`: put the
+        // pop-up away, so you never type into a pane it covers.
+        if (self.panes.shown != null) {
+            self.panes.focused = n;
+            self.hidePopupView();
+        }
     }
 
     // --- Cross-pane: send scratchpad text to the agent -------------------
@@ -845,7 +884,7 @@ pub const Tree = struct {
     /// Callers should `syncFocusFromWindow` first so `focused` reflects the pane
     /// the user is really in.
     pub fn sendFocusedScratchpadToAgent(self: *Tree) void {
-        const leaf = self.panes.focused;
+        const leaf = self.panes.active();
         if (leaf.* != .leaf or leaf.leaf.view.pane != .scratchpad) {
             log.debug("send-to-agent: focused pane is not a scratchpad, ignoring", .{});
             return;
@@ -1020,6 +1059,11 @@ pub const Tree = struct {
     /// pane. The caller adds actions and the Editor.
     pub fn reloadBusy(self: *Tree) reload_wait.Busy {
         var busy: reload_wait.Busy = .{};
+        // A Shell pop-up counts too, hidden or not: a reload ends it.
+        for (self.panes.popups.values) |p| {
+            const n = p orelse continue;
+            if (n.leaf.role == .shell and !n.leaf.view.pane.terminal.atPrompt()) busy.shell = true;
+        }
         var it = self.panes.leaves();
         while (it.next()) |n| {
             const leaf = &n.leaf;
@@ -1084,6 +1128,7 @@ pub const Tree = struct {
     pub fn openShellIn(self: *Tree, dir: []const u8) ?u32 {
         const before = self.panes.focused;
         if (before.* != .leaf) return null;
+        const popup = self.panes.shown;
         self.wrapInSplitWith(before, self.longerSide(), .shell, .{ .dir = dir }) catch |err| {
             log.warn("opening a Shell pane failed err={}", .{err});
             return null;
@@ -1091,6 +1136,8 @@ pub const Tree = struct {
         const added = self.panes.focused;
         if (added == before) return null;
         self.focusNode(before);
+        // Adding the pane put the pop-up away; you were in it, so bring it back.
+        if (popup) |role| self.showPopupView(role);
         return added.leaf.id;
     }
 
@@ -1254,7 +1301,7 @@ pub const Tree = struct {
     };
 
     pub fn editorLink(self: *Tree) EditorLink {
-        const node = self.panes.firstOfRole(.editor) orelse return .none;
+        const node = self.panes.firstOfRole(.editor) orelse self.panes.popups.get(.editor) orelse return .none;
         const addr = node.leaf.nvim.get();
         return if (addr.len == 0) .not_neovim else .{ .addr = addr };
     }
@@ -1400,6 +1447,7 @@ pub const Tree = struct {
         while (it.next()) |n| {
             if (n.leaf.view.pane == .terminal) n.leaf.view.pane.terminal.setTheme();
         }
+        for (self.panes.popups.values) |p| if (p) |n| n.leaf.view.pane.terminal.setTheme();
     }
 
     // --- Live-agent detection --------------------------------------------
@@ -1420,7 +1468,7 @@ pub const Tree = struct {
     /// Callers should `syncFocusFromWindow` first if the user may have clicked
     /// into a different pane than the last programmatic focus.
     pub fn focusedIsLiveAgent(self: *Tree) bool {
-        const f = self.panes.focused;
+        const f = self.panes.active();
         return f.* == .leaf and leafIsLiveAgent(&f.leaf);
     }
 
@@ -1475,9 +1523,9 @@ pub const Tree = struct {
     }
 
     /// The focused pane's own folder, or "" for the project's: where a pane
-    /// added now starts.
+    /// added now starts. A pop-up showing counts as the focused pane.
     pub fn focusedDir(self: *Tree) []const u8 {
-        const f = self.panes.focused;
+        const f = self.panes.active();
         return if (f.* == .leaf) f.leaf.dir.get() else "";
     }
 
@@ -1571,7 +1619,16 @@ pub const Tree = struct {
     /// folder).
     fn wrapInSplitWith(self: *Tree, target: *Node, orientation: Orientation, new_role: Role, saved: pane_tree.Saved) Allocator.Error!void {
         const new_leaf = try self.makeLeafWith(new_role, saved);
+        // On failure, tear down the orphaned, never-parented new leaf.
+        errdefer self.destroyFloating(new_leaf);
+        try self.hangBeside(target, orientation, new_leaf);
+    }
 
+    /// Put `target` (a pane, or a whole group) in a new split with `node`, a
+    /// pane outside the layout, after it, in `target`'s old slot, and focus
+    /// `node`. On failure the layout is as it was, and `node` is still the
+    /// caller's.
+    fn hangBeside(self: *Tree, target: *Node, orientation: Orientation, node: *Node) Allocator.Error!void {
         // Detach the target's widget from its current slot so we can reparent
         // it under a fresh paned. Hold a ref so detaching (which drops the
         // parent's reference) doesn't finalize it.
@@ -1582,21 +1639,17 @@ pub const Tree = struct {
 
         // If makeSplit's create(Node) OOMs after the detach, restore the target
         // into its slot BEFORE the `defer obj.unref()` above drops our held
-        // ref (otherwise that unref is its last → finalize → latent UAF), and
-        // tear down the orphaned, never-parented new leaf. This errdefer is
-        // declared after that defer, so it runs first.
-        errdefer {
-            self.attach(slot, target);
-            self.destroyFloating(new_leaf);
-        }
+        // ref (otherwise that unref is its last → finalize → latent UAF). This
+        // errdefer is declared after that defer, so it runs first.
+        errdefer self.attach(slot, target);
 
-        // New paned: the target (start) beside/over the new leaf (end).
-        const new_split = try self.makeSplit(orientation, target, new_leaf, 0.5);
+        // New paned: the target (start) beside/over the node (end).
+        const new_split = try self.makeSplit(orientation, target, node, 0.5);
 
         // Re-attach the new split into the slot the target used to hold.
         self.attach(slot, new_split);
 
-        self.focusNode(new_leaf);
+        self.focusNode(node);
     }
 
     /// Resize the focused pane by nudging the nearest ancestor divider on `dir`'s
@@ -1608,6 +1661,8 @@ pub const Tree = struct {
     /// if the focused pane already spans that axis (no ancestor split of that
     /// orientation). `setPosition` marks the divider user-set, so it persists.
     pub fn resizeFocused(self: *Tree, dir: Direction) void {
+        // The layout changes: show it.
+        if (self.panes.shown != null) self.focusNode(self.panes.focused);
         const leaf = self.panes.focused;
         if (leaf.* != .leaf) return;
         const split = self.panes.ancestorSplit(leaf, dir.axis()) orelse return;
@@ -1632,9 +1687,20 @@ pub const Tree = struct {
         return self.closeNode(node);
     }
 
-    /// The focused pane's id, which `closeById` takes.
+    /// The focused pane's id, which `closeById` takes: the pop-up showing,
+    /// else the layout's focused pane.
     pub fn focusedId(self: *Tree) u32 {
-        return self.panes.focused.leaf.id;
+        return self.panes.active().leaf.id;
+    }
+
+    /// The focused pane's role, the pop-up's when one shows.
+    pub fn focusedRole(self: *Tree) Role {
+        return self.panes.active().leaf.role;
+    }
+
+    /// Whether a pop-up shows, and so has the keyboard.
+    pub fn popupShown(self: *Tree) bool {
+        return self.panes.shown != null;
     }
 
     /// Close the leaf whose terminal surface is `surface` (its child exited, or
@@ -1649,20 +1715,14 @@ pub const Tree = struct {
     /// slot. Shared by `closeById` and `closeSurface`.
     fn closeNode(self: *Tree, leaf: *Node) CloseResult {
         if (leaf.* != .leaf) return .collapsed;
-        const parent = self.panes.parentOf(leaf) orelse {
-            // This leaf IS the root: closing the last pane.
-            return .closed_last;
-        };
-        const paned = parent.split.view.paned;
-        const sibling = if (parent.split.start == leaf) parent.split.end else parent.split.start;
+        if (self.panes.isPopup(leaf)) {
+            self.closePopup(leaf);
+            return .collapsed;
+        }
+        // This leaf IS the root: closing the last pane.
+        if (self.panes.parentOf(leaf) == null) return .closed_last;
 
-        // Hold a ref on the sibling widget so detaching it from the parent's
-        // paned doesn't finalize it; we re-parent it below.
-        const sib_obj = widgetOf(sibling).as(gobject.Object);
-        _ = sib_obj.ref();
-        defer sib_obj.unref();
-
-        // Likewise hold a ref on the CLOSING leaf's widget across the detach:
+        // Hold a ref on the CLOSING leaf's widget across the detach:
         // unparenting an idle pane's box can drop the surface's last ref and
         // finalize it, so the pane.destroy()->surface.close() below would run on
         // freed memory. Every other detach in this file is ref-protected too.
@@ -1676,34 +1736,189 @@ pub const Tree = struct {
         // if) the closing pane had it: closeNode is shared with closeSurface
         // (a BACKGROUND pane's child exiting), which must not steal focus.
         const removed = self.panes.removeLeaf(leaf).?;
+        self.unhang(leaf, removed, .destroy);
 
-        // Detach BOTH children from the parent paned. Now the paned is empty.
+        // A pop-up showing keeps the keyboard; the layout's focus moved in
+        // the model, for when it hides.
+        if (removed.refocus and self.panes.shown == null) self.focusNode(self.panes.focused);
+        return .collapsed;
+    }
+
+    /// Show a pane's removal from the layout (`Panes.removeLeaf`): empty its
+    /// old paned, free that split, and show the sibling where the split hung.
+    /// The caller holds a ref on the pane's widget. With `.destroy`, the pane
+    /// is torn down too, once it's off the paned.
+    fn unhang(self: *Tree, leaf: *Node, removed: Panes.Removed, then: enum { keep, destroy }) void {
+        // Hold a ref on the sibling widget so detaching it from the parent's
+        // paned doesn't finalize it; we re-parent it below.
+        const sib_obj = widgetOf(removed.sibling).as(gobject.Object);
+        _ = sib_obj.ref();
+        defer sib_obj.unref();
+
+        // Unhang the parent paned from wherever it lived (container for the
+        // root slot, or the grandparent paned), then empty it. In that order,
+        // as `rehangLeaf` does: the window still points its focus at the
+        // pane until the next frame, and emptying the paned first leaves its
+        // parent unable to find that focus, so GTK warns. Our ref finalizes
+        // the paned, now childless and unparented.
+        const paned = removed.parent.split.view.paned;
+        const paned_obj = paned.as(gobject.Object);
+        _ = paned_obj.ref();
+        self.hideSlot(removed.slot);
         paned.setStartChild(null);
         paned.setEndChild(null);
+        paned_obj.unref();
+        self.alloc.destroy(removed.parent);
 
-        // Tear down the leaf (process + node struct). Drop any dangling
-        // highlight pointer first so the next notify never reads a freed node.
-        // Guard the destroy: `pane.destroy()` re-emits this surface's
-        // close-request, which must not re-enter and double-free this node.
+        if (then == .destroy) self.destroyLeaf(leaf);
+
+        // Show the sibling in the slot the parent used to hold.
+        self.showInSlot(removed.slot, removed.sibling);
+    }
+
+    /// Tear down a leaf that's out of the layout and off its widget parent:
+    /// its process and its node. Drops any dangling highlight pointer first
+    /// so the next notify never reads a freed node. Guards the destroy:
+    /// `pane.destroy()` re-emits the surface's close-request, which must not
+    /// re-enter and double-free this node.
+    fn destroyLeaf(self: *Tree, leaf: *Node) void {
         if (self.highlighted == leaf) self.highlighted = null;
         cancelDwell(&leaf.leaf.view);
         self.held_dropped += leaf.leaf.held.clear(self.alloc);
+        const prev = self.tearing_down;
         self.tearing_down = true;
         leaf.leaf.view.pane.destroy();
-        self.tearing_down = false;
+        self.tearing_down = prev;
         self.alloc.destroy(leaf);
+    }
 
-        // Remove the parent paned widget from wherever it lived (container for
-        // the root slot, or the grandparent paned), then free the parent node.
-        // The paned widget, now childless and unparented, is finalized by GTK.
-        self.hideSlot(removed.slot);
-        self.alloc.destroy(parent);
+    // --- Pop-ups ----------------------------------------------------------
+    //
+    // A pop-up is a pane over the layout (`Panes.popups`), at most one per
+    // role. Its box is an overlay child, placed by `onPopupPosition`; a
+    // hidden one stays there, invisible, and keeps running. While one shows,
+    // the backdrop dims the layout and takes its clicks.
 
-        // Show the sibling in the slot the parent used to hold.
-        self.showInSlot(removed.slot, sibling);
+    /// The pop-up key for `role` (`Panes.planPopup`): hide the role's pop-up
+    /// when it shows, else show it, or open one in the focused pane's
+    /// folder.
+    pub fn togglePopup(self: *Tree, role: Role) Allocator.Error!void {
+        switch (self.panes.planPopup(role)) {
+            .none => {},
+            .hide => self.focusNode(self.panes.focused),
+            .show => self.showPopupView(role),
+            .open => {
+                const node = try self.makeLeafWith(role, .{ .dir = self.focusedDir() });
+                const box = node.leaf.view.box.as(gtk.Widget);
+                box.addCssClass(popup_css_class);
+                box.setVisible(0);
+                self.overlay.addOverlay(box);
+                self.hidePopupView();
+                self.panes.addPopup(node);
+                self.showPopupView(role);
+                log.info("{s} pop-up {d} opened", .{ role.key(), node.leaf.id });
+            },
+        }
+    }
 
-        if (removed.refocus) self.focusNode(self.panes.focused);
-        return .collapsed;
+    /// Hide the pop-up showing, if any, and focus the layout's pane.
+    pub fn hidePopup(self: *Tree) void {
+        if (self.panes.shown != null) self.focusNode(self.panes.focused);
+    }
+
+    /// The float key, like Hyprland's togglefloating (`Panes.planFloat`):
+    /// dock the pop-up showing into the layout beside the focused pane, or
+    /// make the focused pane its role's pop-up.
+    pub fn toggleFloat(self: *Tree) void {
+        switch (self.panes.planFloat()) {
+            .none => {},
+            .dock => |node| self.dockPopup(node),
+            .float => |node| self.floatPane(node),
+        }
+    }
+
+    /// Hide the pop-up showing, if any, without moving focus: the caller
+    /// focuses what comes next.
+    fn hidePopupView(self: *Tree) void {
+        const node = self.panes.hidePopup() orelse return;
+        node.leaf.view.box.as(gtk.Widget).setVisible(0);
+        self.backdrop.setVisible(0);
+    }
+
+    /// Show `role`'s pop-up over the layout, hiding any other, and focus it.
+    fn showPopupView(self: *Tree, role: Role) void {
+        self.hidePopupView();
+        self.panes.showPopup(role);
+        const node = self.panes.shownPopup() orelse return;
+        // A pane the pointer just entered mustn't take focus from under the
+        // backdrop when its dwell ends.
+        var it = self.panes.leaves();
+        while (it.next()) |n| cancelDwell(&n.leaf.view);
+        self.backdrop.setVisible(1);
+        node.leaf.view.box.as(gtk.Widget).setVisible(1);
+        node.leaf.view.pane.focus();
+    }
+
+    /// Close a pop-up: its program ended, or you closed it. Focus goes back
+    /// to the layout if it was showing.
+    fn closePopup(self: *Tree, node: *Node) void {
+        const box = node.leaf.view.box.as(gtk.Widget);
+        const obj = box.as(gobject.Object);
+        _ = obj.ref();
+        defer obj.unref();
+        const was_shown = self.panes.removePopup(node);
+        self.overlay.removeOverlay(box);
+        log.info("{s} pop-up {d} closed", .{ node.leaf.role.key(), node.leaf.id });
+        self.destroyLeaf(node);
+        if (was_shown) {
+            self.backdrop.setVisible(0);
+            self.focusNode(self.panes.focused);
+        }
+    }
+
+    /// Dock the pop-up showing into the layout, beside the focused pane along
+    /// its longer side, as adding a pane does. It keeps running and keeps
+    /// focus.
+    fn dockPopup(self: *Tree, node: *Node) void {
+        const box = node.leaf.view.box.as(gtk.Widget);
+        const obj = box.as(gobject.Object);
+        _ = obj.ref();
+        defer obj.unref();
+        const orientation = self.longerSide();
+        _ = self.panes.removePopup(node);
+        self.backdrop.setVisible(0);
+        self.overlay.removeOverlay(box);
+        box.removeCssClass(popup_css_class);
+        self.hangBeside(self.panes.focused, orientation, node) catch |err| {
+            // Put it back as it was.
+            log.warn("docking a pop-up failed err={}", .{err});
+            box.addCssClass(popup_css_class);
+            self.overlay.addOverlay(box);
+            self.panes.addPopup(node);
+            self.showPopupView(node.leaf.role);
+            return;
+        };
+        log.info("{s} pop-up {d} docked", .{ node.leaf.role.key(), node.leaf.id });
+    }
+
+    /// Take the focused pane out of the layout, so its sibling fills its
+    /// space, and make it its role's pop-up, showing and focused.
+    fn floatPane(self: *Tree, leaf: *Node) void {
+        const box = leaf.leaf.view.box.as(gtk.Widget);
+        const obj = box.as(gobject.Object);
+        _ = obj.ref();
+        defer obj.unref();
+        const removed = self.panes.floatLeaf(leaf) orelse return;
+        self.unhang(leaf, removed, .keep);
+        if (self.highlighted == leaf) {
+            box.removeCssClass(active_css_class);
+            self.highlighted = null;
+        }
+        box.addCssClass(popup_css_class);
+        box.setVisible(0);
+        self.overlay.addOverlay(box);
+        self.showPopupView(leaf.leaf.role);
+        log.info("{s} pane {d} floated", .{ leaf.leaf.role.key(), leaf.leaf.id });
     }
 
     /// Remove the widget currently occupying `slot` from its GTK parent. Only
@@ -2064,6 +2279,50 @@ fn labeledBox(role: Role, content: *gtk.Widget) struct { box: *gtk.Box, label: *
     box.append(label.as(gtk.Widget));
     box.append(content);
     return .{ .box = box, .label = label };
+}
+
+/// CSS class on a pop-up's box. app.zig styles it, and `onPopupPosition`
+/// knows a pop-up by it.
+const popup_css_class = "roost-popup";
+
+/// A pop-up's share of the window, on each axis.
+const popup_share: f64 = 0.8;
+
+/// Place a pop-up in the middle of the window, at `popup_share` of it, or its
+/// own minimum size if that's larger. Other overlay children (the backdrop)
+/// keep the default, which fills the window.
+fn onPopupPosition(overlay: *gtk.Overlay, child: *gtk.Widget, rect: *gdk.Rectangle, _: ?*anyopaque) callconv(.c) c_int {
+    if (child.hasCssClass(popup_css_class) == 0) return 0;
+    const ow = overlay.as(gtk.Widget);
+    const w = ow.getWidth();
+    const h = ow.getHeight();
+    var min_w: c_int = 0;
+    var min_h: c_int = 0;
+    child.measure(.horizontal, -1, &min_w, null, null, null);
+    child.measure(.vertical, -1, &min_h, null, null, null);
+    const pw = @max(min_w, @as(c_int, @intFromFloat(@as(f64, @floatFromInt(w)) * popup_share)));
+    const ph = @max(min_h, @as(c_int, @intFromFloat(@as(f64, @floatFromInt(h)) * popup_share)));
+    rect.* = .{ .f_x = @divTrunc(w - pw, 2), .f_y = @divTrunc(h - ph, 2), .f_width = pw, .f_height = ph };
+    return 1;
+}
+
+/// The layer between the layout and a pop-up: dims the layout (app.zig's
+/// CSS) and hides the pop-up when clicked. Hidden until a pop-up shows.
+fn newBackdrop() *gtk.Widget {
+    const w = gtk.Box.new(.vertical, 0).as(gtk.Widget);
+    w.addCssClass("roost-popup-backdrop");
+    w.setVisible(0);
+    const click = gtk.GestureClick.new();
+    _ = gtk.GestureClick.signals.pressed.connect(click, ?*anyopaque, onBackdropPressed, null, .{});
+    w.addController(click.as(gtk.EventController));
+    return w;
+}
+
+/// A click beside the pop-up hides it, through the window's `hide-popup`
+/// action, since the tree's address isn't stable enough to hand GTK.
+fn onBackdropPressed(gesture: *gtk.GestureClick, _: c_int, _: f64, _: f64, _: ?*anyopaque) callconv(.c) void {
+    const w = gesture.as(gtk.EventController).getWidget() orelse return;
+    _ = w.activateActionVariant("win.hide-popup", null);
 }
 
 /// An empty paned for a split, with both sides resizable and a wide handle.

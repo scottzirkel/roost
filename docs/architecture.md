@@ -103,7 +103,7 @@ touching layout or app code.
 | `src/roost/actions.zig` | The wired-actions data model and JSON loading. |
 | `src/roost/md.zig` | The Markdown scanner behind scratchpad styling. |
 | `src/roost/ansi.zig` | Strips escape sequences from action output. |
-| `src/roost/core/pane_tree.zig` | The pane layout as plain data: the split tree, focus, which pane lies in a direction, closing and swapping, agent badges and sessions, and saving and reading layouts. |
+| `src/roost/core/pane_tree.zig` | The pane layout as plain data: the split tree, focus, pop-ups, which pane lies in a direction, closing and swapping, agent badges and sessions, and saving and reading layouts. |
 | `src/roost/core/agent_detect.zig` | Agent-state detection from screen and title. |
 | `src/roost/core/hook_msg.zig` | Parses the hook socket's messages. |
 | `src/roost/core/control.zig` | Requests a client sends a window, the replies, and the agent's note on them. |
@@ -206,7 +206,37 @@ What each pane runs is plain data too: the Agent pane's resume command
   an Agent or Shell pane, goes to one in that folder (`Tree.routeToRole`):
   a worktree's results never reach the project's agent. Services stay on
   the project's folder.
+- **Pop-ups hang outside the tree** (`popups` and `shown` in
+  `core/pane_tree.zig`). A pop-up is a Shell, Git, Editor or Files pane over
+  the layout, at most one per role (`Role.popsUp`). Agent panes stay in the
+  layout, where their badges, hooks and saved sessions are, and the
+  Scratchpad is one file. Walking the leaves skips pop-ups, so pane numbers,
+  `roost output`, `roost shell` and the saved layout never see one; `byId`
+  finds them, so a hook or `roost run` from one still works. `focused`
+  stays a pane in the layout: while a pop-up shows it has the keyboard
+  (`active`), and `focused` is the pane that gets it back.
+- **A hidden pop-up keeps running.** Its key toggles it (`planPopup`): hide
+  when it shows, else show it, or open one in the focused pane's folder.
+  GTK side, the tree's root widget is a `GtkOverlay` holding the layout, a
+  backdrop and every pop-up's box. A hidden pop-up's box stays there,
+  invisible, so its terminal isn't torn down and set up again each time.
+  `onPopupPosition` (the overlay's `get-child-position`) centers a pop-up at
+  80% of the window.
+- **Anything that goes to the layout hides the pop-up.** `focusNode` hides
+  it first, so focus keys, splits, adds and moves all put it away; resize
+  does too, so you see what changes. The backdrop dims the layout and takes
+  its clicks: a click there hides the pop-up (through the window's
+  `hide-popup` action, since the `Tree` moves and GTK can't hold its
+  address), and the pointer can't focus a pane underneath. If focus reaches
+  the layout some other way, the focus-widget handler hides it too. A
+  background pane that closes moves the layout's focus in the model only.
+- **Docking and floating** (`planFloat`), like Hyprland's togglefloating.
+  With a pop-up showing, the float key docks it beside the focused pane
+  along its longer side, as adding a pane does (`hangBeside`). Otherwise it
+  floats the focused pane: out of the layout (`unhang`), into the overlay,
+  showing. Not the only pane, and not when its role has a pop-up already.
 - **Panes close when their process exits.** Closing the last pane quits.
+  A pop-up's process exiting closes the pop-up only.
 - **Ctrl+Z in an Agent pane is Claude Code's undo.** Ctrl+Z would suspend
   `claude` with no shell to resume it. A capture-phase key handler sends byte
   `0x1F` (Claude's undo) instead. Other panes keep normal suspend.

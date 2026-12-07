@@ -870,6 +870,13 @@ fn installPaneCss(window: *gtk.ApplicationWindow) void {
     const css =
         \\.roost-pane { border: 1px solid rgba(255, 255, 255, 0.06); }
         \\.roost-pane.roost-active { border-color: rgba(255, 255, 255, 0.26); }
+        \\.roost-pane.roost-popup {
+        \\  border-color: rgba(255, 255, 255, 0.26);
+        \\  border-radius: 8px;
+        \\  background-color: @window_bg_color;
+        \\  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+        \\}
+        \\.roost-popup-backdrop { background-color: rgba(0, 0, 0, 0.4); }
     ;
     const provider = gtk.CssProvider.new();
     defer provider.unref(); // the display takes its own ref in addProviderForDisplay
@@ -1495,6 +1502,17 @@ fn onSurfaceCloseRequest(surface: *Surface, data: ?*anyopaque) callconv(.c) void
 //     Ctrl+Shift+X              add Files (yazi)
 //     Ctrl+Shift+N              add scratchpad (Notes)
 //
+//   Pop-ups (a pane over the layout, for a moment; at most one per role):
+//     Ctrl+Shift+Alt+S          pop up a Shell; the same key hides it again
+//     Ctrl+Shift+Alt+G          pop up Git (lazygit)
+//     Ctrl+Shift+Alt+E          pop up the Editor
+//     Ctrl+Shift+Alt+X          pop up Files (yazi)
+//     Ctrl+Shift+Alt+F          dock the pop-up into the layout beside the
+//                               focused pane, or float the focused pane as a
+//                               pop-up (Hyprland's togglefloating)
+//     A hidden pop-up keeps running. Any key that goes to the layout, or a
+//     click beside the pop-up, hides it. Ctrl+W in it closes it (asks).
+//
 //   Cross-pane:
 //     Ctrl+Return               send-to-agent: from a focused SCRATCHPAD, send
 //                               the selection (else the current line) into the
@@ -1585,6 +1603,15 @@ fn setupShortcuts(
     addAction(map, "add-editor", onAddEditor, app_ctx);
     addAction(map, "add-files", onAddFiles, app_ctx);
     addAction(map, "add-scratchpad", onAddScratchpad, app_ctx);
+
+    // Pop-ups: a pane over the layout, toggled by role.
+    addAction(map, "popup-shell", onPopupShell, app_ctx);
+    addAction(map, "popup-git", onPopupGit, app_ctx);
+    addAction(map, "popup-editor", onPopupEditor, app_ctx);
+    addAction(map, "popup-files", onPopupFiles, app_ctx);
+    addAction(map, "toggle-float", onToggleFloat, app_ctx);
+    // No key: a click on the backdrop beside a pop-up runs it.
+    addAction(map, "hide-popup", onHidePopup, app_ctx);
 
     // Reset the whole layout to the default 2x2.
     addAction(map, "reset-layout", onResetLayout, app_ctx);
@@ -1693,6 +1720,12 @@ fn setupShortcuts(
     // X for eXplorer: Ghostty has Ctrl+Shift+F for search.
     setAccel(gtk_app, "win.add-files", "<Ctrl><Shift>X");
     setAccel(gtk_app, "win.add-scratchpad", "<Ctrl><Shift>N");
+    // The add-pane keys plus Alt pop the role up instead.
+    setAccel(gtk_app, "win.popup-shell", "<Ctrl><Shift><Alt>S");
+    setAccel(gtk_app, "win.popup-git", "<Ctrl><Shift><Alt>G");
+    setAccel(gtk_app, "win.popup-editor", "<Ctrl><Shift><Alt>E");
+    setAccel(gtk_app, "win.popup-files", "<Ctrl><Shift><Alt>X");
+    setAccel(gtk_app, "win.toggle-float", "<Ctrl><Shift><Alt>F");
     setAccel(gtk_app, "win.reset-layout", "<Ctrl><Alt>r");
     setAccel(gtk_app, "app.present-chooser", "<Ctrl>o");
     setAccel(gtk_app, "win.create-worktree", "<Ctrl><Shift>b");
@@ -1860,12 +1893,13 @@ fn onClosePane(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv
         "An agent is still running here, and closing the pane ends it. "
     else
         "";
-    const last: []const u8 = if (a.workspace.paneCount() == 1)
+    const last: []const u8 = if (!a.workspace.popupShown() and a.workspace.paneCount() == 1)
         "It's the last pane, so the window closes too. "
     else
         "";
     var head_buf: [64]u8 = undefined;
-    const heading = std.fmt.bufPrintZ(&head_buf, "Close the {s} pane?", .{role.title()}) catch "Close this pane?";
+    const kind: []const u8 = if (a.workspace.popupShown()) "pop-up" else "pane";
+    const heading = std.fmt.bufPrintZ(&head_buf, "Close the {s} {s}?", .{ role.title(), kind }) catch "Close this pane?";
     var body_buf: [256]u8 = undefined;
     const body = std.fmt.bufPrintZ(&body_buf, "{s}{s}Press Alt+C to close it, or Esc to keep it.", .{ agent, last }) catch "Press Alt+C to close it, or Esc to keep it.";
     confirmDestructive(a, heading, body, "_Close pane", doClosePane, false);
@@ -1944,6 +1978,27 @@ fn onAddAgent(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(
 fn onAddShell(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
     a.workspace.addRole(.shell);
     saveLayout(a);
+}
+// Pop-ups aren't saved, so showing or hiding one saves nothing.
+fn onPopupShell(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    a.workspace.togglePopup(.shell);
+}
+fn onPopupGit(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    a.workspace.togglePopup(.git);
+}
+fn onPopupEditor(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    a.workspace.togglePopup(.editor);
+}
+fn onPopupFiles(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    a.workspace.togglePopup(.files);
+}
+/// Docking or floating changes the layout, so it's saved.
+fn onToggleFloat(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    a.workspace.toggleFloat();
+    saveLayout(a);
+}
+fn onHidePopup(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    a.workspace.hidePopup();
 }
 fn onAddGit(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
     a.workspace.addRole(.git);
@@ -2576,6 +2631,9 @@ const help_rows = [_]HelpRow{
     .{ .keys = "Ctrl+Shift+A S G E N X", .text = "Add Agent / Shell / Git / Editor / Notes / Files" },
     .{ .keys = "Ctrl+W", .text = "Close focused pane (asks first: Alt+C closes)" },
     .{ .keys = "Ctrl+Alt+R", .text = "Reset layout to default 2×2" },
+    .{ .text = "Pop-ups" },
+    .{ .keys = "Ctrl+Shift+Alt+S G E X", .text = "Pop up Shell / Git / Editor / Files; again hides it" },
+    .{ .keys = "Ctrl+Shift+Alt+F", .text = "Dock the pop-up, or float the focused pane" },
     .{ .text = "Project & worktree" },
     .{ .keys = "Ctrl+O", .text = "Open project / worktree chooser" },
     .{ .keys = "Ctrl+Shift+B", .text = "New branch + worktree" },

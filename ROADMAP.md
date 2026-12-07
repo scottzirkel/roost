@@ -5,18 +5,7 @@ things work lives in [docs/architecture.md](docs/architecture.md).
 
 Last updated 2026-12-07.
 
-## Now: pop-up panes
-
-- **Pop up a pane for a moment.** A key opens a floating pane over the
-  window for something you need briefly, like lazygit or a shell, the way
-  tmux's `display-popup` does. The layout underneath doesn't change. It
-  closes when its program exits or with the same key. Another key docks it
-  into the layout as a regular pane beside the focused one, like Hyprland's
-  toggle floating. It isn't saved with the layout. Keep the floating pane in
-  the portable model in `core/`, outside the split tree, so the Mac app
-  gets it too.
-
-## Next: ship a worktree's work in one step
+## Now: ship a worktree's work in one step
 
 - [ ] **Commit, push and open a pull request with one key.** A key and a
       `roost pr` command work in the focused pane's folder, its worktree if
@@ -28,7 +17,7 @@ Last updated 2026-12-07.
       output appears the same way. T3 Code has this, and it fits Roost's
       worktree flow: one key from branch to worktree, and now one key back.
 
-## Then: Ghostty 1.4 and program status
+## Next: Ghostty 1.4 and program status
 
 - [ ] Upgrade Ghostty from 1.3.1 to 1.4 or newer. Ghostty 1.4 needs Zig 0.17
       instead of 0.15.2, so Roost's own Zig code moves to the newer standard

@@ -154,7 +154,19 @@ A good isolated instance:
   "Never pops up a dialog" above.
 
 Synthetic key presses (`hl.dsp.send_key_state`) didn't reach a parked window
-in testing. Drive behavior another way:
+in testing, and a hidden window is never drawn. To press keys and see the
+result, run the window on a private X server instead (2026-12-07, testing
+pop-ups): `Xvfb :87 -screen 0 1400x900x24 -nolisten tcp`, then start Roost
+with `DISPLAY=:87 GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1` and with
+`WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` unset, so it never
+reaches the compositor. Nothing shows on the real screen and nothing takes
+focus there. `xdotool windowfocus --sync <window>` then `xdotool key`
+presses Roost's own keys, `xdotool type` types into a pane, and `import
+-window root shot.png` (ImageMagick) takes a screenshot. Panes added after
+the window opens start there, since the window is laid out. Stop Xvfb by its
+pid afterwards.
+
+Other ways to drive behavior:
 - a fake agent on `ROOST_AGENT`, a script that prints terminal titles with
   `\e]0;<title>\a` and calls `scripts/roost-notify`. Name it `claude` to get
   Claude's detection rules;
@@ -172,7 +184,13 @@ A pane added after a hidden test window opens never starts: Ghostty creates
 a surface's terminal on its first resize, and a window on a hidden special
 workspace isn't laid out again. The panes of the layout it opens with start
 fine. So test what needs a new pane, such as `roost shell` opening a Shell
-pane, from a layout that already has it, or in a visible window.
+pane, from a layout that already has it, or on Xvfb (above).
+
+A window run with `dbus-run-session` doesn't own `dev.scottzirkel.Roost` on
+the private bus, since it runs non-unique. To call its actions through
+`org.gtk.Actions` (path `/dev/scottzirkel/Roost/window/1`), find its unique
+name: list the bus's names and match `GetConnectionUnixProcessID` to its
+pid.
 
 Unix socket paths are limited to 108 bytes, and scratch directories are often
 longer. Put test sockets in `$XDG_RUNTIME_DIR`, and don't name them

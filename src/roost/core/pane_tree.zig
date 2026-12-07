@@ -48,6 +48,17 @@ pub const Role = enum {
     pub fn fromKey(s: []const u8) ?Role {
         return std.meta.stringToEnum(Role, s);
     }
+
+    /// Whether a pane with this role can pop up over the layout (see
+    /// `PaneTree.popups`). An Agent pane stays in the layout, where its
+    /// badge, hooks and saved session are. The Scratchpad is one file, so it
+    /// isn't shown twice.
+    pub fn popsUp(self: Role) bool {
+        return switch (self) {
+            .shell, .git, .editor, .files => true,
+            .agent, .scratchpad => false,
+        };
+    }
 };
 
 /// The agent's state as an Agent pane's header shows it. `idle` is the resting
@@ -468,11 +479,20 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
         }
 
         root: *Node,
-        /// The focused leaf. Always a leaf in the tree.
+        /// The focused leaf. Always a leaf in the tree, never a pop-up: while
+        /// a pop-up shows it has the keyboard (`active`), and this is the
+        /// pane that gets it back.
         focused: *Node,
         /// Set when an Agent pane's session changes, so the platform saves the
         /// layout and a crash can't lose it. Cleared by `takeSessionsChanged`.
         sessions_changed: bool = false,
+        /// Panes that pop up over the layout instead of sitting in it, at
+        /// most one per role (`Role.popsUp`). They hang outside `root`, so
+        /// walking the leaves, numbering panes and saving the layout all skip
+        /// them; `byId` still finds them. A hidden one keeps running.
+        popups: std.EnumArray(Role, ?*Node) = .initFill(null),
+        /// The role of the pop-up showing over the layout, or null.
+        shown: ?Role = null,
 
         /// A tree of `root`, focused on its first leaf.
         pub fn init(root: *Node) Self {
@@ -644,13 +664,127 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             return null;
         }
 
-        /// The leaf whose `id` is `id`, or null.
+        /// The leaf whose `id` is `id`, in the layout or a pop-up, or null.
         pub fn byId(self: *const Self, id: u32) ?*Node {
             var it = self.leaves();
             while (it.next()) |n| {
                 if (n.leaf.id == id) return n;
             }
+            for (self.popups.values) |p| {
+                const n = p orelse continue;
+                if (n.leaf.id == id) return n;
+            }
             return null;
+        }
+
+        // --- Pop-ups ----------------------------------------------------
+
+        /// The pop-up showing, or null.
+        pub fn shownPopup(self: *const Self) ?*Node {
+            const role = self.shown orelse return null;
+            return self.popups.get(role);
+        }
+
+        /// The pane that has the keyboard: the pop-up showing, else
+        /// `focused`.
+        pub fn active(self: *const Self) *Node {
+            return self.shownPopup() orelse self.focused;
+        }
+
+        /// Whether `node` is a pop-up, showing or hidden.
+        pub fn isPopup(self: *const Self, node: *const Node) bool {
+            if (node.* != .leaf) return false;
+            return self.popups.get(node.leaf.role) == node;
+        }
+
+        /// What the pop-up key for a role does (see `planPopup`).
+        pub const PopupKey = enum {
+            /// Nothing: the role doesn't pop up.
+            none,
+            /// Hide the pop-up showing, which is this role's.
+            hide,
+            /// Show the role's hidden pop-up, hiding any other.
+            show,
+            /// Open a new pop-up for the role, hiding any other.
+            open,
+        };
+
+        /// What the pop-up key for `role` does. It toggles: it hides the
+        /// role's pop-up when it's showing, and shows it, or opens one, when
+        /// it isn't.
+        pub fn planPopup(self: *const Self, role: Role) PopupKey {
+            if (!role.popsUp()) return .none;
+            if (self.shown == role) return .hide;
+            return if (self.popups.get(role) != null) .show else .open;
+        }
+
+        /// Keep `node`, a new leaf outside the layout, as its role's pop-up,
+        /// and show it. The role must pop up and have no pop-up yet.
+        pub fn addPopup(self: *Self, node: *Node) void {
+            const role = node.leaf.role;
+            std.debug.assert(role.popsUp() and self.popups.get(role) == null);
+            self.popups.set(role, node);
+            self.shown = role;
+        }
+
+        /// Show `role`'s pop-up, hiding any other. No-op when it has none.
+        pub fn showPopup(self: *Self, role: Role) void {
+            if (self.popups.get(role) != null) self.shown = role;
+        }
+
+        /// Hide the pop-up showing, and return it, or null when none was.
+        /// It keeps running.
+        pub fn hidePopup(self: *Self) ?*Node {
+            defer self.shown = null;
+            return self.shownPopup();
+        }
+
+        /// Forget `node` as a pop-up, as it closes or docks into the layout.
+        /// Returns whether it was showing. No-op for a pane that isn't one.
+        pub fn removePopup(self: *Self, node: *const Node) bool {
+            if (!self.isPopup(node)) return false;
+            const role = node.leaf.role;
+            self.popups.set(role, null);
+            if (self.shown != role) return false;
+            self.shown = null;
+            return true;
+        }
+
+        /// What the float key does, like Hyprland's togglefloating.
+        pub const Float = union(enum) {
+            /// Nothing (see `planFloat`).
+            none,
+            /// Dock this pop-up, the one showing, into the layout beside the
+            /// focused pane.
+            dock: *Node,
+            /// Take this pane, the focused one, out of the layout and make it
+            /// its role's pop-up (`floatLeaf`).
+            float: *Node,
+        };
+
+        /// What the float key does. With a pop-up showing, it docks it.
+        /// Otherwise it floats the focused pane, unless its role doesn't pop
+        /// up, the role has a pop-up already, or it's the only pane.
+        pub fn planFloat(self: *const Self) Float {
+            if (self.shownPopup()) |p| return .{ .dock = p };
+            const f = self.focused;
+            if (f.* != .leaf or f == self.root) return .none;
+            const role = f.leaf.role;
+            if (!role.popsUp() or self.popups.get(role) != null) return .none;
+            return .{ .float = f };
+        }
+
+        /// Take `leaf` out of the layout, so its sibling fills its space, and
+        /// make it its role's pop-up, showing. Focus in the layout moves to
+        /// the sibling's first pane if `leaf` had it. Null, with nothing
+        /// changed, when `planFloat` wouldn't float it.
+        pub fn floatLeaf(self: *Self, leaf: *Node) ?Removed {
+            if (leaf.* != .leaf) return null;
+            const role = leaf.leaf.role;
+            if (!role.popsUp() or self.popups.get(role) != null) return null;
+            const removed = self.removeLeaf(leaf) orelse return null;
+            self.addPopup(leaf);
+            return removed;
         }
 
         // --- Agents -----------------------------------------------------
@@ -1664,6 +1798,96 @@ test "building clamps ratios and cleans up after a failure" {
     // allocator reports a leak otherwise).
     var failing: TestFactory = .{ .alloc = testing.allocator, .fail_at = 3 };
     try testing.expectError(error.OutOfMemory, T.build(ser, &failing));
+}
+
+test "a pop-up key opens, hides and shows its role's pop-up" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    var t = try defaultTree(&f);
+    defer freeTree(testing.allocator, t.root);
+
+    // Agent and Scratchpad don't pop up.
+    try testing.expectEqual(T.PopupKey.none, t.planPopup(.agent));
+    try testing.expectEqual(T.PopupKey.none, t.planPopup(.scratchpad));
+
+    // Git: open, then the same key hides it, then shows it again.
+    try testing.expectEqual(T.PopupKey.open, t.planPopup(.git));
+    const git = try f.leaf(.git, .{});
+    defer testing.allocator.destroy(git);
+    t.addPopup(git);
+    try testing.expectEqual(git, t.shownPopup().?);
+    try testing.expectEqual(git, t.active());
+    try testing.expectEqual(Role.agent, t.focused.leaf.role);
+    try testing.expectEqual(T.PopupKey.hide, t.planPopup(.git));
+    try testing.expectEqual(git, t.hidePopup().?);
+    try testing.expect(t.shownPopup() == null);
+    try testing.expectEqual(t.focused, t.active());
+    try testing.expectEqual(T.PopupKey.show, t.planPopup(.git));
+
+    // A Shell pop-up opens beside the hidden Git one, and showing Git hides
+    // the Shell.
+    try testing.expectEqual(T.PopupKey.open, t.planPopup(.shell));
+    const shell = try f.leaf(.shell, .{});
+    defer testing.allocator.destroy(shell);
+    t.addPopup(shell);
+    t.showPopup(.git);
+    try testing.expectEqual(git, t.shownPopup().?);
+    try testing.expectEqual(T.PopupKey.show, t.planPopup(.shell));
+
+    // Pop-ups aren't layout panes: not walked, numbered or counted, but
+    // found by id, for a hook or `roost run` from one.
+    try testing.expectEqual(@as(usize, 4), t.leafCount());
+    try testing.expectEqual(shell, t.byId(shell.leaf.id).?);
+    try testing.expect(t.isPopup(shell));
+    try testing.expect(!t.isPopup(t.focused));
+    try testing.expect(t.agentFor(git.leaf.id) == null);
+
+    // Closing the showing one leaves nothing showing; the hidden one stays.
+    try testing.expect(t.removePopup(git));
+    try testing.expect(t.shownPopup() == null);
+    try testing.expect(!t.removePopup(shell));
+    try testing.expect(t.byId(shell.leaf.id) == null);
+    try testing.expectEqual(T.PopupKey.open, t.planPopup(.shell));
+}
+
+test "the float key docks a pop-up, or floats the focused pane" {
+    var f: TestFactory = .{ .alloc = testing.allocator };
+    var t = try defaultTree(&f);
+    defer freeTree(testing.allocator, t.root);
+
+    // The Agent pane stays in the layout.
+    try testing.expectEqual(T.Float.none, t.planFloat());
+
+    // Shell floats: Agent takes the left column, and focus stays on it in
+    // the layout while the Shell shows.
+    const shell = t.firstOfRole(.shell).?;
+    t.focused = shell;
+    try testing.expectEqual(T.Float{ .float = shell }, t.planFloat());
+    const r = t.floatLeaf(shell).?;
+    testing.allocator.destroy(r.parent);
+    try testing.expect(r.refocus);
+    try testing.expectEqual(Role.agent, t.focused.leaf.role);
+    try testing.expectEqual(shell, t.shownPopup().?);
+    try testing.expectEqual(@as(usize, 3), t.leafCount());
+
+    // With it showing, the key docks it.
+    try testing.expectEqual(T.Float{ .dock = shell }, t.planFloat());
+
+    // Hidden, a second Shell can't float: the role has its pop-up.
+    _ = t.hidePopup();
+    const shell2 = try f.leaf(.shell, .{});
+    const s = try f.split(.vertical, t.root.split.start, shell2, 0.5);
+    t.root.split.start = s;
+    t.focused = shell2;
+    try testing.expectEqual(T.Float.none, t.planFloat());
+    try testing.expect(t.floatLeaf(shell2) == null);
+    try testing.expect(t.removePopup(shell) == false);
+    testing.allocator.destroy(shell);
+
+    // The only pane can't float.
+    var one = T.init(try f.leaf(.shell, .{}));
+    defer freeTree(testing.allocator, one.root);
+    try testing.expectEqual(T.Float.none, one.planFloat());
+    try testing.expect(one.floatLeaf(one.root) == null);
 }
 
 test "directions and orientations" {

@@ -129,11 +129,16 @@ pub const Workspace = struct {
         self.t.moveFocused(dir);
     }
 
-    /// The focused pane's role. Syncs live focus first, like
-    /// `focusedIsLiveAgent`.
+    /// The focused pane's role, the pop-up's when one shows. Syncs live
+    /// focus first, like `focusedIsLiveAgent`.
     pub fn focusedRole(self: *Workspace) Role {
         if (self.window) |w| self.t.syncFocusFromWindow(w);
-        return self.t.panes.focused.leaf.role;
+        return self.t.focusedRole();
+    }
+
+    /// Whether a pop-up shows, and so is the focused pane.
+    pub fn popupShown(self: *Workspace) bool {
+        return self.t.popupShown();
     }
 
     /// Whether closing the focused pane right now would kill a running agent.
@@ -241,6 +246,27 @@ pub const Workspace = struct {
     pub fn toggleSplit(self: *Workspace) void {
         if (self.window) |w| self.t.syncFocusFromWindow(w);
         self.t.toggleSplit();
+    }
+
+    /// The pop-up key for `role`: show its pop-up over the layout, opening
+    /// one if needed, or hide it when it shows (`Tree.togglePopup`).
+    pub fn togglePopup(self: *Workspace, role: Role) void {
+        if (self.window) |w| self.t.syncFocusFromWindow(w);
+        self.t.togglePopup(role) catch |err| {
+            log.warn("{s} pop-up failed err={}", .{ role.key(), err });
+        };
+    }
+
+    /// Dock the pop-up showing into the layout, or float the focused pane
+    /// (`Tree.toggleFloat`).
+    pub fn toggleFloat(self: *Workspace) void {
+        if (self.window) |w| self.t.syncFocusFromWindow(w);
+        self.t.toggleFloat();
+    }
+
+    /// Hide the pop-up showing, if any, and focus the layout.
+    pub fn hidePopup(self: *Workspace) void {
+        self.t.hidePopup();
     }
 
     /// The focused pane's id, for `closePane`. Syncs live focus first.
