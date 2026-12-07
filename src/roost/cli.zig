@@ -31,7 +31,8 @@
 //! only finds the sockets, asks, and prints; it uses nothing but std.
 
 const std = @import("std");
-const posix = std.posix;
+const sys = @import("core/sys.zig");
+const posix = @import("core/posix.zig");
 const control = @import("core/control.zig");
 const agent_msg = @import("core/agent_msg.zig");
 const resume_core = @import("core/resume.zig");
@@ -239,13 +240,14 @@ const max_reply = 16 * 1024 * 1024;
 /// How often `--watch` asks again.
 const watch_interval_ms = 1000;
 
-/// Run the command named in `std.os.argv` and return its exit code, or null
+/// Run the command named in the arguments and return its exit code, or null
 /// when the arguments don't start with a command and the window should start.
 pub fn command() ?u8 {
-    const argv = std.os.argv;
+    const argv = sys.args();
     if (argv.len < 2 or !isCommand(std.mem.span(argv[1]))) return null;
-    const args = std.process.argsAlloc(std.heap.page_allocator) catch return 1;
-    return run(args[1..]);
+    const args = std.heap.page_allocator.alloc([:0]const u8, argv.len - 1) catch return 1;
+    for (argv[1..], args) |arg, *out| out.* = std.mem.span(arg);
+    return run(args);
 }
 
 /// Keep in sync with the list in `scripts/roost-launch`, which passes these
@@ -259,9 +261,9 @@ fn isCommand(word: []const u8) bool {
 /// Run `args` (argv without the program name), printing to stdout and stderr.
 pub fn run(args: []const [:0]const u8) u8 {
     var out_buf: [4096]u8 = undefined;
-    var out = std.fs.File.stdout().writer(&out_buf);
+    var out = std.Io.File.stdout().writerStreaming(sys.io(), &out_buf);
     var err_buf: [1024]u8 = undefined;
-    var err = std.fs.File.stderr().writer(&err_buf);
+    var err = std.Io.File.stderr().writerStreaming(sys.io(), &err_buf);
     defer err.interface.flush() catch {};
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
@@ -269,22 +271,22 @@ pub fn run(args: []const [:0]const u8) u8 {
     const cmd = args[0];
     const rest = args[1..];
     const code = if (std.mem.eql(u8, cmd, "scratch")) code: {
-        const stdin = std.fs.File.stdin();
+        const stdin = std.Io.File.stdin();
         var in_buf: [4096]u8 = undefined;
-        var in = stdin.reader(&in_buf);
-        const piped = if (stdin.isTty()) null else &in.interface;
+        var in = stdin.readerStreaming(sys.io(), &in_buf);
+        const piped = if (stdin.isTty(sys.io()) catch false) null else &in.interface;
         break :code scratch(a, rest, paneSocket(), piped, &out.interface, &err.interface);
     } else if (std.mem.eql(u8, cmd, "handoff")) code: {
-        const stdin = std.fs.File.stdin();
+        const stdin = std.Io.File.stdin();
         var in_buf: [4096]u8 = undefined;
-        var in = stdin.reader(&in_buf);
-        const piped = if (stdin.isTty()) null else &in.interface;
+        var in = stdin.readerStreaming(sys.io(), &in_buf);
+        const piped = if (stdin.isTty(sys.io()) catch false) null else &in.interface;
         break :code handoffCmd(a, rest, paneSocket(), paneId(), piped, &out.interface, &err.interface);
     } else if (std.mem.eql(u8, cmd, "pr")) code: {
-        const stdin = std.fs.File.stdin();
+        const stdin = std.Io.File.stdin();
         var in_buf: [4096]u8 = undefined;
-        var in = stdin.reader(&in_buf);
-        const piped = if (stdin.isTty()) null else &in.interface;
+        var in = stdin.readerStreaming(sys.io(), &in_buf);
+        const piped = if (stdin.isTty(sys.io()) catch false) null else &in.interface;
         break :code prCmd(a, rest, paneSocket(), paneId(), piped, &out.interface, &err.interface);
     } else if (std.mem.eql(u8, cmd, "output"))
         output(a, rest, paneSocket(), &out.interface, &err.interface)
@@ -295,17 +297,17 @@ pub fn run(args: []const [:0]const u8) u8 {
     else if (std.mem.eql(u8, cmd, "shell"))
         shell(a, rest, paneSocket(), paneId(), &out.interface, &err.interface)
     else if (std.mem.eql(u8, cmd, "send")) code: {
-        const stdin = std.fs.File.stdin();
+        const stdin = std.Io.File.stdin();
         var in_buf: [4096]u8 = undefined;
-        var in = stdin.reader(&in_buf);
-        const piped = if (stdin.isTty()) null else &in.interface;
+        var in = stdin.readerStreaming(sys.io(), &in_buf);
+        const piped = if (stdin.isTty(sys.io()) catch false) null else &in.interface;
         break :code send(a, rest, paneSocket(), paneId(), socketDir(), piped, &out.interface, &err.interface);
     }
     else if (std.mem.eql(u8, cmd, "close")) code: {
-        const stdin = std.fs.File.stdin();
+        const stdin = std.Io.File.stdin();
         var in_buf: [256]u8 = undefined;
-        var in = stdin.reader(&in_buf);
-        const tty = if (stdin.isTty()) &in.interface else null;
+        var in = stdin.readerStreaming(sys.io(), &in_buf);
+        const tty = if (stdin.isTty(sys.io()) catch false) &in.interface else null;
         const where: ?*const fn (std.mem.Allocator) hypr.Workspaces = if (hypr.available()) hypr.roostWorkspaces else null;
         break :code closeAll(a, rest, socketDir(), paneSocket(), closedFile(a), tty, &out.interface, &err.interface, pidGone, where, .{ .now = reopenNow, .later = reopenLater });
     } else if (std.mem.eql(u8, cmd, "reload"))
@@ -891,12 +893,12 @@ fn send(
 fn findWindow(a: std.mem.Allocator, dir: []const u8, want: []const u8, err: *std.Io.Writer) ?[]const u8 {
     const windows = collect(a, dir) catch &.{};
     const by_path = std.mem.indexOfScalar(u8, want, '/') != null;
-    const path_want = std.mem.trimRight(u8, want, "/");
+    const path_want = std.mem.trimEnd(u8, want, "/");
     var found: ?control.Status = null;
     var count: usize = 0;
     for (windows) |w| {
         const hit = if (by_path)
-            w.project.len > 0 and std.mem.eql(u8, std.mem.trimRight(u8, w.project, "/"), path_want)
+            w.project.len > 0 and std.mem.eql(u8, std.mem.trimEnd(u8, w.project, "/"), path_want)
         else
             w.name.len > 0 and std.ascii.eqlIgnoreCase(w.name, want);
         if (!hit) continue;
@@ -930,13 +932,13 @@ fn paneId() u32 {
 }
 
 fn exists(path: []const u8) bool {
-    std.fs.accessAbsolute(path, .{}) catch return false;
+    std.Io.Dir.accessAbsolute(sys.io(), path, .{}) catch return false;
     return true;
 }
 
 /// The caller's directory, or `/` when it's gone.
 fn cwdOrRoot(a: std.mem.Allocator) []const u8 {
-    return std.process.getCwdAlloc(a) catch "/";
+    return std.process.currentPathAlloc(sys.io(), a) catch "/";
 }
 
 /// Where `roost close --all` keeps the projects it closed.
@@ -946,7 +948,7 @@ fn closedFile(a: std.mem.Allocator) ?[]const u8 {
 
 /// True once `pid` has exited.
 fn pidGone(pid: i32) bool {
-    posix.kill(pid, 0) catch |e| return e == error.ProcessNotFound;
+    posix.kill(pid, @enumFromInt(0)) catch |e| return e == error.ProcessNotFound;
     return false;
 }
 
@@ -1208,16 +1210,16 @@ fn closeOne(a: std.mem.Allocator, dir: []const u8, pid: i32, gone: *const fn (i3
     var waited: u32 = 0;
     while (waited < close_wait_ms) : (waited += 50) {
         if (gone(pid)) return true;
-        std.Thread.sleep(50 * std.time.ns_per_ms);
+        sys.sleep(50 * std.time.ns_per_ms);
     }
     return gone(pid);
 }
 
 fn saveClosed(a: std.mem.Allocator, path: []const u8, windows: []const resume_core.Closed.Window) !void {
-    if (std.fs.path.dirname(path)) |d| try std.fs.cwd().makePath(d);
+    if (std.fs.path.dirname(path)) |d| try std.Io.Dir.cwd().createDirPath(sys.io(), d);
     var text: std.Io.Writer.Allocating = .init(a);
     try (resume_core.Closed{ .windows = windows }).write(&text.writer);
-    try std.fs.cwd().writeFile(.{ .sub_path = path, .data = text.written() });
+    try std.Io.Dir.cwd().writeFile(sys.io(), .{ .sub_path = path, .data = text.written() });
 }
 
 /// Puts reopened windows back where they were. `before` runs ahead of
@@ -1258,7 +1260,7 @@ fn reopen(
         out.writeAll(nothing) catch {};
         return 1;
     };
-    const text = std.fs.cwd().readFileAlloc(a, path, 1024 * 1024) catch {
+    const text = std.Io.Dir.cwd().readFileAlloc(sys.io(), path, a, .limited(1024 * 1024)) catch {
         out.writeAll(nothing) catch {};
         return 1;
     };
@@ -1300,7 +1302,7 @@ fn reopen(
         out.flush() catch {};
         p.after(a, dir, placed.items);
     };
-    if (!failed) std.fs.cwd().deleteFile(path) catch {};
+    if (!failed) std.Io.Dir.cwd().deleteFile(sys.io(), path) catch {};
     if (opened == 0 and !failed) out.writeAll("Every window was already open.\n") catch {};
     return if (failed) 1 else 0;
 }
@@ -1337,7 +1339,7 @@ fn hyprAfter(a: std.mem.Allocator, dir: []const u8, placed: []const Placed) void
             if (pids[k] == 0) missing += 1;
         }
         if (missing == 0) break;
-        std.Thread.sleep(250 * std.time.ns_per_ms);
+        sys.sleep(250 * std.time.ns_per_ms);
     }
     // Move any the rule missed: a title that didn't match, say.
     const where = hypr.roostWorkspaces(a);
@@ -1356,25 +1358,19 @@ fn hyprAfter(a: std.mem.Allocator, dir: []const u8, placed: []const Placed) void
 /// conversations (ROOST_RESUME_SAVED). Like the window's own "open in a new
 /// window": `setsid` in the background, so it outlives this command.
 fn launchWindow(a: std.mem.Allocator, project: []const u8) bool {
-    const exe = std.fs.selfExePathAlloc(a) catch return false;
-    var env = std.process.getEnvMap(a) catch return false;
+    const exe = std.process.executablePathAlloc(sys.io(), a) catch return false;
+    var env = sys.envMap(a) catch return false;
     env.put("ROOST_PROJECT", project) catch return false;
     env.put("ROOST_RESUME_SAVED", "1") catch return false;
     // This shell may be a pane of a window that's gone, or another window's:
     // the new window sets its own.
-    inline for (.{ "ROOST_SOCK", "ROOST_PANE", "ROOST_PROTOCOL", "GIO_LAUNCHED_DESKTOP_FILE_PID", reopen_after_env }) |k| env.remove(k);
-    var child = std.process.Child.init(&.{
+    inline for (.{ "ROOST_SOCK", "ROOST_PANE", "ROOST_PROTOCOL", "GIO_LAUNCHED_DESKTOP_FILE_PID", reopen_after_env }) |k| _ = env.swapRemove(k);
+    const term = sys.spawnAndWait(&.{
         "/bin/sh", "-c",
         "setsid \"$1\" --gtk-single-instance=false </dev/null >/dev/null 2>&1 &",
         "sh",      exe,
-    }, a);
-    child.env_map = &env;
-    child.cwd = project;
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Ignore;
-    const term = child.spawnAndWait() catch return false;
-    return term == .Exited and term.Exited == 0;
+    }, project, &env) catch return false;
+    return term.success();
 }
 
 /// `roost reopen` for `close --all --reopen`, in this process.
@@ -1399,7 +1395,7 @@ fn reopenAfter() ?i32 {
 fn waitGone(pid: i32, max_ms: u32) void {
     var waited: u32 = 0;
     while (waited < max_ms and !pidGone(pid)) : (waited += 100) {
-        std.Thread.sleep(100 * std.time.ns_per_ms);
+        sys.sleep(100 * std.time.ns_per_ms);
     }
 }
 
@@ -1408,22 +1404,17 @@ fn waitGone(pid: i32, max_ms: u32) void {
 /// terminal to report to; if it fails, the list stays saved for a later
 /// `roost reopen`, and the bar still offers it.
 fn reopenLater(a: std.mem.Allocator, pid: i32) bool {
-    const exe = std.fs.selfExePathAlloc(a) catch return false;
-    var env = std.process.getEnvMap(a) catch return false;
+    const exe = std.process.executablePathAlloc(sys.io(), a) catch return false;
+    var env = sys.envMap(a) catch return false;
     var buf: [16]u8 = undefined;
     env.put(reopen_after_env, std.fmt.bufPrint(&buf, "{d}", .{pid}) catch return false) catch return false;
-    inline for (.{ "ROOST_SOCK", "ROOST_PANE", "ROOST_PROTOCOL" }) |k| env.remove(k);
-    var child = std.process.Child.init(&.{
+    inline for (.{ "ROOST_SOCK", "ROOST_PANE", "ROOST_PROTOCOL" }) |k| _ = env.swapRemove(k);
+    const term = sys.spawnAndWait(&.{
         "/bin/sh", "-c",
         "setsid \"$1\" reopen </dev/null >/dev/null 2>&1 &",
         "sh",      exe,
-    }, a);
-    child.env_map = &env;
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Ignore;
-    const term = child.spawnAndWait() catch return false;
-    return term == .Exited and term.Exited == 0;
+    }, null, &env) catch return false;
+    return term.success();
 }
 
 const Options = struct {
@@ -1505,7 +1496,7 @@ fn status(args: []const [:0]const u8, out: *std.Io.Writer, err: *std.Io.Writer) 
     // goes away and a write fails.
     var last: std.ArrayListUnmanaged(u8) = .empty;
     defer last.deinit(std.heap.page_allocator);
-    while (true) : (std.Thread.sleep(watch_interval_ms * std.time.ns_per_ms)) {
+    while (true) : (sys.sleep(watch_interval_ms * std.time.ns_per_ms)) {
         _ = arena.reset(.retain_capacity);
         const windows = collect(a, dir) catch continue;
         var line: std.Io.Writer.Allocating = .init(a);
@@ -1532,10 +1523,10 @@ fn socketDir() []const u8 {
 /// list stays put; windows that didn't say go last.
 fn collect(arena: std.mem.Allocator, dir_path: []const u8) ![]control.Status {
     var list: std.ArrayListUnmanaged(control.Status) = .empty;
-    var dir = std.fs.openDirAbsolute(dir_path, .{ .iterate = true }) catch return list.items;
-    defer dir.close();
+    var dir = std.Io.Dir.openDirAbsolute(sys.io(), dir_path, .{ .iterate = true }) catch return list.items;
+    defer dir.close(sys.io());
     var it = dir.iterate();
-    while (try it.next()) |entry| {
+    while (try it.next(sys.io())) |entry| {
         const pid = control.socketPid(entry.name) orelse continue;
         if (entry.kind != .unix_domain_socket and entry.kind != .unknown) continue;
         const path = try std.fs.path.join(arena, &.{ dir_path, entry.name });
@@ -1570,7 +1561,7 @@ fn askStatus(arena: std.mem.Allocator, path: []const u8, pid: i32) ?control.Stat
 /// Send `request` to the socket at `path` and read the reply until the window
 /// closes the connection. Each send and read gets `timeout_ms`.
 fn ask(arena: std.mem.Allocator, path: []const u8, request: []const u8, timeout_ms: u32) ![]u8 {
-    const addr = std.net.Address.initUnix(path) catch return error.NoWindow;
+    const addr = posix.UnixAddress.init(path) catch return error.NoWindow;
     const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0) catch return error.NoWindow;
     defer posix.close(fd);
     const timeout: posix.timeval = .{
@@ -1579,7 +1570,7 @@ fn ask(arena: std.mem.Allocator, path: []const u8, request: []const u8, timeout_
     };
     posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch {};
     posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&timeout)) catch {};
-    posix.connect(fd, &addr.any, addr.getOsSockLen()) catch return error.NoWindow;
+    posix.connect(fd, addr.any(), addr.len()) catch return error.NoWindow;
     var sent: usize = 0;
     while (sent < request.len) {
         // NOSIGNAL: a window that hangs up first must not kill us with SIGPIPE.
@@ -1712,10 +1703,10 @@ fn fakeWindow(fd: posix.socket_t, want: []const u8, reply: []const u8) void {
 }
 
 fn listen(path: []const u8) !posix.socket_t {
-    const addr = try std.net.Address.initUnix(path);
+    const addr = try posix.UnixAddress.init(path);
     const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
     errdefer posix.close(fd);
-    try posix.bind(fd, &addr.any, addr.getOsSockLen());
+    try posix.bind(fd, addr.any(), addr.len());
     try posix.listen(fd, 1);
     return fd;
 }
@@ -1724,7 +1715,7 @@ test "collect: windows that answer, an older one, and dead sockets" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
     // Socket paths max out at 108 bytes; skip on a machine with a deep temp dir.
     if (dir.len + "/roost-1234.sock".len >= 108) return error.SkipZigTest;
 
@@ -1746,10 +1737,10 @@ test "collect: windows that answer, an older one, and dead sockets" {
     // Bound but never listening: what a window that died leaves behind.
     const dead = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
     defer posix.close(dead);
-    const dead_addr = try std.net.Address.initUnix(at(a, dir, "roost-44.sock"));
-    try posix.bind(dead, &dead_addr.any, dead_addr.getOsSockLen());
+    const dead_addr = try posix.UnixAddress.init(at(a, dir, "roost-44.sock"));
+    try posix.bind(dead, dead_addr.any(), dead_addr.len());
     // Not a window's socket at all.
-    try tmp.dir.writeFile(.{ .sub_path = "roost-55.sock.txt", .data = "" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "roost-55.sock.txt", .data = "" });
 
     const threads = [_]std.Thread{
         try .spawn(.{}, fakeWindow, .{ zed, "status\n", "{\"pid\":11,\"project\":\"/z/zed\",\"name\":\"zed\",\"branch\":\"main\",\"state\":\"working\",\"task\":\"Fix login redirect\"}\n" }),
@@ -1794,7 +1785,7 @@ fn scratchAgainst(
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
     if (dir.len + "/roost-1.sock".len >= 108) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1819,7 +1810,7 @@ fn handoffAgainst(
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
     if (dir.len + "/roost-1.sock".len >= 108) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1856,7 +1847,7 @@ fn prAgainst(
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
     if (dir.len + "/roost-1.sock".len >= 108) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -2047,9 +2038,9 @@ fn commandAgainst(
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
     if (dir.len + "/roost-1.sock".len >= 108) return error.SkipZigTest;
-    if (file) |f| try tmp.dir.writeFile(.{ .sub_path = f, .data = "x\n" });
+    if (file) |f| try tmp.dir.writeFile(sys.io(), .{ .sub_path = f, .data = "x\n" });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2263,7 +2254,7 @@ test "close --all: asks, saves the projects, and closes the caller's window last
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
     if (dir.len + "/roost-1234.sock".len >= 108) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -2298,7 +2289,7 @@ test "close --all: asks, saves the projects, and closes the caller's window last
     // The caller's own window closes too, ending its shell, so reopen from elsewhere.
     try testing.expect(std.mem.indexOf(u8, out.buffered(), "opening Roost from your launcher") != null);
     try testing.expectEqualStrings("", err.buffered());
-    const saved = try std.fs.cwd().readFileAlloc(a, file, 4096);
+    const saved = try std.Io.Dir.cwd().readFileAlloc(sys.io(), file, a, .limited(4096));
     try testing.expectEqualStrings("{\"windows\":[{\"project\":\"/p/app\",\"workspace\":\"3\"},{\"project\":\"/p/zed\",\"workspace\":\"\"}]}\n", saved);
 }
 
@@ -2314,7 +2305,7 @@ const TwoWindows = struct {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const dir = try a.dupe(u8, try tmp.dir.realpath(".", &dir_buf));
+        const dir = try a.dupe(u8, try sys.realpath(tmp.dir, ".", &dir_buf));
         if (dir.len + "/roost-1234.sock".len >= 108) return error.SkipZigTest;
         const replies = [2][]const u8{
             "{\"pid\":11,\"project\":\"/p/app\",\"name\":\"app\",\"branch\":\"main\",\"state\":\"working\"}\n",
@@ -2401,7 +2392,7 @@ test "close --all --reopen: when the reopen can't start, the caller's window sta
     try testing.expectEqual(@as(u8, 1), closeAll(a, &.{ "--all", "--reopen", "--yes" }, w.dir, own, file, null, &out, &err, alwaysGone, null, failing));
     try testing.expect(std.mem.indexOf(u8, err.buffered(), "this window stays open. Run roost reopen here") != null);
     // The list is still saved, for that reopen.
-    const saved = try std.fs.cwd().readFileAlloc(a, file, 4096);
+    const saved = try std.Io.Dir.cwd().readFileAlloc(sys.io(), file, a, .limited(4096));
     try testing.expect(std.mem.indexOf(u8, saved, "/p/zed") != null);
 }
 
@@ -2409,7 +2400,7 @@ test "reload --all: says what each window will do, the caller's own last" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
     if (dir.len + "/roost-1234.sock".len >= 108) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -2479,7 +2470,7 @@ test "close: needs --all, and --yes when there's no terminal; a no closes nothin
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
     if (dir.len + "/roost-1234.sock".len >= 108) return error.SkipZigTest;
     const fd = try listen(try std.fs.path.join(a, &.{ dir, "roost-33.sock" }));
     defer posix.close(fd);
@@ -2526,13 +2517,13 @@ test "reopen: opens what isn't open, skips what's gone, then forgets the list" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
     if (dir.len + "/roost-1234.sock".len >= 108) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.makePath("app");
-    try tmp.dir.makePath("site");
+    try tmp.dir.createDirPath(sys.io(), "app");
+    try tmp.dir.createDirPath(sys.io(), "site");
     const app = try std.fs.path.join(a, &.{ dir, "app" });
     const site = try std.fs.path.join(a, &.{ dir, "site" });
     const file = try std.fs.path.join(a, &.{ dir, "closed-windows.json" });
@@ -2577,7 +2568,7 @@ const FakeWindows = struct {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const dir = try a.dupe(u8, try tmp.dir.realpath(".", &dir_buf));
+        const dir = try a.dupe(u8, try sys.realpath(tmp.dir, ".", &dir_buf));
         if (dir.len + "/roost-1234.sock".len >= 108) return error.SkipZigTest;
         var w: FakeWindows = .{ .tmp = tmp, .dir = dir, .fds = try a.alloc(posix.socket_t, turns.len), .threads = try a.alloc(std.Thread, turns.len) };
         for (turns, 0..) |t, i| {

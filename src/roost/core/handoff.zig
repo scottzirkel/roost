@@ -16,6 +16,7 @@
 //! Plain std, so a Mac Roost can use it too.
 
 const std = @import("std");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 const held_text = @import("held_text.zig");
 const hook_msg = @import("hook_msg.zig");
@@ -74,24 +75,24 @@ fn fileName(buf: []u8, name: []const u8) []const u8 {
 /// Keep `text` at `file`, replacing what was there. It's written beside the
 /// file first and moved into place, so a crash never leaves half a handoff.
 pub fn save(file: []const u8, text: []const u8) !void {
-    if (std.fs.path.dirname(file)) |dir| try std.fs.cwd().makePath(dir);
+    if (std.fs.path.dirname(file)) |dir| try std.Io.Dir.cwd().createDirPath(sys.io(), dir);
     var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
     const tmp = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{file});
     {
-        const f = try std.fs.cwd().createFile(tmp, .{});
-        defer f.close();
-        try f.writeAll(text);
-        if (text.len == 0 or text[text.len - 1] != '\n') try f.writeAll("\n");
+        const f = try std.Io.Dir.cwd().createFile(sys.io(), tmp, .{});
+        defer f.close(sys.io());
+        try f.writeStreamingAll(sys.io(), text);
+        if (text.len == 0 or text[text.len - 1] != '\n') try f.writeStreamingAll(sys.io(), "\n");
     }
-    try std.fs.cwd().rename(tmp, file);
+    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), file, sys.io());
 }
 
 /// When the handoff at `file` was saved, in seconds since 1970, or null
 /// when there's none.
 pub fn savedAt(file: []const u8) ?i64 {
-    const st = std.fs.cwd().statFile(file) catch return null;
+    const st = std.Io.Dir.cwd().statFile(sys.io(), file, .{}) catch return null;
     if (st.kind != .file) return null;
-    return @intCast(@divFloor(st.mtime, std.time.ns_per_s));
+    return st.mtime.toSeconds();
 }
 
 /// How long ago `saved` was, at `now` (both in seconds), for people: "just
@@ -259,17 +260,17 @@ test "save: replaces the last one, and savedAt reads when" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const file = path(&buf, dir, null, "/home/me/app").?;
     try testing.expectEqual(@as(?i64, null), savedAt(file));
     try save(file, "first");
     try save(file, "second\n");
-    const text = try std.fs.cwd().readFileAlloc(testing.allocator, file, 1024);
+    const text = try std.Io.Dir.cwd().readFileAlloc(sys.io(), file, testing.allocator, .limited(1024));
     defer testing.allocator.free(text);
     try testing.expectEqualStrings("second\n", text);
     const at = savedAt(file).?;
-    try testing.expect(@abs(std.time.timestamp() - at) < 60);
+    try testing.expect(@abs(sys.timestamp() - at) < 60);
 }
 
 test "age and stamp: for people" {

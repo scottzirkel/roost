@@ -238,7 +238,7 @@ pub fn claudeInputEmpty(screen: []const u8) bool {
     var last: ?[]const u8 = null;
     var lines = std.mem.splitScalar(u8, screen, '\n');
     while (lines.next()) |line| {
-        const t = std.mem.trimLeft(u8, line, " ");
+        const t = std.mem.trimStart(u8, line, " ");
         if (std.mem.startsWith(u8, t, mark)) last = t[mark.len..];
     }
     const rest = last orelse return false;
@@ -250,8 +250,8 @@ pub fn claudeInputEmpty(screen: []const u8) bool {
 /// The pane header for an Agent pane: its status `badge`, plus how many
 /// texts wait.
 pub fn label(buf: []u8, badge: []const u8, waiting: usize) [:0]const u8 {
-    if (waiting == 0) return std.fmt.bufPrintZ(buf, "{s}", .{badge}) catch "Agent";
-    return std.fmt.bufPrintZ(buf, "{s} · {d} waiting", .{ badge, waiting }) catch "Agent";
+    if (waiting == 0) return std.fmt.bufPrintSentinel(buf, "{s}", .{badge}, 0) catch "Agent";
+    return std.fmt.bufPrintSentinel(buf, "{s} · {d} waiting", .{ badge, waiting }, 0) catch "Agent";
 }
 
 const testing = std.testing;

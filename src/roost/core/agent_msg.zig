@@ -116,7 +116,7 @@ pub const CleanError = error{ Empty, TooLong, NotText };
 /// `roost shell`, it may hold tabs and newlines but no other control
 /// character, so it can't break out of the paste that carries it.
 pub fn clean(text: []const u8) CleanError![]const u8 {
-    const t = std.mem.trimRight(u8, std.mem.trimLeft(u8, text, "\r\n"), " \t\r\n");
+    const t = std.mem.trimEnd(u8, std.mem.trimStart(u8, text, "\r\n"), " \t\r\n");
     if (t.len == 0) return error.Empty;
     if (t.len > max_bytes) return error.TooLong;
     if (!std.unicode.utf8ValidateSlice(t)) return error.NotText;
@@ -329,7 +329,7 @@ test "clean: blank lines go, control characters are refused" {
     try testing.expectError(error.NotText, clean("a\rb"));
     try testing.expectError(error.NotText, clean("a\x00b"));
     try testing.expectError(error.NotText, clean("\xff\xfe"));
-    const long = [_]u8{'a'} ** (max_bytes + 1);
+    const long: [max_bytes + 1]u8 = @splat('a');
     try testing.expectError(error.TooLong, clean(&long));
     try testing.expectEqualStrings("The message is too long. The limit is 64 KB.", cleanRefusal(error.TooLong));
 }

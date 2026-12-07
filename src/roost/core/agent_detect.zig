@@ -230,7 +230,7 @@ fn regionLines(region: Region, rule_lines: u8, in: Input) Lines {
 /// Case-insensitive substring test.
 fn lineHas(line: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
-    return std.ascii.indexOfIgnoreCase(line, needle) != null;
+    return std.ascii.findIgnoreCase(line, needle) != null;
 }
 
 /// Whether `line` starts with a spinner frame: a Braille-pattern codepoint

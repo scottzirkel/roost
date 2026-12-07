@@ -40,7 +40,9 @@
 //! `desktopNotification`).
 
 const std = @import("std");
-const posix = std.posix;
+const sys = @import("core/sys.zig");
+const process_env = @import("process_env.zig");
+const posix = @import("core/posix.zig");
 
 const gio = @import("gio");
 const glib = @import("glib");
@@ -128,7 +130,7 @@ pub const Server = struct {
 
         // Remove any stale socket file from a previous (crashed) run; otherwise
         // bind() fails with EADDRINUSE. Best-effort.
-        std.fs.deleteFileAbsolute(path) catch {};
+        std.Io.Dir.deleteFileAbsolute(sys.io(), path) catch {};
 
         const service = gio.SocketService.new();
         errdefer service.unref();
@@ -177,10 +179,10 @@ pub const Server = struct {
 
         // Export the path so every spawned pane (and the agent's hooks) can
         // reach us. MUST happen before the workspace spawns its panes.
-        _ = internal_os.setenv("ROOST_SOCK", path);
+        process_env.set("ROOST_SOCK", path);
         // The newest message format this build parses (see core/hook_msg.zig).
         // roost-notify only adds its newer fields when this says it may.
-        _ = internal_os.setenv("ROOST_PROTOCOL", "3");
+        process_env.set("ROOST_PROTOCOL", "3");
 
         log.info("ipc listening on {s} (exported as ROOST_SOCK)", .{path});
     }
@@ -190,7 +192,7 @@ pub const Server = struct {
         self.service.stop();
         self.service.as(gio.SocketListener).close();
         self.service.unref();
-        std.fs.deleteFileAbsolute(self.path) catch {};
+        std.Io.Dir.deleteFileAbsolute(sys.io(), self.path) catch {};
         self.alloc.free(self.path);
         self.* = undefined;
     }
@@ -283,7 +285,7 @@ pub const Server = struct {
         defer arena.deinit();
         const line = std.mem.trim(u8, raw, " \t\r\n");
         if (control.Request.parse(arena.allocator(), line)) |req| return self.answer(connection, req);
-        self.handle(std.mem.trimRight(u8, line[0..@min(line.len, max_hook_line)], " \t\r"));
+        self.handle(std.mem.trimEnd(u8, line[0..@min(line.len, max_hook_line)], " \t\r"));
     }
 
     /// Heap context for an in-flight async reply: keeps the connection alive
@@ -370,7 +372,7 @@ pub const Server = struct {
         var path_buf: [32]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return null;
         var buf: [512]u8 = undefined;
-        const stat = std.fs.cwd().readFile(path, &buf) catch return null;
+        const stat = std.Io.Dir.cwd().readFile(sys.io(), path, &buf) catch return null;
         return caller.parentFromStat(stat);
     }
 
@@ -472,7 +474,7 @@ pub const Server = struct {
             .refused => |why| return (control.Reply{ .@"error" = why }).write(w),
             .pane => |id| id,
         };
-        const framed = agent_msg.frame(self.alloc, s.text, s.from, same, std.crypto.random.int(u32)) catch
+        const framed = agent_msg.frame(self.alloc, s.text, s.from, same, sys.randomU32()) catch
             return (control.Reply{ .@"error" = "Roost ran out of memory." }).write(w);
         defer self.alloc.free(framed);
         // Named from the sender's side: "" when it's in this window.
@@ -593,7 +595,7 @@ pub const Server = struct {
         const p = self.project orelse return title;
         const name = p.displayName();
         if (name.len == 0) return title;
-        return std.fmt.bufPrintZ(&self.title_buf, "{s} — {s}", .{ name, title }) catch title;
+        return std.fmt.bufPrintSentinel(&self.title_buf, "{s} — {s}", .{ name, title }, 0) catch title;
     }
 
     /// Play a freedesktop event sound (e.g. `complete`, `message`) when the
@@ -623,7 +625,7 @@ pub const Server = struct {
 /// NUL-terminated). `logo` picks the popup's picture.
 pub fn notifyApp(gio_app: *gio.Application, id: [*:0]const u8, logo: NotifyLogo, title: [:0]const u8, body: []const u8) void {
     var body_buf: [1024]u8 = undefined;
-    const body_z = std.fmt.bufPrintZ(&body_buf, "{s}", .{body}) catch body_buf[0..0 :0];
+    const body_z = std.fmt.bufPrintSentinel(&body_buf, "{s}", .{body}, 0) catch body_buf[0..0 :0];
 
     const notification = gio.Notification.new(title);
     defer notification.unref();
@@ -681,10 +683,10 @@ fn socketDir() []const u8 {
 /// exclude our PID anyway to stay correct if the call site ever moves.
 pub fn liveSiblingExists() bool {
     const self_pid = std.os.linux.getpid();
-    var dir = std.fs.openDirAbsolute(socketDir(), .{ .iterate = true }) catch return false;
-    defer dir.close();
+    var dir = std.Io.Dir.openDirAbsolute(sys.io(), socketDir(), .{ .iterate = true }) catch return false;
+    defer dir.close(sys.io());
     var it = dir.iterate();
-    while (it.next() catch null) |entry| {
+    while (it.next(sys.io()) catch null) |entry| {
         const name = entry.name;
         if (!std.mem.startsWith(u8, name, "roost-")) continue;
         if (!std.mem.endsWith(u8, name, ".sock")) continue;
@@ -693,7 +695,7 @@ pub fn liveSiblingExists() bool {
         if (pid == self_pid) continue;
         // kill(pid, 0): no signal sent, just an existence/permission probe.
         // Success (or EPERM, which still means it exists) → a sibling is alive.
-        posix.kill(pid, 0) catch |err| switch (err) {
+        posix.kill(pid, @enumFromInt(0)) catch |err| switch (err) {
             error.PermissionDenied => return true,
             else => continue, // ESRCH (dead) or anything else → not this one
         };
@@ -713,8 +715,8 @@ pub fn liveSiblingExists() bool {
 /// the directory mid-iteration.
 pub fn sweepStaleSockets(alloc: std.mem.Allocator) void {
     const self_pid = std.os.linux.getpid();
-    var dir = std.fs.openDirAbsolute(socketDir(), .{ .iterate = true }) catch return;
-    defer dir.close();
+    var dir = std.Io.Dir.openDirAbsolute(sys.io(), socketDir(), .{ .iterate = true }) catch return;
+    defer dir.close(sys.io());
 
     var dead: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
@@ -723,7 +725,7 @@ pub fn sweepStaleSockets(alloc: std.mem.Allocator) void {
     }
 
     var it = dir.iterate();
-    while (it.next() catch null) |entry| {
+    while (it.next(sys.io()) catch null) |entry| {
         const name = entry.name;
         if (!std.mem.startsWith(u8, name, "roost-")) continue;
         if (!std.mem.endsWith(u8, name, ".sock")) continue;
@@ -732,7 +734,7 @@ pub fn sweepStaleSockets(alloc: std.mem.Allocator) void {
         if (pid == self_pid) continue;
 
         const alive = alive: {
-            posix.kill(pid, 0) catch |err| switch (err) {
+            posix.kill(pid, @enumFromInt(0)) catch |err| switch (err) {
                 error.PermissionDenied => break :alive true, // exists (other user)
                 else => break :alive false, // ESRCH → dead
             };
@@ -746,7 +748,7 @@ pub fn sweepStaleSockets(alloc: std.mem.Allocator) void {
 
     var removed: usize = 0;
     for (dead.items) |name| {
-        dir.deleteFile(name) catch continue;
+        dir.deleteFile(sys.io(), name) catch continue;
         removed += 1;
     }
     if (removed > 0) log.info("swept {d} stale roost socket(s)", .{removed});

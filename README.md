@@ -131,7 +131,7 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
 - **fontconfig, FreeType, HarfBuzz, libpng and zlib** from your system. Any
   GTK4 desktop already has them. Roost links these instead of Ghostty's bundled
   copies, so it shares one copy of each with GTK.
-- **[Zig](https://ziglang.org) 0.15.2** to build.
+- **[Zig](https://ziglang.org) 0.17** to build (0.17.0 or a later 0.17 release).
 - Optional but recommended: **[lazygit](https://github.com/jesseduffield/lazygit)**
   (Git pane) and **[Claude Code](https://claude.com/claude-code)** (`claude`, the
   Agent pane).
@@ -144,10 +144,6 @@ submodule:
 ```sh
 git clone --recurse-submodules https://github.com/scottzirkel/roost
 cd roost
-
-# One-time, only on Arch + Zig 0.15.2: work around the SFrame relocation
-# (Zig #31272) by forcing LLVM/LLD. Skips itself if not needed.
-scripts/patch-zig-linker.sh
 
 # Build: overlays our source onto the pinned Ghostty checkout and compiles.
 ./build.sh                       # -> vendor/ghostty/zig-out/bin/roost
@@ -642,7 +638,7 @@ src/roost/            the workspace: panes, tree, layout, git, IPC, scratchpad
 src/roost/core/       portable logic: std-only, no GTK (groundwork for macOS)
 src/main_roost.zig    thin entry point
 patches/              the one additive build.zig step
-scripts/              roost-notify (agent hooks), launcher, icon, toolchain patch
+scripts/              roost-notify (agent hooks), launcher, icon, checks
 vendor/ghostty/       Ghostty submodule (pinned, vanilla upstream)
 build.sh              overlay + build
 ```
@@ -651,15 +647,16 @@ More in [docs/architecture.md](docs/architecture.md).
 
 ## Status
 
-Roost is **early but usable**, and in daily use. What's next — moving to
-Ghostty 1.4, and a native macOS version — is in [ROADMAP.md](ROADMAP.md).
+Roost is **early but usable**, and in daily use. What's next — reading
+program status from agents, and a native macOS version — is in
+[ROADMAP.md](ROADMAP.md).
 
 ## Contributing
 
 Issues and PRs welcome. [docs/development.md](docs/development.md) covers
 building, testing and conventions. Keep the **additive gate** intact — Roost
 adds files and never edits Ghostty's source, so
-`git -C vendor/ghostty diff --name-only v1.3.1` should only ever show
+`git -C vendor/ghostty diff --name-only v1.4.0` should only ever show
 `build.zig`.
 
 ## License

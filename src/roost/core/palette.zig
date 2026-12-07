@@ -14,7 +14,7 @@ pub const Row = struct {
 /// substring match. An empty query shows everything.
 pub fn matches(query: []const u8, label: []const u8) bool {
     if (query.len == 0) return true;
-    return std.ascii.indexOfIgnoreCase(label, query) != null;
+    return std.ascii.findIgnoreCase(label, query) != null;
 }
 
 /// The row Enter runs for `query`, by index, or null for none. That's the

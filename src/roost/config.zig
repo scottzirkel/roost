@@ -10,6 +10,8 @@
 //! `load`/`save`.
 
 const std = @import("std");
+const sys = @import("core/sys.zig");
+const process_env = @import("process_env.zig");
 const Allocator = std.mem.Allocator;
 const internal_os = @import("../os/main.zig");
 
@@ -58,7 +60,7 @@ pub const Config = struct {
 
         const path = configPath(alloc) catch return cfg;
         defer alloc.free(path);
-        const bytes = std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024) catch |err| {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(sys.io(), path, alloc, .limited(64 * 1024)) catch |err| {
             if (err != error.FileNotFound) log.warn("could not read config '{s}' err={}", .{ path, err });
             return cfg;
         };
@@ -96,7 +98,7 @@ pub const Config = struct {
     pub fn setAgent(self: *Config, new_agent: []const u8) void {
         const trimmed = std.mem.trim(u8, new_agent, " \t");
         if (trimmed.len == 0) return;
-        const dup = self.alloc.dupeZ(u8, trimmed) catch return;
+        const dup = self.alloc.dupeSentinel(u8, trimmed, 0) catch return;
         if (self.agent_owned) self.alloc.free(self.agent);
         self.agent = dup;
         self.agent_owned = true;
@@ -191,7 +193,7 @@ pub const Config = struct {
         const path = try configPath(self.alloc);
         defer self.alloc.free(path);
         if (std.fs.path.dirname(path)) |dir| {
-            std.fs.cwd().makePath(dir) catch |err| switch (err) {
+            std.Io.Dir.cwd().createDirPath(sys.io(), dir) catch |err| switch (err) {
                 error.PathAlreadyExists => {},
                 else => return err,
             };
@@ -199,22 +201,21 @@ pub const Config = struct {
 
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(self.alloc);
-        const w = buf.writer(self.alloc);
-        try w.writeAll("# Roost configuration (key = value). Edit here or via Settings.\n\n");
-        try w.print("agent = {s}\n", .{self.agent});
-        try w.print("focus-follows-mouse = {s}\n", .{boolStr(self.focus_follows_mouse)});
-        try w.print("show-pane-titles = {s}\n", .{boolStr(self.show_pane_titles)});
-        try w.print("audio-notifications = {s}\n", .{boolStr(self.audio_notifications)});
-        try w.print("scratchpad-autosave = {s}\n", .{boolStr(self.scratchpad_autosave)});
+        try buf.appendSlice(self.alloc, "# Roost configuration (key = value). Edit here or via Settings.\n\n");
+        try buf.print(self.alloc, "agent = {s}\n", .{self.agent});
+        try buf.print(self.alloc, "focus-follows-mouse = {s}\n", .{boolStr(self.focus_follows_mouse)});
+        try buf.print(self.alloc, "show-pane-titles = {s}\n", .{boolStr(self.show_pane_titles)});
+        try buf.print(self.alloc, "audio-notifications = {s}\n", .{boolStr(self.audio_notifications)});
+        try buf.print(self.alloc, "scratchpad-autosave = {s}\n", .{boolStr(self.scratchpad_autosave)});
         // Empty = per-project default (<project>/.roost/scratchpad.md).
-        try w.print("scratchpad-path = {s}\n", .{self.scratchpad_override orelse ""});
+        try buf.print(self.alloc, "scratchpad-path = {s}\n", .{self.scratchpad_override orelse ""});
         // Empty = default monospace.
-        try w.print("scratchpad-font-family = {s}\n", .{self.scratchpad_font_family orelse ""});
+        try buf.print(self.alloc, "scratchpad-font-family = {s}\n", .{self.scratchpad_font_family orelse ""});
         // Empty = inherit the GTK default size.
         if (self.scratchpad_font_size) |sz| {
-            try w.print("scratchpad-font-size = {d}\n", .{sz});
+            try buf.print(self.alloc, "scratchpad-font-size = {d}\n", .{sz});
         } else {
-            try w.writeAll("scratchpad-font-size = \n");
+            try buf.appendSlice(self.alloc, "scratchpad-font-size = \n");
         }
 
         // Write atomically (temp + rename) so a torn write — crash, power loss,
@@ -222,9 +223,9 @@ pub const Config = struct {
         // revert every setting to defaults on the next launch.
         const tmp = try std.fmt.allocPrint(self.alloc, "{s}.tmp", .{path});
         defer self.alloc.free(tmp);
-        errdefer std.fs.cwd().deleteFile(tmp) catch {};
-        try std.fs.cwd().writeFile(.{ .sub_path = tmp, .data = buf.items });
-        try std.fs.cwd().rename(tmp, path);
+        errdefer std.Io.Dir.cwd().deleteFile(sys.io(), tmp) catch {};
+        try std.Io.Dir.cwd().writeFile(sys.io(), .{ .sub_path = tmp, .data = buf.items });
+        try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, sys.io());
         log.info("saved config ({d} bytes)", .{buf.items.len});
     }
 };
@@ -252,21 +253,21 @@ fn resolvePath(alloc: Allocator, path: []const u8) ?[]const u8 {
     // would be used verbatim as a real path → a directory literally named "~").
     var rel = path;
     if (std.mem.startsWith(u8, path, "~/")) {
-        if (std.posix.getenv("HOME")) |home| {
+        if (sys.getenv("HOME")) |home| {
             return std.fs.path.join(alloc, &.{ home, path[2..] }) catch null;
         }
         rel = path[2..];
     }
     if (std.fs.path.isAbsolute(rel)) return alloc.dupe(u8, rel) catch null;
     // Relative: make absolute against the cwd (fall back to the raw path).
-    const cwd = std.fs.cwd().realpathAlloc(alloc, ".") catch return alloc.dupe(u8, rel) catch null;
+    const cwd = std.Io.Dir.cwd().realPathFileAlloc(sys.io(), ".", alloc) catch return alloc.dupe(u8, rel) catch null;
     defer alloc.free(cwd);
     return std.fs.path.join(alloc, &.{ cwd, rel }) catch alloc.dupe(u8, rel) catch null;
 }
 
 /// `<xdg-config>/roost/config`. Caller frees.
 fn configPath(alloc: Allocator) ![]u8 {
-    const dir = try internal_os.xdg.config(alloc, .{ .subdir = "roost" });
+    const dir = try process_env.configDir(alloc);
     defer alloc.free(dir);
     return std.fs.path.join(alloc, &.{ dir, "config" });
 }

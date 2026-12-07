@@ -31,8 +31,8 @@ pub const Busy = struct {
     editor: bool = false,
 
     pub fn idle(self: Busy) bool {
-        inline for (std.meta.fields(Busy)) |f| {
-            if (@field(self, f.name)) return false;
+        inline for (@typeInfo(Busy).@"struct".field_names) |name| {
+            if (@field(self, name)) return false;
         }
         return true;
     }

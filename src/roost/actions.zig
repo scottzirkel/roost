@@ -18,6 +18,7 @@
 //!   ] }
 
 const std = @import("std");
+const sys = @import("core/sys.zig");
 const Allocator = std.mem.Allocator;
 
 const log = std.log.scoped(.roost_actions);
@@ -90,7 +91,7 @@ fn readFromDir(alloc: Allocator, dir: ?[]const u8, rel: []const u8) []Action {
     const d = dir orelse return &.{};
     const path = std.fs.path.join(alloc, &.{ d, rel }) catch return &.{};
     defer alloc.free(path);
-    const bytes = std.fs.cwd().readFileAlloc(alloc, path, 256 * 1024) catch |err| {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(sys.io(), path, alloc, .limited(256 * 1024)) catch |err| {
         if (err != error.FileNotFound) log.warn("could not read actions '{s}' err={}", .{ path, err });
         return &.{};
     };
@@ -212,9 +213,9 @@ pub fn freeActions(alloc: Allocator, actions: []const Action) void {
 /// An empty `project` means no prefix. Overflow drops the prefix, not the popup.
 pub fn popupTitle(buf: []u8, project: []const u8, label: []const u8, verdict: []const u8) [:0]const u8 {
     if (project.len > 0) {
-        if (std.fmt.bufPrintZ(buf, "{s} — {s}: {s}", .{ project, label, verdict })) |t| return t else |_| {}
+        if (std.fmt.bufPrintSentinel(buf, "{s} — {s}: {s}", .{ project, label, verdict }, 0)) |t| return t else |_| {}
     }
-    return std.fmt.bufPrintZ(buf, "{s}: {s}", .{ label, verdict }) catch "Action";
+    return std.fmt.bufPrintSentinel(buf, "{s}: {s}", .{ label, verdict }, 0) catch "Action";
 }
 
 // ---------------------------------------------------------------------------
@@ -308,30 +309,30 @@ test "popupTitle: project prefix, none without a project, overflow drops it" {
     try std.testing.expectEqualStrings("tests: passed", popupTitle(&buf, "", "tests", "passed"));
 
     // Prefix doesn't fit but the bare title does: keep the bare title.
-    const long_project = "p" ** 60;
-    try std.testing.expectEqualStrings("tests: failed", popupTitle(&buf, long_project, "tests", "failed"));
+    const long_project: [60]u8 = @splat('p');
+    try std.testing.expectEqualStrings("tests: failed", popupTitle(&buf, &long_project, "tests", "failed"));
 
     // Nothing fits: still a popup, with a generic title.
-    const long_label = "l" ** 70;
-    try std.testing.expectEqualStrings("Action", popupTitle(&buf, "roost", long_label, "failed"));
+    const long_label: [70]u8 = @splat('l');
+    try std.testing.expectEqualStrings("Action", popupTitle(&buf, "roost", &long_label, "failed"));
 }
 
 test "load: services, and a project file can't claim to be your own" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.makePath("cfg");
-    try tmp.dir.makePath("proj/.roost");
-    try tmp.dir.writeFile(.{ .sub_path = "cfg/actions.json", .data =
+    try tmp.dir.createDirPath(sys.io(), "cfg");
+    try tmp.dir.createDirPath(sys.io(), "proj/.roost");
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "cfg/actions.json", .data =
         \\{ "actions": [ { "label": "Notes sync", "command": "sync-notes", "service": true } ] }
     });
-    try tmp.dir.writeFile(.{ .sub_path = "proj/.roost/actions.json", .data =
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "proj/.roost/actions.json", .data =
         \\{ "actions": [
         \\  { "label": "Web", "command": "npm run dev", "service": true, "from_project": false },
         \\  { "label": "Tests", "command": "npm test" }
         \\] }
     });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = try tmp.dir.realpath(".", &buf);
+    const root = try sys.realpath(tmp.dir, ".", &buf);
     const a = std.testing.allocator;
     const cfg = try std.fs.path.join(a, &.{ root, "cfg" });
     defer a.free(cfg);

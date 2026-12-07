@@ -1738,7 +1738,8 @@ test "an Agent pane's own folder saves, reads back, and is checked" {
     const rel = try parse(arena.allocator(), "{\"type\":\"leaf\",\"role\":\"agent\",\"dir\":\"wt/x\"}");
     try testing.expectEqualStrings("", rel.leaf.dir);
     var d: PaneDir = .{};
-    d.set("x" ** 2000);
+    const long: [2000]u8 = @splat('x');
+    d.set(&long);
     try testing.expectEqual(@as(u16, 0), d.len);
 }
 
@@ -1902,8 +1903,7 @@ test "directions and orientations" {
 }
 
 test "agent status and detected state map both ways" {
-    inline for (std.meta.fields(AgentStatus)) |field| {
-        const s: AgentStatus = @enumFromInt(field.value);
+    for (std.enums.values(AgentStatus)) |s| {
         try testing.expectEqual(s, AgentStatus.fromDetect(s.toDetect()).?);
     }
     try testing.expect(AgentStatus.fromDetect(.unknown) == null);

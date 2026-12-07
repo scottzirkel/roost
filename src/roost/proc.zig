@@ -7,6 +7,7 @@
 //! worker thread and marshal the result back via `glib.idleAdd`.
 
 const std = @import("std");
+const sys = @import("core/sys.zig");
 const Allocator = std.mem.Allocator;
 
 const log = std.log.scoped(.roost_proc);
@@ -30,35 +31,17 @@ pub const Output = struct {
 /// stdout+stderr (both owned by `alloc`). Returns an error only if the process
 /// could not be spawned or its pipes could not be read.
 pub fn run(alloc: Allocator, argv: []const []const u8, cwd: ?[]const u8) !Output {
-    var child = std.process.Child.init(argv, alloc);
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    child.cwd = cwd;
-
-    var stdout: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer stdout.deinit(alloc);
-    var stderr: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer stderr.deinit(alloc);
-
-    try child.spawn();
-    // Reap the child on any failure between here and wait(): collectOutput can
-    // error (StreamTooLong on >1MiB, or a pipe read failure) and would otherwise
-    // leak the child's two pipe fds + a zombie. Mirrors std's own Child.run.
-    errdefer _ = child.kill() catch {};
-    // collectOutput must precede wait(): it drains the pipes the child writes.
-    try child.collectOutput(alloc, &stdout, &stderr, 1024 * 1024);
-    const term = try child.wait();
-
-    const code: u8 = switch (term) {
-        .Exited => |c| c,
+    // std's run reaps the child on any failure, and fails past 1 MiB of
+    // either stream.
+    const r = try std.process.run(alloc, sys.io(), .{
+        .argv = argv,
+        .cwd = if (cwd) |c| .{ .path = c } else .inherit,
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    const code: u8 = switch (r.term) {
+        .exited => |c| c,
         else => 1,
     };
-    // Bind the first owned slice to a local with its own errdefer: toOwnedSlice
-    // empties the ArrayList (so the `stdout.deinit` errdefer above no longer frees
-    // anything), and if the *second* toOwnedSlice then OOMs, this slice would
-    // otherwise leak with no owner.
-    const out = try stdout.toOwnedSlice(alloc);
-    errdefer alloc.free(out);
-    const err = try stderr.toOwnedSlice(alloc);
-    return .{ .code = code, .stdout = out, .stderr = err };
+    return .{ .code = code, .stdout = r.stdout, .stderr = r.stderr };
 }

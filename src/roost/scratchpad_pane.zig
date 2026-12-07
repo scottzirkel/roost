@@ -19,6 +19,7 @@
 //! CSS class (see app.zig).
 
 const std = @import("std");
+const sys = @import("core/sys.zig");
 const Allocator = std.mem.Allocator;
 
 const adw = @import("adw");
@@ -252,7 +253,7 @@ pub const ScratchpadPane = struct {
             buffer.getEndIter(&end); // the prior insert invalidated `end`
         }
 
-        const z = self.alloc.dupeZ(u8, bytes) catch return;
+        const z = self.alloc.dupeSentinel(u8, bytes, 0) catch return;
         defer self.alloc.free(z);
         buffer.insert(&end, z.ptr, @intCast(bytes.len));
 
@@ -277,7 +278,7 @@ pub const ScratchpadPane = struct {
     /// line before it unless the buffer is empty, and a newline after. One
     /// user action, so a single Ctrl+Z takes the whole append back.
     pub fn appendBlock(self: *ScratchpadPane, bytes: []const u8) void {
-        const text = std.mem.trimRight(u8, bytes, "\n");
+        const text = std.mem.trimEnd(u8, bytes, "\n");
         if (text.len == 0) return;
         const buffer = self.text_view.getBuffer();
 
@@ -315,14 +316,14 @@ pub const ScratchpadPane = struct {
         if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return null;
         const dir = try backups.dirFor(alloc, path);
         defer alloc.free(dir);
-        return try backups.save(alloc, dir, text, std.time.milliTimestamp());
+        return try backups.save(alloc, dir, text, sys.milliTimestamp());
     }
 
     /// Swap the whole buffer for `bytes` (`roost scratch replace`), ending in
     /// one newline, or empty it when `bytes` is empty. One user action, so a
     /// single Ctrl+Z brings the old text back.
     pub fn replaceAll(self: *ScratchpadPane, bytes: []const u8) void {
-        const text = std.mem.trimRight(u8, bytes, "\n");
+        const text = std.mem.trimEnd(u8, bytes, "\n");
         const z = std.fmt.allocPrintSentinel(self.alloc, "{s}{s}", .{ text, if (text.len > 0) "\n" else "" }, 0) catch return;
         defer self.alloc.free(z);
         const buffer = self.text_view.getBuffer();
@@ -476,7 +477,7 @@ pub const ScratchpadPane = struct {
             if (scratch_sync.needsBackupBeforeWrite(self.last_disk, disk, text)) {
                 if (backups.dirFor(self.alloc, path)) |dir| {
                     defer self.alloc.free(dir);
-                    if (backups.save(self.alloc, dir, disk, std.time.milliTimestamp())) |b| {
+                    if (backups.save(self.alloc, dir, disk, sys.milliTimestamp())) |b| {
                         defer self.alloc.free(b);
                         log.warn("scratchpad '{s}' changed on disk while it had unsaved typing; old text saved to '{s}'", .{ path, b });
                     } else |err| log.warn("could not back up outside change to '{s}' err={}", .{ path, err });
@@ -501,8 +502,8 @@ pub const ScratchpadPane = struct {
     fn startMonitor(self: *ScratchpadPane) void {
         const path = self.path orelse return;
         // The watch is on the folder entry, so the folder must exist.
-        if (std.fs.path.dirname(path)) |dir| std.fs.cwd().makePath(dir) catch {};
-        const z = self.alloc.dupeZ(u8, path) catch return;
+        if (std.fs.path.dirname(path)) |dir| std.Io.Dir.cwd().createDirPath(sys.io(), dir) catch {};
+        const z = self.alloc.dupeSentinel(u8, path, 0) catch return;
         defer self.alloc.free(z);
         const file = gio.File.newForPath(z.ptr);
         defer file.as(gobject.Object).unref();
@@ -573,7 +574,7 @@ pub const ScratchpadPane = struct {
         const vadj = self.scrolled.getVadjustment();
         self.scroll_value = vadj.getValue();
 
-        const z = self.alloc.dupeZ(u8, bytes) catch return;
+        const z = self.alloc.dupeSentinel(u8, bytes, 0) catch return;
         defer self.alloc.free(z);
         self.loading = true;
         buffer.setText(z.ptr, @intCast(z.len));
@@ -765,7 +766,7 @@ fn loadInto(alloc: Allocator, buffer: *gtk.TextBuffer, path: []const u8) ?[]u8 {
 
 /// The file's bytes, or null when it is missing or unreadable.
 fn readDisk(alloc: Allocator, path: []const u8) ?[:0]u8 {
-    return std.fs.cwd().readFileAllocOptions(alloc, path, 8 * 1024 * 1024, null, .of(u8), 0) catch |err| {
+    return std.Io.Dir.cwd().readFileAllocOptions(sys.io(), path, alloc, .limited(8 * 1024 * 1024), .of(u8), 0) catch |err| {
         if (err != error.FileNotFound) log.warn("could not read scratchpad '{s}' err={}", .{ path, err });
         return null;
     };
@@ -776,7 +777,7 @@ fn readDisk(alloc: Allocator, path: []const u8) ?[:0]u8 {
 /// anything else Roost stows there) never shows up in the project's git status.
 fn writeScratch(alloc: Allocator, path: []const u8, text: []const u8) !void {
     if (std.fs.path.dirname(path)) |dir| {
-        std.fs.cwd().makePath(dir) catch |err| switch (err) {
+        std.Io.Dir.cwd().createDirPath(sys.io(), dir) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
         };
@@ -787,9 +788,9 @@ fn writeScratch(alloc: Allocator, path: []const u8, text: []const u8) !void {
     // the target so readers only ever see a complete file.
     const tmp = try std.fmt.allocPrint(alloc, "{s}.tmp", .{path});
     defer alloc.free(tmp);
-    errdefer std.fs.cwd().deleteFile(tmp) catch {};
-    try std.fs.cwd().writeFile(.{ .sub_path = tmp, .data = text });
-    try std.fs.cwd().rename(tmp, path);
+    errdefer std.Io.Dir.cwd().deleteFile(sys.io(), tmp) catch {};
+    try std.Io.Dir.cwd().writeFile(sys.io(), .{ .sub_path = tmp, .data = text });
+    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, sys.io());
 }
 
 /// Ensure `<dir>/.gitignore` exists containing `*` (so the dir ignores its own
@@ -797,8 +798,8 @@ fn writeScratch(alloc: Allocator, path: []const u8, text: []const u8) !void {
 fn ensureSelfIgnore(alloc: Allocator, dir: []const u8) void {
     const gi = std.fs.path.join(alloc, &.{ dir, ".gitignore" }) catch return;
     defer alloc.free(gi);
-    std.fs.cwd().access(gi, .{}) catch {
-        std.fs.cwd().writeFile(.{ .sub_path = gi, .data = "*\n" }) catch {};
+    std.Io.Dir.cwd().access(sys.io(), gi, .{}) catch {
+        std.Io.Dir.cwd().writeFile(sys.io(), .{ .sub_path = gi, .data = "*\n" }) catch {};
     };
 }
 

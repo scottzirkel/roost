@@ -5,15 +5,12 @@ How to build, test and debug Roost. For how it's designed, see
 
 ## Toolchain
 
-- **Zig 0.15.2 exactly.** Ghostty 1.3.1 needs the 0.15 line, and Arch's `zig`
-  package is newer. Use the official 0.15.2 tarball.
+- **Zig 0.17.** Ghostty 1.4 needs the 0.17 line: 0.17.0 or a later 0.17
+  release. Use the official tarball if your distribution's `zig` is another
+  version. `build.sh` and `scripts/test.sh` run the `zig` on your `PATH`, or
+  the one named in `ZIG`.
 - **Build tools:** `blueprint-compiler` and `gobject-introspection`, plus the
   GTK4 and libadwaita development files. The icon script needs `rsvg-convert`.
-- **Arch linker workaround.** Arch's glibc ships an object file that Zig
-  0.15.2's own linker rejects (Zig issue #31272). `scripts/patch-zig-linker.sh`
-  patches your local Zig to use LLVM and LLD instead; it needs both, since LLD
-  alone crashes the compiler. Re-run it after reinstalling Zig. It edits Zig,
-  not Ghostty, so the gate stays clean.
 
 ## Build
 
@@ -29,7 +26,10 @@ How to build, test and debug Roost. For how it's designed, see
 4. resets and re-applies `patches/build.zig.patch`,
 5. compiles the bundled icons into a GResource,
 6. writes `src/roost/build_info.zig` with the clone's path, and
-7. runs `zig build roost` with the system font and image libraries.
+7. runs `zig build roost` with the system font and image libraries. That
+   also installs Ghostty's shell integration, terminfo and themes under
+   `share/`, next to `bin/roost`, where Ghostty looks for them. Without them a
+   pane gets no shell integration, and `roost shell` can't follow it.
 
 Edit source in the parent repo's `src/roost/`; the submodule only holds
 symlinks. The submodule shows as dirty after a build, which is expected.
@@ -63,14 +63,14 @@ Run these before committing:
 
 ```sh
 scripts/test.sh                                  # core check + every unit test
-git -C vendor/ghostty diff --name-only v1.3.1    # must print only build.zig
+git -C vendor/ghostty diff --name-only v1.4.0    # must print only build.zig
 ./build.sh -p /tmp/roost-test -Doptimize=Debug   # it still compiles
 ```
 
 `scripts/test.sh` runs `check-core.sh`, then `zig test` on everything in
 `src/roost/core/` and the other std-only files. A GitHub Action
 (`.github/workflows/ci.yml`) runs the same script on every push, with stock
-Zig 0.15.2 on Ubuntu. Stock Zig builds debug tests with its own x86_64 backend,
+Zig 0.17.0 on Ubuntu. Stock Zig builds debug tests with its own x86_64 backend,
 not LLVM; `zig test -fno-llvm -fno-lld <file>` reproduces that locally.
 
 Only the std-only files have unit tests. Everything that touches GTK is checked
@@ -246,6 +246,10 @@ Open for closing a pane; see the [roadmap](../ROADMAP.md#known-issues).
   which stop inside nested `gtk_widget_unrealize` calls before reaching
   Roost's code. Use gdb for the rest, against the binary that crashed: once
   `./build.sh` has replaced it, gdb can't unwind the stack.
+- **Ghostty 1.4 draws another way.** Its terminals no longer use
+  `GtkGLArea`. The renderer hands each frame to GTK as a DMABUF texture, or as
+  plain memory when GTK can't import one, so closing a pane no longer runs the
+  texture download that crashed. Not yet confirmed on NVIDIA.
 - **Ruled out:** deferring the close to an idle callback, as Ghostty does.
   Ghostty's idle rebuild also unrealizes, and Ghostty still crashes.
 - **Untested ideas:** hide panes for a few frames before unparenting them, or
@@ -269,6 +273,16 @@ Open for closing a pane; see the [roadmap](../ROADMAP.md#known-issues).
   guarantee.
 - **Theme colors:** use libadwaita's `StyleManager` for the accent color.
   `GtkStyleContext.lookupColor` returns black for libadwaita's colors.
+- **Zig's std needs an `Io`** for files, processes, time and sleeping. Roost
+  keeps one for the whole process: call `sys.io()` from `core/sys.zig`. It's
+  set at startup, and becomes Ghostty's own once Ghostty starts. Zig 0.16
+  also dropped most of `std.posix`, so `core/posix.zig` keeps the calls Roost
+  uses, with the old names.
+- **Change Roost's environment only through `process_env.zig`.** Ghostty 1.4
+  builds each pane's environment from its own view of the process's, fixed
+  at startup. A bare `setenv` never reaches new panes, and can leave that
+  view pointing at freed memory. `process_env.set` calls `setenv`, then
+  `global.syncEnviron` to renew the view.
 - **Hyprland tiles the window,** so default sizes and maximize calls do
   nothing. With no title bar, the window title is invisible inside the window,
   so in-app context belongs in pane headers.

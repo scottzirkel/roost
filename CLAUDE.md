@@ -10,7 +10,7 @@ the task needs:
 
 ## Rules
 
-- Never edit `vendor/ghostty`. `git -C vendor/ghostty diff --name-only v1.3.1`
+- Never edit `vendor/ghostty`. `git -C vendor/ghostty diff --name-only v1.4.0`
   must print only `build.zig`.
 - Nothing in `src/roost/core/` may import a UI toolkit or Ghostty.
   `scripts/check-core.sh` enforces this on every build.

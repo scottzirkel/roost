@@ -23,6 +23,7 @@
 //! file round-trips byte for byte.
 
 const std = @import("std");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 
 /// One hook Roost needs.
@@ -158,7 +159,7 @@ pub fn check(arena: Allocator, json: []const u8) Error!Status {
 /// each running `notify_path`. `json` null means there's no file yet.
 /// Allocations live in `arena`.
 pub fn add(arena: Allocator, json: ?[]const u8, hooks: []const Hook, notify_path: []const u8) Error![]u8 {
-    var root: std.json.Value = if (json) |j| try parse(arena, j) else .{ .object = .init(arena) };
+    var root: std.json.Value = if (json) |j| try parse(arena, j) else .{ .object = .empty };
     if (root != .object) return error.UnexpectedShape;
     if (hooks.len > 0) try addTo(arena, &root.object, hooks, notify_path);
 
@@ -169,25 +170,25 @@ pub fn add(arena: Allocator, json: ?[]const u8, hooks: []const Hook, notify_path
 }
 
 fn addTo(arena: Allocator, root: *std.json.ObjectMap, hooks: []const Hook, notify_path: []const u8) Error!void {
-    const by_event = try root.getOrPut("hooks");
-    if (!by_event.found_existing) by_event.value_ptr.* = .{ .object = .init(arena) };
+    const by_event = try root.getOrPut(arena, "hooks");
+    if (!by_event.found_existing) by_event.value_ptr.* = .{ .object = .empty };
     if (by_event.value_ptr.* != .object) return error.UnexpectedShape;
 
     const quoted = try shellQuote(arena, notify_path);
     for (hooks) |hook| {
-        const groups = try by_event.value_ptr.object.getOrPut(hook.event);
+        const groups = try by_event.value_ptr.object.getOrPut(arena, hook.event);
         if (!groups.found_existing) groups.value_ptr.* = .{ .array = .init(arena) };
         if (groups.value_ptr.* != .array) return error.UnexpectedShape;
 
-        var entry: std.json.ObjectMap = .init(arena);
-        try entry.put("type", .{ .string = "command" });
-        try entry.put("command", .{ .string = try std.fmt.allocPrint(arena, "{s} {s}", .{ quoted, hook.arg }) });
-        if (hook.is_async) try entry.put("async", .{ .bool = true });
+        var entry: std.json.ObjectMap = .empty;
+        try entry.put(arena, "type", .{ .string = "command" });
+        try entry.put(arena, "command", .{ .string = try std.fmt.allocPrint(arena, "{s} {s}", .{ quoted, hook.arg }) });
+        if (hook.is_async) try entry.put(arena, "async", .{ .bool = true });
 
         var entries: std.json.Array = .init(arena);
         try entries.append(.{ .object = entry });
-        var group: std.json.ObjectMap = .init(arena);
-        try group.put("hooks", .{ .array = entries });
+        var group: std.json.ObjectMap = .empty;
+        try group.put(arena, "hooks", .{ .array = entries });
         try groups.value_ptr.array.append(.{ .object = group });
     }
 }
@@ -201,17 +202,17 @@ pub fn install(alloc: Allocator, path: []const u8, hooks: []const Hook, notify_p
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const cwd = std.fs.cwd();
-    const target = cwd.realpathAlloc(arena, path) catch |err| switch (err) {
+    const cwd = std.Io.Dir.cwd();
+    const target = cwd.realPathFileAlloc(sys.io(), path, arena) catch |err| switch (err) {
         error.FileNotFound => path,
         else => return err,
     };
 
     var old: ?[]const u8 = null;
-    var mode: std.fs.File.Mode = std.fs.File.default_mode;
-    if (cwd.readFileAlloc(arena, target, max_settings_bytes)) |bytes| {
+    var mode: std.Io.File.Permissions = .default_file;
+    if (cwd.readFileAlloc(sys.io(), target, arena, .limited(max_settings_bytes))) |bytes| {
         old = bytes;
-        mode = (try cwd.statFile(target)).mode & 0o7777;
+        mode = .fromMode((try cwd.statFile(sys.io(), target, .{})).permissions.toMode() & 0o7777);
     } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
@@ -232,10 +233,10 @@ pub const max_settings_bytes = 4 * 1024 * 1024;
 /// The user's Claude Code settings file: `$CLAUDE_CONFIG_DIR/settings.json`,
 /// else `~/.claude/settings.json`. Null without either variable.
 pub fn userSettingsPath(alloc: Allocator) Allocator.Error!?[]u8 {
-    if (std.posix.getenv("CLAUDE_CONFIG_DIR")) |dir| {
+    if (sys.getenv("CLAUDE_CONFIG_DIR")) |dir| {
         if (dir.len > 0) return try std.fs.path.join(alloc, &.{ dir, "settings.json" });
     }
-    const home = std.posix.getenv("HOME") orelse return null;
+    const home = sys.getenv("HOME") orelse return null;
     return try std.fs.path.join(alloc, &.{ home, ".claude", "settings.json" });
 }
 
@@ -255,12 +256,12 @@ fn parse(arena: Allocator, json: []const u8) Error!std.json.Value {
     };
 }
 
-fn writeAtomic(path: []const u8, bytes: []const u8, mode: std.fs.File.Mode) !void {
-    var buf: [4096]u8 = undefined;
-    var af = try std.fs.cwd().atomicFile(path, .{ .mode = mode, .make_path = true, .write_buffer = &buf });
-    defer af.deinit();
-    try af.file_writer.interface.writeAll(bytes);
-    try af.finish();
+fn writeAtomic(path: []const u8, bytes: []const u8, mode: std.Io.File.Permissions) !void {
+    const io = sys.io();
+    var af = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .permissions = mode, .make_path = true, .replace = true });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, bytes);
+    try af.replace(io);
 }
 
 /// If `command` runs `roost-notify` with `arg`, return the script path as
@@ -602,7 +603,7 @@ test "add: a new file, an odd path, and shapes it won't guess at" {
 test "install: backs up, keeps the mode, and writes through a symlink" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir = try tmp.dir.realPathFileAlloc(sys.io(), ".", testing.allocator);
     defer testing.allocator.free(dir);
 
     const real = try std.fs.path.join(testing.allocator, &.{ dir, "real.json" });
@@ -611,35 +612,35 @@ test "install: backs up, keeps the mode, and writes through a symlink" {
     defer testing.allocator.free(link);
 
     const original = "{\n  \"model\": \"opus\"\n}\n";
-    try tmp.dir.writeFile(.{ .sub_path = "real.json", .data = original });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "real.json", .data = original });
     {
-        const f = try tmp.dir.openFile("real.json", .{});
-        defer f.close();
-        try f.chmod(0o600);
+        const f = try tmp.dir.openFile(sys.io(), "real.json", .{});
+        defer f.close(sys.io());
+        try f.setPermissions(sys.io(), .fromMode(0o600));
     }
-    try tmp.dir.symLink("real.json", "settings.json", .{});
+    try tmp.dir.symLink(sys.io(), "real.json", "settings.json", .{});
 
     try install(testing.allocator, link, &required, "/r/roost-notify");
 
     // The link still points at real.json, which now has every hook.
     var lbuf: [std.fs.max_path_bytes]u8 = undefined;
-    try testing.expectEqualStrings("real.json", try tmp.dir.readLink("settings.json", &lbuf));
+    try testing.expectEqualStrings("real.json", lbuf[0..try tmp.dir.readLink(sys.io(), "settings.json", &lbuf)]);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const now = try tmp.dir.readFileAlloc(a, "real.json", max_settings_bytes);
+    const now = try tmp.dir.readFileAlloc(sys.io(), "real.json", a, .limited(max_settings_bytes));
     try testing.expectEqual(@as(usize, 0), (try check(a, now)).missingCount());
-    try testing.expectEqual(@as(std.fs.File.Mode, 0o600), (try tmp.dir.statFile("real.json")).mode & 0o777);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), (try tmp.dir.statFile(sys.io(), "real.json", .{})).permissions.toMode() & 0o777);
 
-    const backup = try tmp.dir.readFileAlloc(a, "real.json.roost-backup", max_settings_bytes);
+    const backup = try tmp.dir.readFileAlloc(sys.io(), "real.json.roost-backup", a, .limited(max_settings_bytes));
     try testing.expectEqualStrings(original, backup);
-    try testing.expectEqual(@as(std.fs.File.Mode, 0o600), (try tmp.dir.statFile("real.json.roost-backup")).mode & 0o777);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), (try tmp.dir.statFile(sys.io(), "real.json.roost-backup", .{})).permissions.toMode() & 0o777);
 }
 
 test "install: creates a missing file and its directory" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir = try tmp.dir.realPathFileAlloc(sys.io(), ".", testing.allocator);
     defer testing.allocator.free(dir);
     const path = try std.fs.path.join(testing.allocator, &.{ dir, ".claude", "settings.json" });
     defer testing.allocator.free(path);
@@ -648,7 +649,7 @@ test "install: creates a missing file and its directory" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const now = try tmp.dir.readFileAlloc(a, ".claude/settings.json", max_settings_bytes);
+    const now = try tmp.dir.readFileAlloc(sys.io(), ".claude/settings.json", a, .limited(max_settings_bytes));
     try testing.expectEqual(@as(usize, 0), (try check(a, now)).missingCount());
-    try testing.expectError(error.FileNotFound, tmp.dir.access(".claude/settings.json.roost-backup", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(sys.io(), ".claude/settings.json.roost-backup", .{}));
 }

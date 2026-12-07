@@ -11,7 +11,8 @@
 //! hold secrets your startup files export.
 
 const std = @import("std");
-const posix = std.posix;
+const sys = @import("core/sys.zig");
+const posix = @import("core/posix.zig");
 const linux = std.os.linux;
 const glib = @import("glib");
 const core = @import("core/shell_env.zig");
@@ -23,7 +24,7 @@ pub const State = enum(u8) { pending, ready, failed };
 var state: std.atomic.Value(State) = .init(.pending);
 /// Set by the worker before it publishes `.ready`, then never changed.
 var env: ?[:null]?[*:0]const u8 = null;
-var env_map: std.process.EnvMap = undefined;
+var env_map: std.process.Environ.Map = undefined;
 var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
 var on_done: ?*const fn () void = null;
 
@@ -50,14 +51,14 @@ pub fn environ() ?[*:null]const ?[*:0]const u8 {
 }
 
 /// The environment for `std.process.Child`, once ready. Read-only.
-pub fn envMap() ?*const std.process.EnvMap {
+pub fn envMap() ?*const std.process.Environ.Map {
     if (current() != .ready) return null;
     return &env_map;
 }
 
 fn worker() void {
     const a = arena.allocator();
-    const started = std.time.milliTimestamp();
+    const started = sys.milliTimestamp();
     const result = read(a) catch |e| blk: {
         log.warn("couldn't read the shell's environment: {}", .{e});
         break :blk null;
@@ -71,7 +72,7 @@ fn worker() void {
         }
         env = e;
         state.store(.ready, .release);
-        log.info("read the shell's environment in {d} ms ({d} variables)", .{ std.time.milliTimestamp() - started, e.len });
+        log.info("read the shell's environment in {d} ms ({d} variables)", .{ sys.milliTimestamp() - started, e.len });
     } else {
         state.store(.failed, .release);
         log.warn("using the window's environment for services and actions", .{});
@@ -89,8 +90,8 @@ fn onIdle(_: ?*anyopaque) callconv(.c) c_int {
 fn read(a: std.mem.Allocator) !?[:null]?[*:0]const u8 {
     const shell = posix.getenv("SHELL") orelse return null;
     if (shell.len == 0 or shell[0] != '/') return null;
-    const shell_z = try a.dupeZ(u8, shell);
-    const home_z = try a.dupeZ(u8, posix.getenv("HOME") orelse "/");
+    const shell_z = try a.dupeSentinel(u8, shell, 0);
+    const home_z = try a.dupeSentinel(u8, posix.getenv("HOME") orelse "/", 0);
     const argv = [_:null]?[*:0]const u8{ shell_z.ptr, "-l", "-i", "-c", core.script };
 
     const pipe = try posix.pipe2(.{ .CLOEXEC = true });
@@ -111,9 +112,10 @@ fn read(a: std.mem.Allocator) !?[:null]?[*:0]const u8 {
         // so a timeout can stop everything it started.
         _ = linux.setsid();
         var dfl: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
-        var sig: u8 = 1;
-        while (sig < 32) : (sig += 1) {
-            if (sig == linux.SIG.KILL or sig == linux.SIG.STOP) continue;
+        var n: u8 = 1;
+        while (n < 32) : (n += 1) {
+            const sig: linux.SIG = @enumFromInt(n);
+            if (sig == .KILL or sig == .STOP) continue;
             _ = linux.sigaction(sig, &dfl, null);
         }
         const empty = linux.sigemptyset();
@@ -128,10 +130,10 @@ fn read(a: std.mem.Allocator) !?[:null]?[*:0]const u8 {
     posix.close(pipe[1]);
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
-    const deadline = std.time.milliTimestamp() + core.timeout_ms;
+    const deadline = sys.milliTimestamp() + core.timeout_ms;
     var timed_out = false;
     while (out.items.len < core.max_output) {
-        const left = deadline - std.time.milliTimestamp();
+        const left = deadline - sys.milliTimestamp();
         if (left <= 0) {
             timed_out = true;
             break;
@@ -154,8 +156,8 @@ fn read(a: std.mem.Allocator) !?[:null]?[*:0]const u8 {
         posix.kill(-pid, posix.SIG.KILL) catch {};
     }
     // The raw call: std's waitpid treats "no such child" as unreachable.
-    var status: u32 = 0;
-    while (linux.E.init(linux.waitpid(pid, &status, 0)) == .INTR) {}
+    var status: i32 = 0;
+    while (linux.errno(linux.waitpid(pid, &status, 0)) == .INTR) {}
     if (timed_out) return null;
     return core.parse(a, out.items);
 }

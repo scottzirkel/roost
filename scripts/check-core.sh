@@ -10,7 +10,7 @@
 # from Swift exactly the way Ghostty drives libghostty.
 #
 # This gate is what keeps that true. It is the same idea as the additive
-# Ghostty gate (`git -C vendor/ghostty diff --name-only v1.3.1` = only
+# Ghostty gate (`git -C vendor/ghostty diff --name-only v1.4.0` = only
 # build.zig): a cheap mechanical check that catches the drift a code review
 # would miss, run on every build so it can never rot.
 #

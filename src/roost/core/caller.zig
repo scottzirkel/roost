@@ -24,6 +24,7 @@
 //! find a process's parent.
 
 const std = @import("std");
+const sys = @import("sys.zig");
 
 /// How far up the parents to look. A pane's processes sit a few levels
 /// below the window; this only stops a loop.
@@ -107,7 +108,7 @@ test "parentFromStat: past a name with spaces and parentheses" {
 test "parentFromStat: this test's own process" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var buf: [512]u8 = undefined;
-    const stat = std.fs.cwd().readFile("/proc/self/stat", &buf) catch return error.SkipZigTest;
+    const stat = std.Io.Dir.cwd().readFile(sys.io(), "/proc/self/stat", &buf) catch return error.SkipZigTest;
     const ppid = parentFromStat(stat) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(i32, @intCast(std.os.linux.getppid())), ppid);
 }

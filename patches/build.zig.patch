@@ -1,8 +1,8 @@
 diff --git a/build.zig b/build.zig
-index f9d861b..d08ff1a 100644
+index 85a91fb..9f6f8ae 100644
 --- a/build.zig
 +++ b/build.zig
-@@ -62,6 +62,27 @@ pub fn build(b: *std.Build) !void {
+@@ -94,6 +94,31 @@ pub fn build(b: *std.Build) !void {
      // Ghostty executable, the actual runnable Ghostty program.
      const exe = try buildpkg.GhosttyExe.init(b, &config, &deps);
  
@@ -24,6 +24,10 @@ index f9d861b..d08ff1a 100644
 +        _ = try deps.add(roost);
 +        const roost_step = b.step("roost", "Build the roost 4-pane workspace");
 +        roost_step.dependOn(&b.addInstallArtifact(roost, .{}).step);
++        // Ghostty's resources (shell integration, terminfo, themes) go next
++        // to the binary, where Ghostty looks for them. Without them a pane
++        // gets no shell integration, so `roost shell` can't follow it.
++        for (resources.steps) |step| roost_step.dependOn(step);
 +    }
 +    // --- end roost --------------------------------------------------------
 +

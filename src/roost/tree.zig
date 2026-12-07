@@ -19,6 +19,7 @@
 //! abstraction and to GTK through the generated bindings.
 
 const std = @import("std");
+const sys = @import("core/sys.zig");
 const Allocator = std.mem.Allocator;
 
 const gtk = @import("gtk");
@@ -209,20 +210,20 @@ fn gtkOrientation(o: Orientation) gtk.Orientation {
 fn nvimAddrFor(id: u32) NvimAddr {
     var buf: [108]u8 = undefined;
     const pid = std.os.linux.getpid();
-    const addr = nvim.paneAddress(&buf, editorCommand(), std.posix.getenv("XDG_RUNTIME_DIR"), pid, id, std.crypto.random.int(u32)) orelse return .{};
+    const addr = nvim.paneAddress(&buf, editorCommand(), sys.getenv("XDG_RUNTIME_DIR"), pid, id, sys.randomU32()) orelse return .{};
     return .of(addr);
 }
 
 /// Whether `path` is a folder that exists.
 fn isDir(path: []const u8) bool {
-    var d = std.fs.cwd().openDir(path, .{}) catch return false;
-    d.close();
+    var d = std.Io.Dir.cwd().openDir(sys.io(), path, .{}) catch return false;
+    d.close(sys.io());
     return true;
 }
 
 /// The editor the Editor pane runs, from this process's environment.
 pub fn editorCommand() []const u8 {
-    return nvim.editorFrom(std.posix.getenv("EDITOR"), std.posix.getenv("VISUAL"));
+    return nvim.editorFrom(sys.getenv("EDITOR"), sys.getenv("VISUAL"));
 }
 
 /// Parse a saved layout, or null when it's unreadable (the caller falls back
@@ -959,7 +960,7 @@ pub const Tree = struct {
                 .replaced => .replaced,
             };
         }
-        const z = self.alloc.dupeZ(u8, bytes) catch return .failed;
+        const z = self.alloc.dupeSentinel(u8, bytes, 0) catch return .failed;
         defer self.alloc.free(z);
         target.leaf.view.pane.terminal.sendText(z);
         return .sent;
@@ -1031,13 +1032,13 @@ pub const Tree = struct {
                     refreshAgentLabel(leaf);
                     return;
                 };
-                const text = std.fs.cwd().readFileAlloc(self.alloc, h.path, handoff.max_bytes * 2) catch |e| {
+                const text = std.Io.Dir.cwd().readFileAlloc(sys.io(), h.path, self.alloc, .limited(handoff.max_bytes * 2)) catch |e| {
                     log.warn("agent pane {d}: couldn't read its handoff: {}", .{ leaf.id, e });
                     refreshAgentLabel(leaf);
                     return;
                 };
                 defer self.alloc.free(text);
-                const msg = handoff.message(self.alloc, text, h.saved, std.time.timestamp()) catch return;
+                const msg = handoff.message(self.alloc, text, h.saved, sys.timestamp()) catch return;
                 defer self.alloc.free(msg);
                 self.pasteInto(term, msg);
                 term.sendInput("\r");
@@ -1049,7 +1050,7 @@ pub const Tree = struct {
     }
 
     fn pasteInto(self: *Tree, term: *TerminalPane, text: []const u8) void {
-        const z = self.alloc.dupeZ(u8, text) catch return;
+        const z = self.alloc.dupeSentinel(u8, text, 0) catch return;
         defer self.alloc.free(z);
         term.sendText(z);
     }
@@ -1228,7 +1229,7 @@ pub const Tree = struct {
         switch (node.leaf.view.pane) {
             .scratchpad => |*sp| sp.appendText(bytes),
             .terminal => |*t| {
-                const z = self.alloc.dupeZ(u8, bytes) catch return false;
+                const z = self.alloc.dupeSentinel(u8, bytes, 0) catch return false;
                 defer self.alloc.free(z);
                 t.sendText(z);
             },
@@ -1566,7 +1567,7 @@ pub const Tree = struct {
         if (folder.len == 0) return null;
         const file = handoffFile(buf, folder) orelse return null;
         const saved = handoff.savedAt(file) orelse return null;
-        return .{ .path = file, .saved = saved, .now = std.time.timestamp() };
+        return .{ .path = file, .saved = saved, .now = sys.timestamp() };
     }
 
     pub const HandoffStart = enum {
@@ -2247,7 +2248,7 @@ fn refreshAgentLabel(leaf: *Leaf) void {
 
 /// Where the handoff for `folder` is kept (`handoff.path`), in `buf`.
 pub fn handoffFile(buf: []u8, folder: []const u8) ?[]const u8 {
-    return handoff.path(buf, std.posix.getenv("XDG_STATE_HOME"), std.posix.getenv("HOME"), folder);
+    return handoff.path(buf, sys.getenv("XDG_STATE_HOME"), sys.getenv("HOME"), folder);
 }
 
 /// `base`, plus the branch when the pane has its own folder (a worktree):
@@ -2256,7 +2257,7 @@ fn withBranch(buf: []u8, base: [:0]const u8, leaf: *const Leaf) [:0]const u8 {
     if (leaf.dir.len == 0) return base;
     var branch_buf: [128]u8 = undefined;
     const b = git_head.branch(&branch_buf, leaf.dir.get()) orelse return base;
-    return std.fmt.bufPrintZ(buf, "{s} · {s}", .{ base, b }) catch base;
+    return std.fmt.bufPrintSentinel(buf, "{s} · {s}", .{ base, b }, 0) catch base;
 }
 
 /// Set a pane's header to `title` plus its worktree's branch.

@@ -17,6 +17,7 @@
 //! Plain std, so a Mac Roost can use it too.
 
 const std = @import("std");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 
 const log = std.log.scoped(.roost_files);
@@ -54,7 +55,7 @@ pub const Settings = struct {
             const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
             const key = std.mem.trim(u8, line[0..eq], " \t");
             var value = std.mem.trim(u8, line[eq + 1 ..], " \t");
-            if (std.mem.indexOf(u8, value, " #")) |hash| value = std.mem.trimRight(u8, value[0..hash], " \t");
+            if (std.mem.indexOf(u8, value, " #")) |hash| value = std.mem.trimEnd(u8, value[0..hash], " \t");
             if (std.mem.eql(u8, key, "files-dir")) {
                 s.dir = value;
             } else if (std.mem.eql(u8, key, "files-sort")) {
@@ -88,7 +89,7 @@ pub fn mergeToml(arena: Allocator, user: []const u8, sort: Sort) ![]const u8 {
         try w.writeAll(raw);
         if (in_mgr and !placed and line.len > 0 and line[0] == '[') {
             try w.writeAll("\n");
-            try w.writeAll(std.mem.trimRight(u8, ours, "\n"));
+            try w.writeAll(std.mem.trimEnd(u8, ours, "\n"));
             placed = true;
         }
     }
@@ -104,7 +105,7 @@ fn isSortKey(line: []const u8) bool {
     const keys = [_][]const u8{ "sort_by", "sort_reverse", "sort_dir_first", "linemode" };
     for (keys) |k| {
         if (!std.mem.startsWith(u8, line, k)) continue;
-        const rest = std.mem.trimLeft(u8, line[k.len..], " \t");
+        const rest = std.mem.trimStart(u8, line[k.len..], " \t");
         if (rest.len > 0 and rest[0] == '=') return true;
     }
     return false;
@@ -150,32 +151,32 @@ pub fn userConfigDir(arena: Allocator, yazi_home: ?[]const u8, config_home: ?[]c
 /// config at `user_dir` (which may not exist). Errors leave yazi to fall
 /// back to its defaults, so the caller just logs them.
 pub fn buildConfig(arena: Allocator, user_dir: []const u8, out_dir: []const u8, sort: Sort) !void {
-    try std.fs.cwd().makePath(out_dir);
-    var out = try std.fs.cwd().openDir(out_dir, .{ .iterate = true });
-    defer out.close();
+    try std.Io.Dir.cwd().createDirPath(sys.io(), out_dir);
+    var out = try std.Io.Dir.cwd().openDir(sys.io(), out_dir, .{ .iterate = true });
+    defer out.close(sys.io());
 
     // Start clean: links from last time may point at files since removed.
     var stale: std.ArrayListUnmanaged([]const u8) = .empty;
     var it = out.iterate();
-    while (try it.next()) |e| try stale.append(arena, try arena.dupe(u8, e.name));
-    for (stale.items) |name| out.deleteTree(name) catch {};
+    while (try it.next(sys.io())) |e| try stale.append(arena, try arena.dupe(u8, e.name));
+    for (stale.items) |name| out.deleteTree(sys.io(), name) catch {};
 
     var user_toml: []const u8 = "";
-    if (std.fs.cwd().openDir(user_dir, .{ .iterate = true })) |ud_const| {
+    if (std.Io.Dir.cwd().openDir(sys.io(), user_dir, .{ .iterate = true })) |ud_const| {
         var ud = ud_const;
-        defer ud.close();
+        defer ud.close(sys.io());
         var uit = ud.iterate();
-        while (try uit.next()) |e| {
+        while (try uit.next(sys.io())) |e| {
             if (std.mem.eql(u8, e.name, "yazi.toml")) {
-                user_toml = ud.readFileAlloc(arena, "yazi.toml", 1024 * 1024) catch "";
+                user_toml = ud.readFileAlloc(sys.io(), "yazi.toml", arena, .limited(1024 * 1024)) catch "";
                 continue;
             }
             const target = try std.fs.path.join(arena, &.{ user_dir, e.name });
-            out.symLink(target, e.name, .{ .is_directory = e.kind == .directory }) catch |err| log.warn("couldn't link {s}: {}", .{ target, err });
+            out.symLink(sys.io(), target, e.name, .{ .is_directory = e.kind == .directory }) catch |err| log.warn("couldn't link {s}: {}", .{ target, err });
         }
     } else |_| {}
 
-    try out.writeFile(.{ .sub_path = "yazi.toml", .data = try mergeToml(arena, user_toml, sort) });
+    try out.writeFile(sys.io(), .{ .sub_path = "yazi.toml", .data = try mergeToml(arena, user_toml, sort) });
 }
 
 /// The folder the pane opens: `dir` resolved against `project`, or "" (the
@@ -183,8 +184,8 @@ pub fn buildConfig(arena: Allocator, user_dir: []const u8, out_dir: []const u8, 
 pub fn startDir(arena: Allocator, project: []const u8, dir: []const u8) []const u8 {
     if (dir.len == 0) return "";
     const path = std.fs.path.resolve(arena, &.{ project, dir }) catch return "";
-    var d = std.fs.cwd().openDir(path, .{}) catch return "";
-    d.close();
+    var d = std.Io.Dir.cwd().openDir(sys.io(), path, .{}) catch return "";
+    d.close(sys.io());
     return path;
 }
 
@@ -199,10 +200,10 @@ pub const Env = struct {
     /// This process's environment.
     pub fn fromProcess() Env {
         return .{
-            .state_home = std.posix.getenv("XDG_STATE_HOME"),
-            .home = std.posix.getenv("HOME"),
-            .yazi_config_home = std.posix.getenv("YAZI_CONFIG_HOME"),
-            .config_home = std.posix.getenv("XDG_CONFIG_HOME"),
+            .state_home = sys.getenv("XDG_STATE_HOME"),
+            .home = sys.getenv("HOME"),
+            .yazi_config_home = sys.getenv("YAZI_CONFIG_HOME"),
+            .config_home = sys.getenv("XDG_CONFIG_HOME"),
         };
     }
 };
@@ -215,7 +216,7 @@ pub const Env = struct {
 pub fn paneCommand(arena: Allocator, program: [:0]const u8, project: []const u8, env: Env) [:0]const u8 {
     if (project.len == 0) return program;
     const cfg_path = std.fs.path.join(arena, &.{ project, ".roost", "config" }) catch return program;
-    const text = std.fs.cwd().readFileAlloc(arena, cfg_path, 64 * 1024) catch "";
+    const text = std.Io.Dir.cwd().readFileAlloc(sys.io(), cfg_path, arena, .limited(64 * 1024)) catch "";
     const settings = Settings.parse(text);
     const dir = startDir(arena, project, settings.dir);
     var config_home: []const u8 = "";
@@ -312,28 +313,28 @@ test "buildConfig: links your files, merges yazi.toml, and starts clean" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.makePath("user/plugins");
-    try tmp.dir.writeFile(.{ .sub_path = "user/theme.toml", .data = "[mgr]\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "user/yazi.toml", .data = "[mgr]\nshow_hidden = true\n" });
+    try tmp.dir.createDirPath(sys.io(), "user/plugins");
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "user/theme.toml", .data = "[mgr]\n" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "user/yazi.toml", .data = "[mgr]\nshow_hidden = true\n" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = try tmp.dir.realpath(".", &buf);
+    const root = try sys.realpath(tmp.dir, ".", &buf);
     const user = try std.fs.path.join(a, &.{ root, "user" });
     const out = try std.fs.path.join(a, &.{ root, "out" });
-    try tmp.dir.makePath("out");
-    try tmp.dir.writeFile(.{ .sub_path = "out/gone.toml", .data = "old" });
+    try tmp.dir.createDirPath(sys.io(), "out");
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "out/gone.toml", .data = "old" });
 
     try buildConfig(a, user, out, .newest);
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
-    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ user, "theme.toml" }), try tmp.dir.readLink("out/theme.toml", &link_buf));
-    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ user, "plugins" }), try tmp.dir.readLink("out/plugins", &link_buf));
-    const toml = try tmp.dir.readFileAlloc(a, "out/yazi.toml", 4096);
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ user, "theme.toml" }), link_buf[0..try tmp.dir.readLink(sys.io(), "out/theme.toml", &link_buf)]);
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ user, "plugins" }), link_buf[0..try tmp.dir.readLink(sys.io(), "out/plugins", &link_buf)]);
+    const toml = try tmp.dir.readFileAlloc(sys.io(), "out/yazi.toml", a, .limited(4096));
     try testing.expect(std.mem.indexOf(u8, toml, "show_hidden = true") != null);
     try testing.expect(std.mem.indexOf(u8, toml, "sort_by = \"btime\"") != null);
-    try testing.expectError(error.FileNotFound, tmp.dir.access("out/gone.toml", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(sys.io(), "out/gone.toml", .{}));
 
     // No user config at all: just the sort.
     try buildConfig(a, "/nonexistent/yazi", out, .modified);
-    try testing.expect(std.mem.indexOf(u8, try tmp.dir.readFileAlloc(a, "out/yazi.toml", 4096), "sort_by = \"mtime\"") != null);
+    try testing.expect(std.mem.indexOf(u8, try tmp.dir.readFileAlloc(sys.io(), "out/yazi.toml", a, .limited(4096)), "sort_by = \"mtime\"") != null);
 }
 
 test "startDir: inside the project, absolute, or nothing when missing" {
@@ -342,9 +343,9 @@ test "startDir: inside the project, absolute, or nothing when missing" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.makePath("output/router");
+    try tmp.dir.createDirPath(sys.io(), "output/router");
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = try tmp.dir.realpath(".", &buf);
+    const root = try sys.realpath(tmp.dir, ".", &buf);
     const want = try std.fs.path.join(a, &.{ root, "output", "router" });
     try testing.expectEqualStrings(want, startDir(a, root, "output/router"));
     try testing.expectEqualStrings(want, startDir(a, "/elsewhere", want));
@@ -358,11 +359,11 @@ test "paneCommand: the project's folder and sort, or plain yazi" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.makePath("proj/.roost");
-    try tmp.dir.makePath("proj/out");
-    try tmp.dir.writeFile(.{ .sub_path = "proj/.roost/config", .data = "files-dir = out\nfiles-sort = newest\n" });
+    try tmp.dir.createDirPath(sys.io(), "proj/.roost");
+    try tmp.dir.createDirPath(sys.io(), "proj/out");
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "proj/.roost/config", .data = "files-dir = out\nfiles-sort = newest\n" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = try tmp.dir.realpath(".", &buf);
+    const root = try sys.realpath(tmp.dir, ".", &buf);
     const project = try std.fs.path.join(a, &.{ root, "proj" });
     const state = try std.fs.path.join(a, &.{ root, "state" });
 

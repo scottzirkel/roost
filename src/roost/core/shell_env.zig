@@ -45,7 +45,7 @@ pub fn parse(arena: Allocator, output: []const u8) !?[:null]?[*:0]const u8 {
         if (eq == 0) continue;
         const name = entry[0..eq];
         for (skipped) |s| if (std.mem.eql(u8, name, s)) continue :entries;
-        try list.append(arena, (try arena.dupeZ(u8, entry)).ptr);
+        try list.append(arena, (try arena.dupeSentinel(u8, entry, 0)).ptr);
     }
     // An empty environment means `env -0` never ran.
     if (list.items.len == 0) return null;

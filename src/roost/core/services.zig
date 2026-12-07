@@ -11,6 +11,7 @@
 //! Plain std, so a Mac Roost can use it too.
 
 const std = @import("std");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 
 /// The services you've approved, kept in `approvalsPath`.
@@ -56,19 +57,19 @@ pub const Approvals = struct {
 
     /// The approvals at `path`, or none when the file is missing or broken.
     pub fn load(arena: Allocator, path: []const u8) Approvals {
-        const text = std.fs.cwd().readFileAlloc(arena, path, 1024 * 1024) catch return .{};
+        const text = std.Io.Dir.cwd().readFileAlloc(sys.io(), path, arena, .limited(1024 * 1024)) catch return .{};
         return parse(arena, text) catch .{};
     }
 
     /// Write to `path` through a temporary file, so a crash can't leave half
     /// a file.
     pub fn save(self: Approvals, arena: Allocator, path: []const u8) !void {
-        if (std.fs.path.dirname(path)) |d| try std.fs.cwd().makePath(d);
+        if (std.fs.path.dirname(path)) |d| try std.Io.Dir.cwd().createDirPath(sys.io(), d);
         var text: std.Io.Writer.Allocating = .init(arena);
         try self.write(&text.writer);
         const tmp = try std.fmt.allocPrint(arena, "{s}.tmp", .{path});
-        try std.fs.cwd().writeFile(.{ .sub_path = tmp, .data = text.written() });
-        try std.fs.cwd().rename(tmp, path);
+        try std.Io.Dir.cwd().writeFile(sys.io(), .{ .sub_path = tmp, .data = text.written() });
+        try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, sys.io());
     }
 };
 
@@ -204,13 +205,12 @@ pub fn statStartTime(stat: []const u8) ?u64 {
 /// The last `max` bytes of the file at `path`, starting on a line when it
 /// can. Empty when there's no file. Lives in `arena`.
 pub fn tailFile(arena: Allocator, path: []const u8, max: usize) []const u8 {
-    const file = std.fs.cwd().openFile(path, .{}) catch return "";
-    defer file.close();
-    const size = file.getEndPos() catch return "";
+    const file = std.Io.Dir.cwd().openFile(sys.io(), path, .{}) catch return "";
+    defer file.close(sys.io());
+    const size = file.length(sys.io()) catch return "";
     const start = if (size > max) size - max else 0;
-    file.seekTo(start) catch return "";
     const buf = arena.alloc(u8, @intCast(size - start)) catch return "";
-    const n = file.readAll(buf) catch return "";
+    const n = file.readPositionalAll(sys.io(), buf, start) catch return "";
     const got = buf[0..n];
     if (start == 0) return got;
     const nl = std.mem.indexOfScalar(u8, got, '\n') orelse return got;
@@ -246,7 +246,7 @@ test "approvals: saved and loaded" {
     defer arena.deinit();
     const a = arena.allocator();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &buf);
+    const dir = try sys.realpath(tmp.dir, ".", &buf);
     const path = try std.fs.path.join(a, &.{ dir, "roost", "approved-services.json" });
     try testing.expectEqual(@as(usize, 0), Approvals.load(a, path).approved.len);
     const ap = try (Approvals{}).with(a, .{ .project = "/p", .label = "Comfy Router", .command = "comfy-router --no-browser" });
@@ -318,9 +318,9 @@ test "tailFile: the end of the file, from a line start" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.writeFile(.{ .sub_path = "x.log", .data = "first line\nsecond line\nthird\n" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "x.log", .data = "first line\nsecond line\nthird\n" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fs.path.join(a, &.{ try tmp.dir.realpath(".", &buf), "x.log" });
+    const path = try std.fs.path.join(a, &.{ try sys.realpath(tmp.dir, ".", &buf), "x.log" });
     try testing.expectEqualStrings("first line\nsecond line\nthird\n", tailFile(a, path, 1000));
     try testing.expectEqualStrings("third\n", tailFile(a, path, 12));
     try testing.expectEqualStrings("", tailFile(a, "/nonexistent/x.log", 10));

@@ -12,6 +12,7 @@
 //! added, and the union value can live by-value inside the layout structs.
 
 const std = @import("std");
+const sys = @import("core/sys.zig");
 
 const configpkg = @import("../config.zig");
 const CoreApp = @import("../App.zig");
@@ -251,10 +252,11 @@ pub const GhosttyTerminalPane = struct {
     pane_id: ?u32,
 
     fn create(opts: StartOptions) GhosttyTerminalPane {
-        // Hand Ghostty a `.direct` command, never `.shell`. Ghostty 1.3.1's
-        // termio (`execCommand` in termio/Exec.zig) keeps a `.shell` string
-        // by pointer, into the surface config that `initSurface` frees as
-        // soon as setup ends, while the child spawns later on the IO thread.
+        // Hand Ghostty a `.direct` command, never `.shell`. Ghostty's termio
+        // (`execCommand` in termio/Exec.zig, still so in 1.4.0) keeps a
+        // `.shell` string by pointer, into the surface config that
+        // `initSurface` frees as soon as setup ends, while the child spawns
+        // later on the IO thread.
         // When that memory is reused first, the pane's shell runs garbage
         // ("/bin/sh: $'\226-': command not found", Command failed). A
         // `.direct` list is cloned, so wrap the string the same way Ghostty
@@ -270,6 +272,7 @@ pub const GhosttyTerminalPane = struct {
         } else null;
         const surface = Surface.new(.{
             .command = command,
+            .shell_integration = null,
             .working_directory = opts.cwd,
             .title = opts.title,
         });
@@ -299,11 +302,11 @@ pub const GhosttyTerminalPane = struct {
         const cfg = own.getMut();
         const arena = cfg.arenaAlloc();
         var buf: [16]u8 = undefined;
-        const value = std.fmt.bufPrintZ(&buf, "{d}", .{id}) catch unreachable; // u32 fits
+        const value = std.fmt.bufPrintSentinel(&buf, "{d}", .{id}, 0) catch unreachable; // u32 fits
         cfg.env.map.put(
             arena,
-            arena.dupeZ(u8, "ROOST_PANE") catch return self.surface.setConfig(base),
-            arena.dupeZ(u8, value) catch return self.surface.setConfig(base),
+            arena.dupeSentinel(u8, "ROOST_PANE", 0) catch return self.surface.setConfig(base),
+            arena.dupeSentinel(u8, value, 0) catch return self.surface.setConfig(base),
         ) catch return self.surface.setConfig(base);
         self.surface.setConfig(own);
     }
@@ -361,7 +364,10 @@ pub const GhosttyTerminalPane = struct {
             log.warn("sendText: surface not realized yet, dropping {d} bytes", .{bytes.len});
             return;
         };
-        core.completeClipboardRequest(.paste, bytes, true) catch |err| {
+        core.completeClipboardRequest(.{ .paste = .standard }, .{
+            .contents = &.{.{ .mime = "text/plain;charset=utf-8", .data = bytes }},
+            .confirmed = true,
+        }) catch |err| {
             log.warn("sendText: completeClipboardRequest failed err={}", .{err});
         };
     }
@@ -391,8 +397,8 @@ pub const GhosttyTerminalPane = struct {
     /// frees with `alloc.free`.
     fn captureText(self: *GhosttyTerminalPane, alloc: std.mem.Allocator) ?[:0]const u8 {
         const core = self.surface.core() orelse return null;
-        core.renderer_state.mutex.lock();
-        defer core.renderer_state.mutex.unlock();
+        core.renderer_state.mutex.lockUncancelable(sys.io());
+        defer core.renderer_state.mutex.unlock(sys.io());
         const screen = core.io.terminal.screens.active; // *Screen
         const sel = screen.selectAll() orelse return null; // empty screen
         return screen.selectionString(alloc, .{ .sel = sel, .trim = true }) catch return null;
@@ -405,8 +411,8 @@ pub const GhosttyTerminalPane = struct {
     /// realized or the active area is empty.
     fn captureScreen(self: *GhosttyTerminalPane, alloc: std.mem.Allocator) ?[:0]const u8 {
         const core = self.surface.core() orelse return null;
-        core.renderer_state.mutex.lock();
-        defer core.renderer_state.mutex.unlock();
+        core.renderer_state.mutex.lockUncancelable(sys.io());
+        defer core.renderer_state.mutex.unlock(sys.io());
         const screen = core.io.terminal.screens.active; // *Screen
         const tl = screen.pages.getTopLeft(.active);
         const br = screen.pages.getBottomRight(.active) orelse return null;
@@ -447,8 +453,8 @@ pub const GhosttyTerminalPane = struct {
         const core = self.surface.core() orelse return true;
         if (core.child_exited) return true;
         // The same test Ghostty uses to ask before closing a busy surface.
-        core.renderer_state.mutex.lock();
-        defer core.renderer_state.mutex.unlock();
+        core.renderer_state.mutex.lockUncancelable(sys.io());
+        defer core.renderer_state.mutex.unlock(sys.io());
         return core.io.terminal.cursorIsAtPrompt();
     }
 
@@ -456,8 +462,8 @@ pub const GhosttyTerminalPane = struct {
         // Ghostty creates the terminal on the surface's first resize.
         const core = self.surface.core() orelse return .starting;
         if (core.child_exited) return .running;
-        core.renderer_state.mutex.lock();
-        defer core.renderer_state.mutex.unlock();
+        core.renderer_state.mutex.lockUncancelable(sys.io());
+        defer core.renderer_state.mutex.unlock(sys.io());
         const t = &core.io.terminal;
         // A full-screen program, such as an editor, is never at a prompt.
         if (t.screens.active_key == .alternate) return .running;
@@ -505,8 +511,8 @@ pub const GhosttyTerminalPane = struct {
 
     fn lastCommandOutput(self: *GhosttyTerminalPane, alloc: std.mem.Allocator) ?[:0]const u8 {
         const core = self.surface.core() orelse return null;
-        core.renderer_state.mutex.lock();
-        defer core.renderer_state.mutex.unlock();
+        core.renderer_state.mutex.lockUncancelable(sys.io());
+        defer core.renderer_state.mutex.unlock(sys.io());
         const screen = core.io.terminal.screens.get(.primary) orelse return null;
         const cursor = screen.cursor.page_pin.*;
         // The prompts above the cursor, newest first: the one the shell drew
@@ -516,15 +522,15 @@ pub const GhosttyTerminalPane = struct {
         const sel: terminal.Selection = if (it.next()) |prompt| sel: {
             // From the command's prompt to the next one, output cells only,
             // so the typed command and the new prompt stay out.
-            const hl = screen.pages.highlightSemanticContent(prompt, .output) orelse return alloc.dupeZ(u8, "") catch null;
+            const hl = screen.pages.highlightSemanticContent(prompt, .output) orelse return alloc.dupeSentinel(u8, "", 0) catch null;
             break :sel .init(hl.start, hl.end, false);
         } else sel: {
             // Its prompt is gone: scrolled out of the scrollback, or the
             // command cleared the screen. Take everything above the prompt.
             var end = cursor;
             if (now_showing) |p| {
-                end = p.up(1) orelse return alloc.dupeZ(u8, "") catch null;
-                end.x = end.node.data.size.cols - 1;
+                end = p.up(1) orelse return alloc.dupeSentinel(u8, "", 0) catch null;
+                end.x = end.node.page().size.cols - 1;
             }
             break :sel .init(screen.pages.getTopLeft(.screen), end, false);
         };
@@ -614,14 +620,23 @@ fn noteCommand(core: *const CoreSurface, message: apprt.surface.Message) void {
 /// without patching Ghostty. Reading the queue before `App.tick` empties it
 /// would race the IO thread: a mark pushed while `tick` drains is never seen.
 ///
-/// So this mirrors `drainMailbox` in Ghostty's `App.zig` (1.3.1), whose
-/// `surfaceMessage` and `redrawSurface` are private. The switch is
-/// exhaustive, so a message Ghostty adds stops the build. Recheck it against
-/// `App.zig` when upgrading Ghostty.
+/// Ghostty 1.4 still sends the code only to its own notifications: the GTK
+/// surface's `commandFinished` turns it into a desktop notice, and the app
+/// never sees it.
+///
+/// So this mirrors `drainMailbox` in Ghostty's `App.zig` (1.4.0), whose
+/// `surfaceMessage` is private. The switch is exhaustive, so a message
+/// Ghostty adds stops the build. Recheck it against `App.zig` when upgrading
+/// Ghostty.
 pub fn tickApp(app: *CoreApp, rt_app: *apprt.App) !void {
-    while (app.mailbox.pop()) |message| {
+    while (app.mailbox.pop(sys.io())) |message| {
         switch (message) {
-            .open_config => try app.performAction(rt_app, .open_config),
+            .open_config => |v| try app.performAction(rt_app, .{
+                .open_config = switch (v) {
+                    .os_open => .os_open,
+                    .new_window => .new_window,
+                },
+            }),
             .new_window => |msg| try app.newWindow(rt_app, msg),
             .close => |surface| app.closeSurface(surface),
             .surface_message => |msg| {
@@ -629,12 +644,6 @@ pub fn tickApp(app: *CoreApp, rt_app: *apprt.App) !void {
                 // The surface may have closed since the message was sent.
                 for (app.surfaces.items) |v| if (v.core() == msg.surface) {
                     try msg.surface.handleMessage(msg.message);
-                    break;
-                };
-            },
-            .redraw_surface => |surface| {
-                for (app.surfaces.items) |v| if (v == surface) {
-                    _ = try rt_app.performAction(.{ .surface = surface.core() }, .render, {});
                     break;
                 };
             },

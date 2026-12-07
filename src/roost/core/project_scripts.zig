@@ -10,6 +10,7 @@
 //! their own: they run only when you pick one, until you save it.
 
 const std = @import("std");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 
 /// One script found in a project's files.
@@ -36,8 +37,8 @@ const justfile_names = [_][]const u8{ "justfile", "Justfile", ".justfile", "JUST
 /// Everything is allocated in `arena`.
 pub fn find(arena: Allocator, project: []const u8) []const Script {
     if (project.len == 0) return &.{};
-    var dir = std.fs.cwd().openDir(project, .{}) catch return &.{};
-    defer dir.close();
+    var dir = std.Io.Dir.cwd().openDir(sys.io(), project, .{}) catch return &.{};
+    defer dir.close(sys.io());
 
     var all: std.ArrayListUnmanaged(Script) = .empty;
     if (readFile(arena, dir, "package.json")) |bytes| {
@@ -63,8 +64,8 @@ pub fn find(arena: Allocator, project: []const u8) []const Script {
     return all.items;
 }
 
-fn readFile(arena: Allocator, dir: std.fs.Dir, name: []const u8) ?[]const u8 {
-    return dir.readFileAlloc(arena, name, max_file_bytes) catch null;
+fn readFile(arena: Allocator, dir: std.Io.Dir, name: []const u8) ?[]const u8 {
+    return dir.readFileAlloc(sys.io(), name, arena, .limited(max_file_bytes)) catch null;
 }
 
 /// The scripts no saved action runs already, matched by command.
@@ -83,7 +84,7 @@ pub fn unsaved(arena: Allocator, scripts: []const Script, saved_commands: []cons
 
 /// The package manager a JavaScript project uses: its lockfile says, then
 /// package.json's `packageManager` field, else npm.
-fn packageRunner(arena: Allocator, dir: std.fs.Dir, package_json: []const u8) []const u8 {
+fn packageRunner(arena: Allocator, dir: std.Io.Dir, package_json: []const u8) []const u8 {
     const lockfiles = [_]struct { file: []const u8, runner: []const u8 }{
         .{ .file = "pnpm-lock.yaml", .runner = "pnpm" },
         .{ .file = "yarn.lock", .runner = "yarn" },
@@ -92,7 +93,7 @@ fn packageRunner(arena: Allocator, dir: std.fs.Dir, package_json: []const u8) []
         .{ .file = "package-lock.json", .runner = "npm" },
     };
     for (lockfiles) |l| {
-        dir.access(l.file, .{}) catch continue;
+        dir.access(sys.io(), l.file, .{}) catch continue;
         return l.runner;
     }
     const root = parseObject(arena, package_json) orelse return "npm";
@@ -190,7 +191,7 @@ pub fn fromMakefile(arena: Allocator, file: []const u8, bytes: []const u8) Alloc
     var continued = false;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |raw| {
-        const line = std.mem.trimRight(u8, raw, "\r");
+        const line = std.mem.trimEnd(u8, raw, "\r");
         // A line after one ending in a backslash continues it.
         const was_continued = continued;
         continued = endsWithBackslash(line);
@@ -287,7 +288,7 @@ pub fn fromJustfile(arena: Allocator, file: []const u8, bytes: []const u8) Alloc
     var private_next = false;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |raw| {
-        var line = std.mem.trimRight(u8, raw, " \t\r");
+        var line = std.mem.trimEnd(u8, raw, " \t\r");
         if (line.len == 0) continue;
         if (line[0] == ' ' or line[0] == '\t') continue; // recipe body
         if (line[0] == '#') continue; // comment or doc comment
@@ -300,7 +301,7 @@ pub fn fromJustfile(arena: Allocator, file: []const u8, bytes: []const u8) Alloc
             while (items.next()) |item| {
                 if (std.mem.eql(u8, std.mem.trim(u8, item, " \t"), "private")) private_next = true;
             }
-            line = std.mem.trimLeft(u8, line[close + 1 ..], " \t");
+            line = std.mem.trimStart(u8, line[close + 1 ..], " \t");
         }
         if (line.len == 0) continue;
         defer private_next = false;
@@ -587,16 +588,16 @@ pub fn save(gpa: Allocator, project: []const u8, entry: Entry) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const path = try std.fs.path.join(arena, &.{ project, ".roost", "actions.json" });
-    const existing: ?[]const u8 = std.fs.cwd().readFileAlloc(arena, path, 1024 * 1024) catch |err| switch (err) {
+    const existing: ?[]const u8 = std.Io.Dir.cwd().readFileAlloc(sys.io(), path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
     const updated = try addEntry(arena, existing, entry);
-    var buf: [4096]u8 = undefined;
-    var af = try std.fs.cwd().atomicFile(path, .{ .make_path = true, .write_buffer = &buf });
-    defer af.deinit();
-    try af.file_writer.interface.writeAll(updated);
-    try af.finish();
+    const io = sys.io();
+    var af = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .make_path = true, .replace = true });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, updated);
+    try af.replace(io);
 }
 
 // ---------------------------------------------------------------------------
@@ -889,16 +890,16 @@ test "addEntry: refuses a file it can't add to" {
 test "find and save: reads the project's files, writes .roost/actions.json" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "package.json", .data =
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "package.json", .data =
         \\{ "scripts": { "test": "vitest" }, "packageManager": "yarn@4.1.0" }
     });
-    try tmp.dir.writeFile(.{ .sub_path = "bun.lockb", .data = "" });
-    try tmp.dir.writeFile(.{ .sub_path = "Makefile", .data = "lint:\n\ttrue\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "makefile", .data = "other:\n\ttrue\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "justfile", .data = "fmt:\n    true\n" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "bun.lockb", .data = "" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "Makefile", .data = "lint:\n\ttrue\n" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "makefile", .data = "other:\n\ttrue\n" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "justfile", .data = "fmt:\n    true\n" });
 
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = try tmp.dir.realpath(".", &buf);
+    const root = try sys.realpath(tmp.dir, ".", &buf);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -911,7 +912,7 @@ test "find and save: reads the project's files, writes .roost/actions.json" {
 
     try save(testing.allocator, root, (try entryFor(a, s[0], &.{})).?);
     try save(testing.allocator, root, (try entryFor(a, s[2], &.{})).?);
-    const written = try tmp.dir.readFileAlloc(a, ".roost/actions.json", 4096);
+    const written = try tmp.dir.readFileAlloc(sys.io(), ".roost/actions.json", a, .limited(4096));
     try testing.expectEqualStrings(
         \\{ "actions": [
         \\  { "label": "test", "command": "bun run test", "on_failure": "agent" },
@@ -921,12 +922,12 @@ test "find and save: reads the project's files, writes .roost/actions.json" {
     , written);
 
     // Without a lockfile, packageManager decides.
-    try tmp.dir.deleteFile("bun.lockb");
+    try tmp.dir.deleteFile(sys.io(), "bun.lockb");
     try testing.expectEqualStrings("yarn run test", find(a, root)[0].command);
 
     // A broken actions file is left alone.
-    try tmp.dir.writeFile(.{ .sub_path = ".roost/actions.json", .data = "{ oops" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = ".roost/actions.json", .data = "{ oops" });
     try testing.expectError(error.InvalidActionsFile, save(testing.allocator, root, .{ .label = "x", .command = "y" }));
-    const kept = try tmp.dir.readFileAlloc(a, ".roost/actions.json", 4096);
+    const kept = try tmp.dir.readFileAlloc(sys.io(), ".roost/actions.json", a, .limited(4096));
     try testing.expectEqualStrings("{ oops", kept);
 }

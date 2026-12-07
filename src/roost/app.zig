@@ -1,7 +1,7 @@
 //! roost application: boot, window construction, and the custom GLib main
 //! loop. This evolves the original spike's proven boot/loop sequence:
 //!
-//!   state.init() -> App.create(alloc) -> apprt.App.init(app, .{})
+//!   global.init() -> App.create(alloc) -> apprt.App.init(app, .{})
 //!   -> acquire default GLib MainContext
 //!   -> gapp.register(...)        (fires startup -> setDefault; NO activate())
 //!   -> build OUR window + 4-pane Workspace
@@ -11,8 +11,10 @@
 //! We do NOT call activate(), so Ghostty never opens a window of its own.
 
 const std = @import("std");
+const sys = @import("core/sys.zig");
+const process_env = @import("process_env.zig");
 const builtin = @import("builtin");
-const posix = std.posix;
+const posix = @import("core/posix.zig");
 
 const adw = @import("adw");
 const gio = @import("gio");
@@ -22,7 +24,7 @@ const gtk = @import("gtk");
 
 const apprt = @import("../apprt.zig");
 const App = @import("../App.zig");
-const state = &@import("../global.zig").state;
+const global = @import("../global.zig");
 
 const Application = @import("../apprt/gtk/class/application.zig").Application;
 const Surface = @import("../apprt/gtk/class/surface.zig").Surface;
@@ -245,12 +247,12 @@ const injected_flags = [_][:0]const u8{
     "--desktop-notifications=false",
 };
 
-/// Append any `injected_flags` not already present to `std.os.argv` (idempotent,
-/// so it's safe across a reload re-exec, which reuses the already-injected argv).
-/// We reassign `std.os.argv` rather than edit Ghostty source (keeps the additive
-/// gate clean). Best-effort: on alloc failure argv is left untouched.
-fn injectArgs(alloc: std.mem.Allocator) void {
-    const old = std.os.argv;
+/// `old` with any `injected_flags` it lacks appended (idempotent, so it's safe
+/// across a reload re-exec, which reuses the already-injected argv). Ghostty
+/// reads its flags from the arguments it's started with, so passing these in
+/// needs no edit to Ghostty source (keeps the additive gate clean).
+/// Best-effort: on alloc failure the arguments are returned unchanged.
+fn injectArgs(alloc: std.mem.Allocator, old: []const [*:0]const u8) []const [*:0]const u8 {
     var missing: [injected_flags.len]bool = undefined;
     var n: usize = 0;
     for (injected_flags, 0..) |flag, i| {
@@ -259,34 +261,38 @@ fn injectArgs(alloc: std.mem.Allocator) void {
         } else true;
         if (missing[i]) n += 1;
     }
-    if (n == 0) return;
-    const new = alloc.alloc([*:0]u8, old.len + n) catch return;
+    if (n == 0) return old;
+    const new = alloc.alloc([*:0]const u8, old.len + n) catch return old;
     @memcpy(new[0..old.len], old);
     var idx = old.len;
     for (injected_flags, 0..) |flag, i| {
         if (missing[i]) {
-            new[idx] = @constCast(flag.ptr);
+            new[idx] = flag.ptr;
             idx += 1;
         }
     }
-    std.os.argv = new;
+    return new;
 }
 
-pub fn run() !void {
-    // 1. Global process-level state (mirrors main_ghostty.zig).
-    state.init() catch |err| {
+pub fn run(environ: std.process.Environ) !void {
+    // 1. Inject our forced flags (see injectArgs): `--class` for the app id and
+    //    `--keybind=ctrl+shift+q=unbind` so reload can use Ctrl+Shift+Q. Must
+    //    run BEFORE Ghostty takes its arguments in step 2.
+    const args = injectArgs(std.heap.c_allocator, sys.args());
+    sys.setArgs(args);
+
+    // 2. Global process-level state (mirrors main_ghostty.zig). From here on
+    //    Roost shares Ghostty's I/O instance, which Ghostty keeps in step with
+    //    the environment (see process_env.zig).
+    global.init(.{ .main = .{ .environ = environ, .args = .{ .vector = args } } }) catch |err| {
         log.err("failed to initialize global state err={}", .{err});
-        posix.exit(1);
+        std.process.exit(1);
     };
-    defer state.deinit();
-    const alloc = state.alloc;
+    defer global.deinit();
+    sys.setIo(global.io());
+    const alloc = global.alloc();
 
-    // 1b. Inject our forced flags (see injectArgs): `--class` for the app id and
-    //     `--keybind=ctrl+shift+q=unbind` so reload can use Ctrl+Shift+Q. Must
-    //     run BEFORE apprt init loads config from argv.
-    injectArgs(alloc);
-
-    if (comptime builtin.mode == .Debug) {
+    if (comptime builtin.mode == .debug) {
         log.warn("This is a debug build. Performance will be very poor.", .{});
     }
 
@@ -455,26 +461,26 @@ pub fn run() !void {
     // Services a reload left running: taken out of the environment before
     // any pane starts, so a pane's shell doesn't inherit them.
     services.takeHandoff();
-    if (std.posix.getenv("ROOST_RELOAD_RULE")) |rule| {
-        const ws = std.posix.getenv("ROOST_RELOAD_WORKSPACE") orelse "";
+    if (sys.getenv("ROOST_RELOAD_RULE")) |rule| {
+        const ws = sys.getenv("ROOST_RELOAD_WORKSPACE") orelse "";
         if (ws.len > 0) {
             const ca = std.heap.c_allocator;
-            if (ca.dupeZ(u8, rule)) |r| {
-                if (ca.dupeZ(u8, ws)) |w| reload_place = .{ .rule = r, .workspace = w } else |_| ca.free(r);
+            if (ca.dupeSentinel(u8, rule, 0)) |r| {
+                if (ca.dupeSentinel(u8, ws, 0)) |w| reload_place = .{ .rule = r, .workspace = w } else |_| ca.free(r);
             } else |_| {}
         }
-        _ = internal_os.unsetenv("ROOST_RELOAD_RULE");
-        _ = internal_os.unsetenv("ROOST_RELOAD_WORKSPACE");
+        process_env.unset("ROOST_RELOAD_RULE");
+        process_env.unset("ROOST_RELOAD_WORKSPACE");
     }
-    if (std.posix.getenv("ROOST_HELD_NOT_SENT")) |n| {
+    if (sys.getenv("ROOST_HELD_NOT_SENT")) |n| {
         reload_held_not_sent = std.fmt.parseInt(usize, n, 10) catch 0;
-        _ = internal_os.unsetenv("ROOST_HELD_NOT_SENT");
+        process_env.unset("ROOST_HELD_NOT_SENT");
     }
-    if (std.posix.getenv("ROOST_RESUME_SESSIONS")) |sessions| {
+    if (sys.getenv("ROOST_RESUME_SESSIONS")) |sessions| {
         tree.queueResumes(sessions);
         log.info("resuming agent sessions: {s}", .{sessions});
-        _ = internal_os.unsetenv("ROOST_RESUME_SESSIONS");
-    } else if (std.posix.getenv("ROOST_RESUME_SAVED") != null) {
+        process_env.unset("ROOST_RESUME_SESSIONS");
+    } else if (sys.getenv("ROOST_RESUME_SAVED") != null) {
         // `roost reopen`: the user asked for these windows back, so resume
         // the saved conversations instead of asking about each one.
         if (saved) |ser| {
@@ -484,7 +490,7 @@ pub fn run() !void {
             log.info("reopen: resuming saved agent sessions: {s}", .{sessions});
         }
     }
-    _ = internal_os.unsetenv("ROOST_RESUME_SAVED");
+    process_env.unset("ROOST_RESUME_SAVED");
     workspace = Workspace.init(alloc, git_cmd, agent_cmd, pane_cwd, saved, .{
         .path = scratch_path,
         .autosave = cfg.scratchpad_autosave,
@@ -661,8 +667,8 @@ fn lazygitAvailable() bool {
 /// and is left alone here — the check is a UX guard (fall back to a plain shell
 /// rather than show a "command not found" pane), not a security boundary.
 fn commandOnPath(cmd: []const u8) bool {
-    const alloc = state.alloc;
-    const found = internal_os.path.expand(alloc, cmd) catch return false;
+    const alloc = global.alloc();
+    const found = process_env.findOnPath(alloc, cmd) catch return false;
     if (found) |p| {
         alloc.free(p);
         return true;
@@ -678,7 +684,7 @@ fn commandOnPath(cmd: []const u8) bool {
 /// user edits the agent in Settings, but the panes were spawned with this value,
 /// so we keep a stable snapshot.
 fn resolveAgentCmd(alloc: std.mem.Allocator, configured: [:0]const u8) ?[:0]const u8 {
-    const cmd: [:0]const u8 = std.posix.getenv("ROOST_AGENT") orelse configured;
+    const cmd: [:0]const u8 = sys.getenv("ROOST_AGENT") orelse configured;
     if (cmd.len == 0) return null;
     // The command is spawned via `.shell`, so arguments are legal: `claude
     // --resume`, `codex exec`. But the PATH check has to be made against the
@@ -693,7 +699,7 @@ fn resolveAgentCmd(alloc: std.mem.Allocator, configured: [:0]const u8) ?[:0]cons
     // On OOM fall back to the shell (the null contract) rather than returning the
     // borrowed `configured` string: it's owned by the live Config and a later
     // Settings agent edit frees it, which would dangle this snapshot.
-    return alloc.dupeZ(u8, cmd) catch null;
+    return alloc.dupeSentinel(u8, cmd, 0) catch null;
 }
 
 /// Resolve the project to open on launch.
@@ -703,7 +709,7 @@ fn resolveAgentCmd(alloc: std.mem.Allocator, configured: [:0]const u8) ?[:0]cons
 ///     project from the recents list (the "last project"); null if none, in
 ///     which case `run` pops the chooser.
 fn resolveInitialProject(alloc: std.mem.Allocator) ?Project {
-    const has_env = if (std.posix.getenv("ROOST_PROJECT")) |v| v.len > 0 else false;
+    const has_env = if (sys.getenv("ROOST_PROJECT")) |v| v.len > 0 else false;
 
     if (!has_env and internal_os.launchedFromDesktop()) {
         const recents = project.readRecents(alloc) catch return null;
@@ -914,9 +920,9 @@ fn loadScratchFontCss(a: *AppContext) void {
     const fam = a.config.scratchpad_font_family orelse "monospace";
     var buf: [512]u8 = undefined;
     const css: [:0]const u8 = if (a.config.scratchpad_font_size) |sz|
-        std.fmt.bufPrintZ(&buf, ".roost-scratchpad, .roost-scratchpad text {{ font-family: \"{s}\"; font-size: {d}pt; }}", .{ fam, sz }) catch return
+        std.fmt.bufPrintSentinel(&buf, ".roost-scratchpad, .roost-scratchpad text {{ font-family: \"{s}\"; font-size: {d}pt; }}", .{ fam, sz }, 0) catch return
     else
-        std.fmt.bufPrintZ(&buf, ".roost-scratchpad, .roost-scratchpad text {{ font-family: \"{s}\"; }}", .{fam}) catch return;
+        std.fmt.bufPrintSentinel(&buf, ".roost-scratchpad, .roost-scratchpad text {{ font-family: \"{s}\"; }}", .{fam}, 0) catch return;
     const bytes = glib.Bytes.new(css.ptr, css.len);
     defer bytes.unref();
     provider.loadFromBytes(bytes);
@@ -994,7 +1000,7 @@ fn onQuitResponse(source: ?*gobject.Object, res: *gio.AsyncResult, data: ?*anyop
 // window runs it, so the two can't drift apart.
 
 fn projectInEnv() bool {
-    const v = std.posix.getenv("ROOST_PROJECT") orelse return false;
+    const v = sys.getenv("ROOST_PROJECT") orelse return false;
     return v.len > 0;
 }
 
@@ -1008,7 +1014,7 @@ fn closedWindowCount(alloc: std.mem.Allocator) usize {
 fn closedWindowCountExcept(alloc: std.mem.Allocator, skip: []const u8) usize {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const path = resume_core.closedPath(arena.allocator(), std.posix.getenv("XDG_STATE_HOME"), std.posix.getenv("HOME")) orelse return 0;
+    const path = resume_core.closedPath(arena.allocator(), sys.getenv("XDG_STATE_HOME"), sys.getenv("HOME")) orelse return 0;
     var n: usize = 0;
     for (resume_core.loadClosed(arena.allocator(), path).windows) |w| {
         if (!std.mem.eql(u8, w.project, skip)) n += 1;
@@ -1023,13 +1029,9 @@ fn closedWindowCountExcept(alloc: std.mem.Allocator, skip: []const u8) usize {
 fn runRoostCli(alloc: std.mem.Allocator, args: []const []const u8) void {
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(alloc);
-    argv.appendSlice(alloc, &.{ "/bin/sh", "-c", "setsid \"$@\" </dev/null >/dev/null 2>&1 &", "sh", std.mem.span(std.os.argv[0]) }) catch return;
+    argv.appendSlice(alloc, &.{ "/bin/sh", "-c", "setsid \"$@\" </dev/null >/dev/null 2>&1 &", "sh", std.mem.span(sys.args()[0]) }) catch return;
     argv.appendSlice(alloc, args) catch return;
-    var child = std.process.Child.init(argv.items, alloc);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Ignore;
-    _ = child.spawnAndWait() catch |err| {
+    _ = sys.spawnAndWait(argv.items, null, null) catch |err| {
         log.warn("could not run roost {s}: {}", .{ args[0], err });
         return;
     };
@@ -1046,7 +1048,7 @@ fn closeAllWindows(a: *AppContext) void {
 /// comes from `roost status --all`, run asynchronously, because this window
 /// answers it too and must keep its loop running meanwhile.
 fn onCloseAll(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
-    const argv = [_:null]?[*:0]const u8{ std.os.argv[0], "status", "--all", "--json" };
+    const argv = [_:null]?[*:0]const u8{ sys.args()[0], "status", "--all", "--json" };
     var gerr: ?*glib.Error = null;
     const proc = gio.Subprocess.newv(@ptrCast(&argv), .{ .stdout_pipe = true, .stderr_silence = true }, &gerr) orelse {
         if (gerr) |e| e.free();
@@ -1094,11 +1096,11 @@ fn presentCloseAll(a: *AppContext, status_json: []const u8) void {
         }
     }
     w.writeAll("\n\nReopen them from the window menu, the project chooser (Ctrl+O), the bar, or by starting Roost from the launcher.") catch {};
-    const body_z = ar.dupeZ(u8, body.written()) catch return;
+    const body_z = ar.dupeSentinel(u8, body.written(), 0) catch return;
 
     var heading_buf: [64]u8 = undefined;
     const heading = if (windows.len > 1)
-        std.fmt.bufPrintZ(&heading_buf, "Close All {d} Roost Windows?", .{windows.len}) catch "Close All Roost Windows?"
+        std.fmt.bufPrintSentinel(&heading_buf, "Close All {d} Roost Windows?", .{windows.len}, 0) catch "Close All Roost Windows?"
     else
         "Close All Roost Windows?";
     const dialog = adw.AlertDialog.new(heading, body_z);
@@ -1186,8 +1188,8 @@ fn controlReload(a: *AppContext, r: control.Request.Reload, reply: *ipc.Server.P
 /// reload would change something.
 fn runningReplacedBuild() bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const link = std.fs.readLinkAbsolute("/proc/self/exe", &buf) catch return true;
-    return reload_wait.replaced(link);
+    const n = std.Io.Dir.readLinkAbsolute(sys.io(), "/proc/self/exe", &buf) catch return true;
+    return reload_wait.replaced(buf[0..n]);
 }
 
 /// What a reload would cut off now, except the Editor, which needs Neovim
@@ -1211,7 +1213,7 @@ fn refreshReloadButton(a: *AppContext, busy: reload_wait.Busy) void {
     var buf: [512]u8 = undefined;
     const why = if (busy.idle()) "Reloads in a moment." else busy.describe(&buf);
     var tip_buf: [640]u8 = undefined;
-    const tip = std.fmt.bufPrintZ(&tip_buf, "roost reload asked this window to restart into the latest build. {s} Click to cancel.", .{why}) catch "Click to cancel the waiting reload.";
+    const tip = std.fmt.bufPrintSentinel(&tip_buf, "roost reload asked this window to restart into the latest build. {s} Click to cancel.", .{why}, 0) catch "Click to cancel the waiting reload.";
     btn.as(gtk.Widget).setTooltipText(tip);
 }
 
@@ -1239,7 +1241,7 @@ fn tickPendingReload(a: *AppContext) void {
     if (!busy.idle()) return;
     switch (a.workspace.editorLink()) {
         .addr => |addr| {
-            if (a.editor_check_out or std.time.milliTimestamp() < a.editor_check_due) return;
+            if (a.editor_check_out or sys.milliTimestamp() < a.editor_check_due) return;
             a.editor_check_out = true;
             editor_remote.checkUnsaved(a.alloc, addr, a, onEditorChecked);
         },
@@ -1255,7 +1257,7 @@ fn onEditorChecked(ctx: *anyopaque, unsaved: ?bool) void {
     // reload up forever; its swap files keep what it had.
     if (unsaved == true) {
         a.editor_unsaved = true;
-        a.editor_check_due = std.time.milliTimestamp() + 5000;
+        a.editor_check_due = sys.milliTimestamp() + 5000;
         return;
     }
     a.editor_unsaved = false;
@@ -1292,8 +1294,8 @@ fn doReload(a: *AppContext) void {
     const sessions = a.workspace.agentSessions(&sessions_buf);
     if (sessions.len > 0) {
         var z_buf: [1025]u8 = undefined;
-        const z = std.fmt.bufPrintZ(&z_buf, "{s}", .{sessions}) catch "";
-        _ = internal_os.setenv("ROOST_RESUME_SESSIONS", z);
+        const z = std.fmt.bufPrintSentinel(&z_buf, "{s}", .{sessions}, 0) catch "";
+        process_env.set("ROOST_RESUME_SESSIONS", z);
         log.info("reload will resume agent sessions: {s}", .{sessions});
     }
     // Text still waiting for an agent isn't replayed after the reload, which
@@ -1301,14 +1303,14 @@ fn doReload(a: *AppContext) void {
     const held = a.workspace.heldCount();
     if (held > 0) {
         var held_buf: [24]u8 = undefined;
-        const z = std.fmt.bufPrintZ(&held_buf, "{d}", .{held}) catch "";
-        _ = internal_os.setenv("ROOST_HELD_NOT_SENT", z);
+        const z = std.fmt.bufPrintSentinel(&held_buf, "{d}", .{held}, 0) catch "";
+        process_env.set("ROOST_HELD_NOT_SENT", z);
     }
     keepPlace(a);
     // Services keep running through the reload; the new build picks them up.
     if (services.handoff(a.alloc)) |running| {
         defer a.alloc.free(running);
-        _ = internal_os.setenv("ROOST_SERVICES", running);
+        process_env.set("ROOST_SERVICES", running);
         log.info("reload keeps services running: {s}", .{running});
     }
     // TERM in-flight action children before the image swap — re-exec keeps our
@@ -1319,9 +1321,9 @@ fn doReload(a: *AppContext) void {
     log.info("reloading roost (re-exec into latest build)", .{});
     reExecSelf(a) catch |err| {
         log.warn("reload failed; staying put err={}", .{err});
-        _ = internal_os.unsetenv("ROOST_RESUME_SESSIONS");
-        _ = internal_os.unsetenv("ROOST_SERVICES");
-        _ = internal_os.unsetenv("ROOST_HELD_NOT_SENT");
+        process_env.unset("ROOST_RESUME_SESSIONS");
+        process_env.unset("ROOST_SERVICES");
+        process_env.unset("ROOST_HELD_NOT_SENT");
         dropPlace();
         return;
     };
@@ -1346,22 +1348,22 @@ fn keepPlace(a: *AppContext) void {
     const name = a.current.displayName();
     if (name.len == 0) return;
     const rule = std.fmt.allocPrintSentinel(ar, "roost-reload-{d}", .{pid}, 0) catch return;
-    const ws_z = ar.dupeZ(u8, ws) catch return;
+    const ws_z = ar.dupeSentinel(u8, ws, 0) catch return;
     const expr = hypr.ruleExpr(ar, rule, name, ws) orelse return;
     if (!hypr.eval(ar, expr)) return;
-    _ = internal_os.setenv("ROOST_RELOAD_RULE", rule);
-    _ = internal_os.setenv("ROOST_RELOAD_WORKSPACE", ws_z);
+    process_env.set("ROOST_RELOAD_RULE", rule);
+    process_env.set("ROOST_RELOAD_WORKSPACE", ws_z);
     log.info("reload: the new window opens on workspace {s}", .{ws});
 }
 
 /// Undo `keepPlace` when the reload didn't happen.
 fn dropPlace() void {
-    const rule = std.posix.getenv("ROOST_RELOAD_RULE") orelse return;
+    const rule = sys.getenv("ROOST_RELOAD_RULE") orelse return;
     var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
     defer arena.deinit();
     if (hypr.disableExpr(arena.allocator(), rule)) |expr| _ = hypr.eval(arena.allocator(), expr);
-    _ = internal_os.unsetenv("ROOST_RELOAD_RULE");
-    _ = internal_os.unsetenv("ROOST_RELOAD_WORKSPACE");
+    process_env.unset("ROOST_RELOAD_RULE");
+    process_env.unset("ROOST_RELOAD_WORKSPACE");
 }
 
 /// After a reload `keepPlace` set up: once Hyprland lists this window, move
@@ -1397,7 +1399,7 @@ fn finishPlace(ar: std.mem.Allocator, rule: []const u8) c_int {
 fn reExecSelf(a: *AppContext) !void {
     const alloc = a.alloc;
     // Keep the same project across the swap (mirrors openProjectNewWindow's env).
-    if (a.current.path.len > 0) _ = internal_os.setenv("ROOST_PROJECT", a.current.path);
+    if (a.current.path.len > 0) process_env.set("ROOST_PROJECT", a.current.path);
 
     // Re-exec the path we were LAUNCHED from (argv[0]), reusing our live argv so
     // the single-instance mode + injected `--class` carry over verbatim. We must
@@ -1405,13 +1407,13 @@ fn reExecSelf(a: *AppContext) !void {
     // binary, that link resolves to the deleted old inode ("… (deleted)") and
     // execve fails with FileNotFound. argv[0] is a plain path string, so it still
     // points at the freshly-built file at that location.
-    const argc = std.os.argv.len;
+    const argc = sys.args().len;
     const argv = try alloc.allocSentinel(?[*:0]const u8, argc, null);
     defer alloc.free(argv);
     var i: usize = 0;
-    while (i < argc) : (i += 1) argv[i] = std.os.argv[i];
+    while (i < argc) : (i += 1) argv[i] = sys.args()[i];
 
-    return std.posix.execvpeZ(std.os.argv[0], argv.ptr, std.c.environ);
+    return posix.execvpZ(sys.args()[0], argv.ptr);
 }
 
 /// The layout to build for `path`: the project's own saved layout, with its
@@ -1905,9 +1907,9 @@ fn onClosePane(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv
         "";
     var head_buf: [64]u8 = undefined;
     const kind: []const u8 = if (a.workspace.popupShown()) "pop-up" else "pane";
-    const heading = std.fmt.bufPrintZ(&head_buf, "Close the {s} {s}?", .{ role.title(), kind }) catch "Close this pane?";
+    const heading = std.fmt.bufPrintSentinel(&head_buf, "Close the {s} {s}?", .{ role.title(), kind }, 0) catch "Close this pane?";
     var body_buf: [256]u8 = undefined;
-    const body = std.fmt.bufPrintZ(&body_buf, "{s}{s}Press Alt+C to close it, or Esc to keep it.", .{ agent, last }) catch "Press Alt+C to close it, or Esc to keep it.";
+    const body = std.fmt.bufPrintSentinel(&body_buf, "{s}{s}Press Alt+C to close it, or Esc to keep it.", .{ agent, last }, 0) catch "Press Alt+C to close it, or Esc to keep it.";
     confirmDestructive(a, heading, body, "_Close pane", doClosePane, false);
 }
 
@@ -2063,9 +2065,9 @@ fn setWindowTitle(alloc: std.mem.Allocator, window: *gtk.ApplicationWindow, p: ?
     // Build a NUL-terminated title on the stack. setTitle copies.
     var buf: [std.fs.max_path_bytes + 64]u8 = undefined;
     const title = if (branch) |b|
-        std.fmt.bufPrintZ(&buf, "Roost — {s} · {s}", .{ name, b }) catch null
+        std.fmt.bufPrintSentinel(&buf, "Roost — {s} · {s}", .{ name, b }, 0) catch null
     else
-        std.fmt.bufPrintZ(&buf, "Roost — {s}", .{name}) catch null;
+        std.fmt.bufPrintSentinel(&buf, "Roost — {s}", .{name}, 0) catch null;
     win.setTitle(title orelse "Roost");
 }
 
@@ -2109,7 +2111,7 @@ fn applyAttention(ctx: *AppContext) void {
     // Composed on the stack BEFORE setTitle, so `base` (which borrows the
     // window's current title storage) is never read after setTitle frees it.
     var buf: [std.fs.max_path_bytes + 96]u8 = undefined;
-    const next = std.fmt.bufPrintZ(&buf, "{s}{s}", .{ attentionPrefix(attn), base }) catch return;
+    const next = std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ attentionPrefix(attn), base }, 0) catch return;
     win.setTitle(next);
 }
 
@@ -2118,7 +2120,7 @@ fn applyAttention(ctx: *AppContext) void {
 fn onDetectTick(data: ?*anyopaque) callconv(.c) c_int {
     const ctx: *AppContext = @ptrCast(@alignCast(data orelse return 0));
     if (ctx.workspace.pollAgents()) checkUnhookedTurn(ctx);
-    ctx.workspace.deliverHeld(std.time.milliTimestamp());
+    ctx.workspace.deliverHeld(sys.milliTimestamp());
     tickPendingReload(ctx);
     notifyHeldDropped(ctx, ctx.workspace.takeHeldDropped(), "and closed with its pane");
     if (reload_held_not_sent > 0) {
@@ -2267,7 +2269,7 @@ fn confirmSwitch(a: *AppContext, new_path: []const u8) void {
         rebuildWorkspace(a, new_path);
         return;
     }
-    const path = a.alloc.dupeZ(u8, new_path) catch return;
+    const path = a.alloc.dupeSentinel(u8, new_path, 0) catch return;
     const req = a.alloc.create(SwitchReq) catch {
         a.alloc.free(path);
         return;
@@ -2419,7 +2421,7 @@ fn createWorktree(a: *AppContext, repo_root: []const u8, branch: []const u8) ?[]
 
     // Ensure the parent of `dest` exists; git creates the leaf worktree dir.
     if (std.fs.path.dirname(dest)) |d| {
-        std.fs.cwd().makePath(d) catch |err| {
+        std.Io.Dir.cwd().createDirPath(sys.io(), d) catch |err| {
             log.warn("could not create worktrees dir '{s}' err={}", .{ d, err });
         };
     }
@@ -2445,7 +2447,7 @@ fn createWorktree(a: *AppContext, repo_root: []const u8, branch: []const u8) ?[]
     // addWorktree returns null on success — but OOM in its failure-message alloc
     // ALSO returns null, so confirm the worktree dir really exists before we
     // use it (a missing dest means creation actually failed).
-    std.fs.cwd().access(dest, .{}) catch {
+    std.Io.Dir.cwd().access(sys.io(), dest, .{}) catch {
         a.alloc.free(dest);
         errorAlert(a.window, "Could not create worktree", "The worktree could not be created.");
         return null;
@@ -2490,13 +2492,13 @@ fn offerSecondAgentWorktree(a: *AppContext) bool {
             if (git.branchExists(self.a.alloc, self.root, name)) return true;
             const dest = worktree.path(self.a.alloc, self.root, name) catch return true;
             defer self.a.alloc.free(dest);
-            std.fs.cwd().access(dest, .{}) catch return false;
+            std.Io.Dir.cwd().access(sys.io(), dest, .{}) catch return false;
             return true;
         }
     };
     if (worktree.suggestBranch(&name_buf, Taken{ .a = a, .root = repo_root }, Taken.check)) |name| {
         var z_buf: [33]u8 = undefined;
-        if (std.fmt.bufPrintZ(&z_buf, "{s}", .{name})) |z| entry.getBuffer().setText(z, -1) else |_| {}
+        if (std.fmt.bufPrintSentinel(&z_buf, "{s}", .{name}, 0)) |z| entry.getBuffer().setText(z, -1) else |_| {}
     }
 
     req.* = .{ .a = a, .entry = entry, .repo_root = repo_root };
@@ -2661,7 +2663,7 @@ const help_rows = [_]HelpRow{
 /// Path to the first-run marker. Caller frees. Null if the config dir can't be
 /// resolved (we then treat first-run as "done" so we never nag in a loop).
 fn firstRunMarkerPath(alloc: std.mem.Allocator) ?[]u8 {
-    const dir = internal_os.xdg.config(alloc, .{ .subdir = "roost" }) catch return null;
+    const dir = process_env.configDir(alloc) catch return null;
     defer alloc.free(dir);
     return std.fs.path.join(alloc, &.{ dir, "first-run-done" }) catch null;
 }
@@ -2670,7 +2672,7 @@ fn firstRunMarkerPath(alloc: std.mem.Allocator) ?[]u8 {
 fn firstRunDone(alloc: std.mem.Allocator) bool {
     const path = firstRunMarkerPath(alloc) orelse return true;
     defer alloc.free(path);
-    std.fs.cwd().access(path, .{}) catch return false;
+    std.Io.Dir.cwd().access(sys.io(), path, .{}) catch return false;
     return true;
 }
 
@@ -2680,12 +2682,12 @@ fn markFirstRunDone(alloc: std.mem.Allocator) void {
     const path = firstRunMarkerPath(alloc) orelse return;
     defer alloc.free(path);
     if (std.fs.path.dirname(path)) |dir| {
-        std.fs.cwd().makePath(dir) catch |err| {
+        std.Io.Dir.cwd().createDirPath(sys.io(), dir) catch |err| {
             log.warn("first-run marker: could not create config dir err={}", .{err});
             return;
         };
     }
-    std.fs.cwd().writeFile(.{ .sub_path = path, .data = "" }) catch |err| {
+    std.Io.Dir.cwd().writeFile(sys.io(), .{ .sub_path = path, .data = "" }) catch |err| {
         log.warn("first-run marker: could not write err={}", .{err});
     };
 }
@@ -2718,7 +2720,7 @@ fn presentShortcuts(a: *AppContext) void {
     for (help_rows) |row| {
         if (row.keys) |keys| {
             var buf: [256]u8 = undefined;
-            const markup = std.fmt.bufPrintZ(&buf, "<tt>{s}</tt>", .{keys}) catch keys;
+            const markup = std.fmt.bufPrintSentinel(&buf, "<tt>{s}</tt>", .{keys}, 0) catch keys;
             const kl = gtk.Label.new(null);
             kl.setMarkup(markup);
             kl.setXalign(0.0);
@@ -2731,7 +2733,7 @@ fn presentShortcuts(a: *AppContext) void {
             grid.attach(dl.as(gtk.Widget), 1, r, 1, 1);
         } else {
             var buf: [128]u8 = undefined;
-            const markup = std.fmt.bufPrintZ(&buf, "<b>{s}</b>", .{row.text}) catch row.text;
+            const markup = std.fmt.bufPrintSentinel(&buf, "<b>{s}</b>", .{row.text}, 0) catch row.text;
             const hl = gtk.Label.new(null);
             hl.setMarkup(markup);
             hl.setXalign(0.0);
@@ -2775,7 +2777,7 @@ fn loadActions(a: *AppContext) void {
     actions.freeActions(a.alloc, a.saved);
     a.saved = &.{};
     defer loadSuggestions(a);
-    const cfg_dir = internal_os.xdg.config(a.alloc, .{ .subdir = "roost" }) catch null;
+    const cfg_dir = process_env.configDir(a.alloc) catch null;
     defer if (cfg_dir) |d| a.alloc.free(d);
     a.saved = actions.load(a.alloc, cfg_dir, a.current.path);
     // Services keep running instead of running once, so they go to the
@@ -2856,7 +2858,7 @@ fn appendMenuItem(a: *AppContext, menu: *gio.Menu, label: []const u8, action: [:
     // Menu labels read `_` as a mnemonic mark, so double it to show one.
     const escaped = std.mem.replaceOwned(u8, a.alloc, label, "_", "__") catch return;
     defer a.alloc.free(escaped);
-    const label_z = a.alloc.dupeZ(u8, escaped) catch return;
+    const label_z = a.alloc.dupeSentinel(u8, escaped, 0) catch return;
     defer a.alloc.free(label_z);
     const item = gio.MenuItem.new(label_z, null);
     defer item.unref();
@@ -2882,7 +2884,7 @@ fn appendScriptSections(a: *AppContext, menu: *gio.Menu) void {
         const group = gio.Menu.new();
         defer group.unref();
         for (a.suggestions[start..end], start..) |script, i| appendMenuItem(a, group, script.name, "win.run-suggestion", i);
-        const file_z = a.alloc.dupeZ(u8, file) catch continue;
+        const file_z = a.alloc.dupeSentinel(u8, file, 0) catch continue;
         defer a.alloc.free(file_z);
         if (end - start > script_section_max) {
             const holder = gio.Menu.new();
@@ -3181,32 +3183,33 @@ fn actionWorker(ar: *ActionRun) void {
     argv[1] = "-c";
     argv[2] = ar.command;
     for (ar.args, argv[3..]) |arg, *slot| slot.* = arg;
-    var child = std.process.Child.init(argv, ca);
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    child.cwd = ar.cwd;
-    // Your shell's environment, once the window has read it (`shell_env`).
-    if (shell_env.envMap()) |m| child.env_map = m;
-    // Own process group (pgid = child pid) so Stop can signal the whole tree —
-    // the shell AND any commands it spawned — with one kill(-pid).
-    child.pgid = 0;
-    child.spawn() catch |err| {
+    var child = std.process.spawn(sys.io(), .{
+        .argv = argv,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .cwd = if (ar.cwd) |c| .{ .path = c } else .inherit,
+        // Your shell's environment, once the window has read it (`shell_env`).
+        .environ_map = shell_env.envMap(),
+        // Own process group (pgid = child pid) so Stop can signal the whole
+        // tree — the shell AND any commands it spawned — with one kill(-pid).
+        .pgid = 0,
+    }) catch |err| {
         log.warn("action '{s}': spawn failed err={}", .{ ar.label, err });
         ar.failed_to_run = true;
         ar.code = 127;
         _ = glib.idleAdd(onActionFinished, ar);
         return;
     };
-    @atomicStore(i32, &ar.pid, child.id, .release);
+    @atomicStore(i32, &ar.pid, child.id.?, .release);
 
     streamChild(ca, ar, &child);
 
-    const term = child.wait() catch std.process.Child.Term{ .Exited = 1 };
+    const term = child.wait(sys.io()) catch std.process.Child.Term{ .exited = 1 };
     // The child is reaped; clear the pid so a late Stop click / quit can't
     // kill(-pid) a PID-recycled process group (stopRun's `pid > 0` guard skips).
     @atomicStore(i32, &ar.pid, 0, .release);
     ar.code = switch (term) {
-        .Exited => |c| c,
+        .exited => |c| c,
         else => 1,
     };
     _ = glib.idleAdd(onActionFinished, ar);
@@ -3271,7 +3274,7 @@ fn appendToTextView(view: *gtk.TextView, bytes: []const u8) void {
     const buffer = view.getBuffer();
     var end: gtk.TextIter = undefined;
     buffer.getEndIter(&end);
-    const z = std.heap.c_allocator.dupeZ(u8, bytes) catch return;
+    const z = std.heap.c_allocator.dupeSentinel(u8, bytes, 0) catch return;
     defer std.heap.c_allocator.free(z);
     buffer.insert(&end, z.ptr, @intCast(bytes.len));
     buffer.getEndIter(&end);
@@ -3394,9 +3397,9 @@ fn notifyNotSent(a: *AppContext, body: []const u8) void {
     var tbuf: [256]u8 = undefined;
     const name = a.current.displayName();
     const title = (if (name.len > 0)
-        std.fmt.bufPrintZ(&tbuf, "{s} — text for the agent not sent", .{name})
+        std.fmt.bufPrintSentinel(&tbuf, "{s} — text for the agent not sent", .{name}, 0)
     else
-        std.fmt.bufPrintZ(&tbuf, "Text for the agent not sent", .{})) catch "Text for the agent not sent";
+        std.fmt.bufPrintSentinel(&tbuf, "Text for the agent not sent", .{}, 0)) catch "Text for the agent not sent";
     log.info("{s}: {s}", .{ title, body });
     ipc.notifyApp(gapp.as(gio.Application), "roost-held", .roost, title, body);
 }
@@ -3533,7 +3536,7 @@ fn controlShell(a: *AppContext, r: control.Request.Shell, reply: *ipc.Server.Pen
     var buf: [32]shell_run.Candidate = undefined;
     const shells = a.workspace.shellCandidates(&buf, dir);
     for (shells) |*c| c.claimed = shellClaimed(c.id);
-    const now = std.time.milliTimestamp();
+    const now = sys.milliTimestamp();
     const pane: u32, const phase: shell_run.Run.Phase = switch (shell_run.pick(shells)) {
         .busy => |why| return reply.finish(.{ .@"error" = why }),
         .pane => |id| .{ id, .typed },
@@ -3542,7 +3545,7 @@ fn controlShell(a: *AppContext, r: control.Request.Shell, reply: *ipc.Server.Pen
     const sr = a.alloc.create(ShellRun) catch return reply.finish(.{ .@"error" = "Out of memory." });
     sr.* = .{
         .run = .init(pane, r.wait, phase, now),
-        .command = a.alloc.dupeZ(u8, r.command) catch {
+        .command = a.alloc.dupeSentinel(u8, r.command, 0) catch {
             a.alloc.destroy(sr);
             return reply.finish(.{ .@"error" = "Out of memory." });
         },
@@ -3587,7 +3590,7 @@ fn typeShellRun(a: *AppContext, sr: *ShellRun, now: i64) bool {
 
 fn onShellTick(data: ?*anyopaque) callconv(.c) c_int {
     const a: *AppContext = @ptrCast(@alignCast(data orelse return 0));
-    const now = std.time.milliTimestamp();
+    const now = sys.milliTimestamp();
     var i: usize = 0;
     while (i < shell_runs.items.len) {
         const sr = shell_runs.items[i];
@@ -3665,8 +3668,8 @@ fn finishNoAction(a: *AppContext, label: []const u8, reply: *ipc.Server.Pending)
 
 /// The pane role a target names, if any. "notes" is the Scratchpad too.
 fn roleNamed(target: []const u8) ?tree.Role {
-    inline for (std.meta.fields(tree.Role)) |f| {
-        if (std.ascii.eqlIgnoreCase(target, f.name)) return @enumFromInt(f.value);
+    for (std.enums.values(tree.Role)) |role| {
+        if (std.ascii.eqlIgnoreCase(target, @tagName(role))) return role;
     }
     if (std.ascii.eqlIgnoreCase(target, "notes")) return .scratchpad;
     return null;
@@ -3775,13 +3778,13 @@ fn updateActivityIndicator(a: *AppContext) void {
                 for (active_runs.items) |ar| if (!ar.done) break :blk ar.label;
                 break :blk "running";
             };
-            if (a.alloc.dupeZ(u8, name)) |z| {
+            if (a.alloc.dupeSentinel(u8, name, 0)) |z| {
                 defer a.alloc.free(z);
                 lbl.setText(z);
             } else |_| {}
         } else if (running_count > 1) {
             var nb: [32]u8 = undefined;
-            lbl.setText(std.fmt.bufPrintZ(&nb, "{d} running", .{running_count}) catch "running");
+            lbl.setText(std.fmt.bufPrintSentinel(&nb, "{d} running", .{running_count}, 0) catch "running");
         }
     }
     btn.as(gtk.Widget).setVisible(@intFromBool(any_running));
@@ -3818,7 +3821,7 @@ fn addActivityRun(act: *Activity, ar: *ActionRun) void {
 
     const lbl = gtk.Label.new(null);
     var nb: [256]u8 = undefined;
-    lbl.setMarkup(std.fmt.bufPrintZ(&nb, "<b>{s}</b>", .{ar.label}) catch "<b>action</b>");
+    lbl.setMarkup(std.fmt.bufPrintSentinel(&nb, "<b>{s}</b>", .{ar.label}, 0) catch "<b>action</b>");
     lbl.setXalign(0.0);
     lbl.as(gtk.Widget).setHalign(.start);
     act.runs_box.append(lbl.as(gtk.Widget));
@@ -3834,7 +3837,7 @@ fn addActivityRun(act: *Activity, ar: *ActionRun) void {
     view.setWrapMode(.word_char);
     const buffer = view.getBuffer();
     if (ar.output.items.len > 0) {
-        if (act.a.alloc.dupeZ(u8, ar.output.items)) |z| {
+        if (act.a.alloc.dupeSentinel(u8, ar.output.items, 0)) |z| {
             defer act.a.alloc.free(z);
             buffer.setText(z, @intCast(ar.output.items.len));
         } else |_| {}
@@ -3943,7 +3946,7 @@ fn buildActivityText(act: *Activity, alloc: std.mem.Allocator) ![]u8 {
 fn onActivityCopy(btn: *gtk.Button, act: *Activity) callconv(.c) void {
     const text = activityText(act, act.a.alloc) orelse return;
     defer act.a.alloc.free(text);
-    const z = act.a.alloc.dupeZ(u8, text) catch return;
+    const z = act.a.alloc.dupeSentinel(u8, text, 0) catch return;
     defer act.a.alloc.free(z);
     btn.as(gtk.Widget).getClipboard().setText(z);
 }
@@ -3979,7 +3982,7 @@ fn buildPanePicker(ca: std.mem.Allocator, act: *Activity) ?*gtk.DropDown {
         }
         const title = pr.role.title();
         cstrs[i] = if (occ == 0)
-            (ca.dupeZ(u8, title) catch return null).ptr
+            (ca.dupeSentinel(u8, title, 0) catch return null).ptr
         else
             (std.fmt.allocPrintSentinel(ca, "{s} {d}", .{ title, occ + 1 }, 0) catch return null).ptr;
     }
@@ -4252,14 +4255,14 @@ fn presentPullRequest(a: *AppContext, dir: []const u8, d: pull_request.Draft, st
     var include_new: ?*gtk.CheckButton = null;
     if (tracked > 0) {
         var hb: [64]u8 = undefined;
-        prHeading(vbox, std.fmt.bufPrintZ(&hb, "Commit {d} changed {s}", .{ tracked, if (tracked == 1) "file" else "files" }) catch "Commit the changes");
+        prHeading(vbox, std.fmt.bufPrintSentinel(&hb, "Commit {d} changed {s}", .{ tracked, if (tracked == 1) "file" else "files" }, 0) catch "Commit the changes");
         prFileList(a, vbox, st.status, false, tracked);
     }
     if (untracked > 0) {
         // New files stay out unless ticked: one that isn't ignored, like a
         // log or a secrets file, would be pushed with the rest.
         var hb: [64]u8 = undefined;
-        prHeading(vbox, std.fmt.bufPrintZ(&hb, "{d} new {s} git doesn't track yet", .{ untracked, if (untracked == 1) "file" else "files" }) catch "New files");
+        prHeading(vbox, std.fmt.bufPrintSentinel(&hb, "{d} new {s} git doesn't track yet", .{ untracked, if (untracked == 1) "file" else "files" }, 0) catch "New files");
         prFileList(a, vbox, st.status, true, untracked);
         const check = gtk.CheckButton.newWithMnemonic(if (untracked == 1) "Commit the _new file too" else "Commit the _new files too");
         check.setActive(@intFromBool(pull_request.includeNewByDefault(st.status, st.ahead)));
@@ -4272,7 +4275,7 @@ fn presentPullRequest(a: *AppContext, dir: []const u8, d: pull_request.Draft, st
     }
     prHeading(vbox, "Title");
     const entry = gobject.ext.newInstance(gtk.Entry, .{});
-    if (a.alloc.dupeZ(u8, d.title)) |z| {
+    if (a.alloc.dupeSentinel(u8, d.title, 0)) |z| {
         defer a.alloc.free(z);
         entry.getBuffer().setText(z, -1);
     } else |_| {}
@@ -4285,7 +4288,7 @@ fn presentPullRequest(a: *AppContext, dir: []const u8, d: pull_request.Draft, st
     var bb: [512]u8 = undefined;
     const into: []const u8 = if (st.base.name.len > 0) st.base.name else "the default branch";
     const what: []const u8 = if (changed > 0) "commit, push" else "push";
-    const intro = std.fmt.bufPrintZ(&bb, "From {s} into {s}. Edit the draft if you like, then press Alt+P to {s} the branch and open the pull request with gh. Esc cancels.", .{ st.status.branch, into, what }) catch "Press Alt+P to push the branch and open the pull request, or Esc to cancel.";
+    const intro = std.fmt.bufPrintSentinel(&bb, "From {s} into {s}. Edit the draft if you like, then press Alt+P to {s} the branch and open the pull request with gh. Esc cancels.", .{ st.status.branch, into, what }, 0) catch "Press Alt+P to push the branch and open the pull request, or Esc to cancel.";
     const dialog = adw.AlertDialog.new("Open a Pull Request", intro);
     dialog.setExtraChild(vbox.as(gtk.Widget));
     dialog.addResponse("cancel", "Cancel");
@@ -4328,8 +4331,8 @@ fn prFileList(a: *AppContext, box: *gtk.Box, st: pull_request.Status, new: bool,
         text.appendSlice(a.alloc, if (new) line[3..] else line) catch return;
         n += 1;
     }
-    if (count > pr_files_shown) text.writer(a.alloc).print("\n…and {d} more", .{count - pr_files_shown}) catch return;
-    const z = a.alloc.dupeZ(u8, text.items) catch return;
+    if (count > pr_files_shown) text.print(a.alloc, "\n…and {d} more", .{count - pr_files_shown}) catch return;
+    const z = a.alloc.dupeSentinel(u8, text.items, 0) catch return;
     defer a.alloc.free(z);
     const lbl = gtk.Label.new(z);
     lbl.setXalign(0.0);
@@ -4348,7 +4351,7 @@ fn prTextView(a: *AppContext, box: *gtk.Box, text: []const u8, height: c_int) *g
     view.setBottomMargin(6);
     view.setLeftMargin(8);
     view.setRightMargin(8);
-    if (a.alloc.dupeZ(u8, text)) |z| {
+    if (a.alloc.dupeSentinel(u8, text, 0)) |z| {
         defer a.alloc.free(z);
         view.getBuffer().setText(z, @intCast(text.len));
     } else |_| {}
@@ -4425,7 +4428,7 @@ fn linkPullRequest(heading: *gtk.Label, ar: *ActionRun) void {
         heading.setMarkup(word);
         return;
     };
-    const uz = ca.dupeZ(u8, u) catch return;
+    const uz = ca.dupeSentinel(u8, u, 0) catch return;
     defer ca.free(uz);
     const escaped = glib.markupEscapeText(uz, -1);
     defer glib.free(escaped);
@@ -4581,7 +4584,7 @@ fn paletteRow(palette: *Palette, name: []const u8, command: []const u8, savable:
     const text = gtk.Box.new(.vertical, 0);
     text.as(gtk.Widget).setHexpand(1);
     for ([_][]const u8{ name, command }, 0..) |part, i| {
-        const z = palette.a.alloc.dupeZ(u8, part) catch continue;
+        const z = palette.a.alloc.dupeSentinel(u8, part, 0) catch continue;
         defer palette.a.alloc.free(z);
         const label = gtk.Label.new(z);
         label.setXalign(0.0);
@@ -4692,7 +4695,7 @@ fn onPaletteSave(button: *gtk.Button, palette: *Palette) callconv(.c) void {
     };
     var buf: [512]u8 = undefined;
     if (saveSuggestion(a, script, &buf)) |why| {
-        const why_z = a.alloc.dupeZ(u8, why) catch return;
+        const why_z = a.alloc.dupeSentinel(u8, why, 0) catch return;
         defer a.alloc.free(why_z);
         const d = adw.AlertDialog.new("Couldn't Save the Action", why_z);
         d.addResponse("close", "Close");
@@ -4754,7 +4757,7 @@ fn presentSettings(a: *AppContext) void {
     // this, Enter emits `entry-activated` instead and the value never saves).
     agent_row.setShowApplyButton(1);
     var abuf: [256]u8 = undefined;
-    const agent_z = std.fmt.bufPrintZ(&abuf, "{s}", .{a.config.agent}) catch "claude";
+    const agent_z = std.fmt.bufPrintSentinel(&abuf, "{s}", .{a.config.agent}, 0) catch "claude";
     agent_row.as(gtk.Editable).setText(agent_z);
     _ = adw.EntryRow.signals.apply.connect(agent_row, *AppContext, onAgentApplied, a, .{});
     group.add(agent_row.as(gtk.Widget));
@@ -4785,7 +4788,7 @@ fn presentSettings(a: *AppContext) void {
     path_row.as(adw.PreferencesRow).setTitle("File");
     path_row.setShowApplyButton(1);
     var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const path_z = std.fmt.bufPrintZ(&pbuf, "{s}", .{a.config.scratchpad_override orelse ""}) catch "";
+    const path_z = std.fmt.bufPrintSentinel(&pbuf, "{s}", .{a.config.scratchpad_override orelse ""}, 0) catch "";
     path_row.as(gtk.Editable).setText(path_z);
     _ = adw.EntryRow.signals.apply.connect(path_row, *AppContext, onScratchpadPathApplied, a, .{});
     scratch_group.add(path_row.as(gtk.Widget));
@@ -4796,7 +4799,7 @@ fn presentSettings(a: *AppContext) void {
     font_row.as(adw.PreferencesRow).setTitle("Font family");
     font_row.setShowApplyButton(1);
     var fbuf: [128]u8 = undefined;
-    const font_z = std.fmt.bufPrintZ(&fbuf, "{s}", .{a.config.scratchpad_font_family orelse ""}) catch "";
+    const font_z = std.fmt.bufPrintSentinel(&fbuf, "{s}", .{a.config.scratchpad_font_family orelse ""}, 0) catch "";
     font_row.as(gtk.Editable).setText(font_z);
     _ = adw.EntryRow.signals.apply.connect(font_row, *AppContext, onScratchFontFamilyApplied, a, .{});
     scratch_group.add(font_row.as(gtk.Widget));
@@ -4806,7 +4809,7 @@ fn presentSettings(a: *AppContext) void {
     size_row.setShowApplyButton(1);
     var sbuf: [8]u8 = undefined;
     const size_z: [:0]const u8 = if (a.config.scratchpad_font_size) |sz|
-        (std.fmt.bufPrintZ(&sbuf, "{d}", .{sz}) catch "")
+        (std.fmt.bufPrintSentinel(&sbuf, "{d}", .{sz}, 0) catch "")
     else
         "";
     size_row.as(gtk.Editable).setText(size_z);
@@ -4916,7 +4919,7 @@ fn checkHooks(arena: std.mem.Allocator, project_path: []const u8) HookReport {
     for (project_files) |path| readHookFile(arena, &report, path, false);
 
     if (report.can_add and report.status.missingCount() > 0) {
-        std.fs.cwd().access(notify_script, .{}) catch {
+        std.Io.Dir.cwd().access(sys.io(), notify_script, .{}) catch {
             report.problem = std.fmt.allocPrint(arena, "Can't add hooks: {s} is missing", .{tildePath(arena, notify_script)}) catch null;
             report.can_add = false;
         };
@@ -4926,7 +4929,7 @@ fn checkHooks(arena: std.mem.Allocator, project_path: []const u8) HookReport {
 
 fn readHookFile(arena: std.mem.Allocator, report: *HookReport, path: []const u8, is_user: bool) void {
     const shown = tildePath(arena, path);
-    const bytes = std.fs.cwd().readFileAlloc(arena, path, claude_hooks.max_settings_bytes) catch |err| {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(sys.io(), path, arena, .limited(claude_hooks.max_settings_bytes)) catch |err| {
         if (err == error.FileNotFound) return;
         report.problem = std.fmt.allocPrint(arena, "Couldn't read {s} ({s})", .{ shown, @errorName(err) }) catch null;
         if (is_user) report.can_add = false;
@@ -4944,14 +4947,14 @@ fn readHookFile(arena: std.mem.Allocator, report: *HookReport, path: []const u8,
 /// counts as broken. Paths Roost can't resolve are given the benefit of the doubt.
 fn hookState(arena: std.mem.Allocator, script: ?[]const u8) HookState {
     const path = script orelse return .missing;
-    const home = std.posix.getenv("HOME") orelse "";
+    const home = sys.getenv("HOME") orelse "";
     const expanded = for ([_][]const u8{ "~/", "$HOME/", "${HOME}/" }) |prefix| {
         if (std.mem.startsWith(u8, path, prefix) and home.len > 0) {
             break std.fs.path.join(arena, &.{ home, path[prefix.len..] }) catch return .installed;
         }
     } else path;
     if (!std.fs.path.isAbsolute(expanded)) return .installed;
-    std.fs.cwd().access(expanded, .{}) catch return .script_not_found;
+    std.Io.Dir.cwd().access(sys.io(), expanded, .{}) catch return .script_not_found;
     return .installed;
 }
 
@@ -4978,7 +4981,7 @@ fn checkUnhookedTurn(a: *AppContext) void {
 
 /// `path` with the home directory shown as `~`, for display.
 fn tildePath(arena: std.mem.Allocator, path: []const u8) []const u8 {
-    const home = std.posix.getenv("HOME") orelse return path;
+    const home = sys.getenv("HOME") orelse return path;
     if (home.len == 0 or !std.mem.startsWith(u8, path, home) or
         (path.len > home.len and path[home.len] != '/')) return path;
     return std.mem.concat(arena, u8, &.{ "~", path[home.len..] }) catch path;
@@ -4998,7 +5001,7 @@ fn buildHooksGroup(a: *AppContext) *adw.PreferencesGroup {
     var buf: [64]u8 = undefined;
     for (claude_hooks.required, &w.rows, &w.states) |hook, *row, *label| {
         row.* = adw.ActionRow.new();
-        const title = std.fmt.bufPrintZ(&buf, "{s}", .{hook.event}) catch "";
+        const title = std.fmt.bufPrintSentinel(&buf, "{s}", .{hook.event}, 0) catch "";
         row.*.as(adw.PreferencesRow).setTitle(title);
         label.* = gtk.Label.new(null);
         row.*.addSuffix(label.*.as(gtk.Widget));
@@ -5030,8 +5033,8 @@ fn refreshHooksGroup(a: *AppContext) void {
                 1 => std.fmt.allocPrintSentinel(arena, "{s}. Ran once in this window.", .{hook.purpose}, 0),
                 else => std.fmt.allocPrintSentinel(arena, "{s}. Ran {d} times in this window.", .{ hook.purpose, runs }, 0),
             },
-            .not_running => arena.dupeZ(u8, "Installed, but hasn't run while the other hooks have. A Claude Code update may have changed it."),
-            .missing => arena.dupeZ(u8, hook.purpose),
+            .not_running => arena.dupeSentinel(u8, "Installed, but hasn't run while the other hooks have. A Claude Code update may have changed it.", 0),
+            .missing => arena.dupeSentinel(u8, hook.purpose, 0),
             .script_not_found => std.fmt.allocPrintSentinel(arena, "roost-notify not found: {s}", .{script.?}, 0),
         } catch continue;
         row.setSubtitle(subtitle);
@@ -5059,7 +5062,7 @@ fn refreshHooksGroup(a: *AppContext) void {
     }
 
     const description: [:0]const u8 = if (report.problem) |p|
-        arena.dupeZ(u8, p) catch ""
+        arena.dupeSentinel(u8, p, 0) catch ""
     else if (any_broken)
         std.fmt.allocPrintSentinel(arena, "A hook runs a roost-notify that doesn't exist, maybe from a moved clone. Fix its path in {s}.", .{tildePath(arena, report.user_path orelse "settings.json")}, 0) catch ""
     else
@@ -5219,7 +5222,7 @@ fn onToggleFollowMouse(action: *gio.SimpleAction, _: ?*glib.Variant, a: *AppCont
 /// buffer; overlong messages fall back to a short notice.
 fn errorAlert(window: *gtk.ApplicationWindow, heading: [*:0]const u8, body: []const u8) void {
     var buf: [1024]u8 = undefined;
-    const body_z: [:0]const u8 = std.fmt.bufPrintZ(&buf, "{s}", .{body}) catch "(error message too long)";
+    const body_z: [:0]const u8 = std.fmt.bufPrintSentinel(&buf, "{s}", .{body}, 0) catch "(error message too long)";
     const dialog = adw.AlertDialog.new(heading, body_z);
     dialog.addResponse("ok", "OK");
     dialog.setDefaultResponse("ok");
@@ -5256,29 +5259,24 @@ const ChooserState = struct {
 /// so the child resolves the project from that env, not recents.
 fn openProjectNewWindow(a: *AppContext, path: []const u8) void {
     const alloc = a.alloc;
-    const exe = std.fs.selfExePathAlloc(alloc) catch |err| {
+    const exe = std.process.executablePathAlloc(sys.io(), alloc) catch |err| {
         log.warn("cannot resolve own exe path err={}", .{err});
         return;
     };
     defer alloc.free(exe);
 
-    var env = std.process.getEnvMap(alloc) catch return;
+    var env = sys.envMap(alloc) catch return;
     defer env.deinit();
     env.put("ROOST_PROJECT", path) catch return;
-    env.remove("GIO_LAUNCHED_DESKTOP_FILE_PID");
+    _ = env.swapRemove("GIO_LAUNCHED_DESKTOP_FILE_PID");
 
     // sh backgrounds a setsid'd child and exits immediately, so the new window
     // reparents to init (fully detached) and we never block or leave a zombie.
-    var child = std.process.Child.init(&.{
+    _ = sys.spawnAndWait(&.{
         "/bin/sh", "-c",
         "setsid \"$1\" --gtk-single-instance=false </dev/null >/dev/null 2>&1 &",
         "sh",      exe,
-    }, alloc);
-    child.env_map = &env;
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Ignore;
-    _ = child.spawnAndWait() catch |err| {
+    }, null, &env) catch |err| {
         log.warn("could not spawn new roost window err={}", .{err});
         return;
     };
@@ -5310,7 +5308,7 @@ fn presentChooser(a: *AppContext) void {
         for (recents) |r| {
             if (cur.len > 0 and std.mem.eql(u8, r, cur)) continue;
             if (pathListContains(paths.items, r)) continue;
-            const dup = alloc.dupeZ(u8, r) catch return;
+            const dup = alloc.dupeSentinel(u8, r, 0) catch return;
             paths.append(alloc, dup) catch {
                 alloc.free(dup);
                 return;
@@ -5329,7 +5327,7 @@ fn presentChooser(a: *AppContext) void {
                 for (wts) |w| {
                     if (cur.len > 0 and std.mem.eql(u8, w, cur)) continue;
                     if (pathListContains(paths.items, w)) continue;
-                    const dup = alloc.dupeZ(u8, w) catch return;
+                    const dup = alloc.dupeSentinel(u8, w, 0) catch return;
                     paths.append(alloc, dup) catch {
                         alloc.free(dup);
                         return;
@@ -5384,13 +5382,13 @@ fn presentChooser(a: *AppContext) void {
     const closed = closedWindowCountExcept(alloc, cur);
     if (closed > 0) {
         var label_buf: [64]u8 = undefined;
-        const label = std.fmt.bufPrintZ(&label_buf, "Reopen {d} Closed Window{s}", .{ closed, if (closed == 1) "" else "s" }) catch "Reopen Closed Windows";
+        const label = std.fmt.bufPrintSentinel(&label_buf, "Reopen {d} Closed Window{s}", .{ closed, if (closed == 1) "" else "s" }, 0) catch "Reopen Closed Windows";
         dialog.addResponse("reopen", label);
     }
     dialog.addResponse("cancel", "Cancel");
     dialog.setCloseResponse("cancel");
 
-    cs.* = .{ .app_ctx = a, .paths = owned, .dialog = dialog, .list_box = list_box, .shown_ms = std.time.milliTimestamp() };
+    cs.* = .{ .app_ctx = a, .paths = owned, .dialog = dialog, .list_box = list_box, .shown_ms = sys.milliTimestamp() };
 
     _ = gtk.ListBox.signals.row_activated.connect(
         list_box,
@@ -5428,7 +5426,7 @@ fn onChooserRow(_: *gtk.ListBox, row: *gtk.ListBoxRow, st: *ChooserState) callco
     if (i >= st.paths.len) return;
     // Ignore the phantom activation that fires as the dialog opens under the
     // pointer; a deliberate activation always comes well after the open.
-    if (std.time.milliTimestamp() - st.shown_ms < 400) {
+    if (sys.milliTimestamp() - st.shown_ms < 400) {
         log.debug("ignoring early (phantom) chooser row activation idx={d}", .{i});
         return;
     }

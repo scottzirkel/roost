@@ -46,11 +46,11 @@ pub fn open(alloc: std.mem.Allocator, link: tree.Tree.EditorLink, o: control.Req
     const expr = nvim.openExpr(alloc, o.path, o.line, o.col) catch
         return reply.finish(.{ .@"error" = "That path can't be passed to Neovim." });
     defer alloc.free(expr);
-    const prog = alloc.dupeZ(u8, nvim.program(tree.editorCommand())) catch return reply.finish(oom);
+    const prog = alloc.dupeSentinel(u8, nvim.program(tree.editorCommand()), 0) catch return reply.finish(oom);
     defer alloc.free(prog);
-    const addr_z = alloc.dupeZ(u8, addr) catch return reply.finish(oom);
+    const addr_z = alloc.dupeSentinel(u8, addr, 0) catch return reply.finish(oom);
     defer alloc.free(addr_z);
-    const expr_z = alloc.dupeZ(u8, expr) catch return reply.finish(oom);
+    const expr_z = alloc.dupeSentinel(u8, expr, 0) catch return reply.finish(oom);
     defer alloc.free(expr_z);
 
     const argv = [_:null]?[*:0]const u8{ prog.ptr, "--server", addr_z.ptr, "--remote-expr", expr_z.ptr };
@@ -133,9 +133,9 @@ const CheckJob = struct {
 /// without blocking, and call `done` with the answer. For `roost reload`,
 /// which waits rather than throw edits away.
 pub fn checkUnsaved(alloc: std.mem.Allocator, addr: []const u8, ctx: *anyopaque, done: UnsavedFn) void {
-    const prog = alloc.dupeZ(u8, nvim.program(tree.editorCommand())) catch return done(ctx, null);
+    const prog = alloc.dupeSentinel(u8, nvim.program(tree.editorCommand()), 0) catch return done(ctx, null);
     defer alloc.free(prog);
-    const addr_z = alloc.dupeZ(u8, addr) catch return done(ctx, null);
+    const addr_z = alloc.dupeSentinel(u8, addr, 0) catch return done(ctx, null);
     defer alloc.free(addr_z);
     const argv = [_:null]?[*:0]const u8{ prog.ptr, "--server", addr_z.ptr, "--remote-expr", unsaved_expr };
     var gerr: ?*glib.Error = null;

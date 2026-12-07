@@ -18,7 +18,9 @@
 //! are in `core/services.zig`. One window per process, so module state.
 
 const std = @import("std");
-const posix = std.posix;
+const sys = @import("core/sys.zig");
+const process_env = @import("process_env.zig");
+const posix = @import("core/posix.zig");
 const linux = std.os.linux;
 
 const adw = @import("adw");
@@ -207,7 +209,7 @@ var handed_over: ?[]u8 = null;
 pub fn takeHandoff() void {
     const text = posix.getenv("ROOST_SERVICES") orelse return;
     handed_over = ca.dupe(u8, text) catch null;
-    _ = @import("../os/main.zig").unsetenv("ROOST_SERVICES");
+    process_env.unset("ROOST_SERVICES");
 }
 
 /// Whether `pid` is this process's child: only a child survives our reload,
@@ -216,7 +218,7 @@ fn isOurChild(pid: i32) bool {
     var path_buf: [64]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return false;
     var buf: [512]u8 = undefined;
-    const stat = std.fs.cwd().readFile(path, &buf) catch return false;
+    const stat = std.Io.Dir.cwd().readFile(sys.io(), path, &buf) catch return false;
     // "pid (comm) state ppid ...": comm may hold spaces and parens, so read
     // after the last ')'.
     const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return false;
@@ -300,10 +302,10 @@ fn takeOverLeftover(svc: *Service) bool {
     defer arena.deinit();
     const ar = arena.allocator();
     const path = core.pidPath(ar, svc.log_path) orelse return false;
-    const text = std.fs.cwd().readFileAlloc(ar, path, 64 * 1024) catch return false;
+    const text = std.Io.Dir.cwd().readFileAlloc(sys.io(), path, ar, .limited(64 * 1024)) catch return false;
     const pf = core.PidFile.parse(ar, text) orelse return false;
     if (pf.pid <= 0 or !alive(pf.pid) or startTime(pf.pid) != pf.start_time) {
-        std.fs.deleteFileAbsolute(path) catch {};
+        std.Io.Dir.deleteFileAbsolute(sys.io(), path) catch {};
         return false;
     }
     if (pf.owner != linux.getpid() and isRoostWindow(pf.owner)) {
@@ -339,7 +341,7 @@ fn isRoostWindow(pid: i32) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = posix.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
     const sock = std.fmt.bufPrint(&buf, "{s}/roost-{d}.sock", .{ dir, pid }) catch return false;
-    std.fs.accessAbsolute(sock, .{}) catch return false;
+    std.Io.Dir.accessAbsolute(sys.io(), sock, .{}) catch return false;
     return true;
 }
 
@@ -348,7 +350,7 @@ fn startTime(pid: i32) u64 {
     var path_buf: [64]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return 0;
     var buf: [1024]u8 = undefined;
-    const stat = std.fs.cwd().readFile(path, &buf) catch return 0;
+    const stat = std.Io.Dir.cwd().readFile(sys.io(), path, &buf) catch return 0;
     return core.statStartTime(stat) orelse 0;
 }
 
@@ -360,14 +362,14 @@ fn writePidFile(svc: *Service) void {
     const path = core.pidPath(ar, svc.log_path) orelse return;
     var text: std.Io.Writer.Allocating = .init(ar);
     (core.PidFile{ .pid = svc.pid, .start_time = startTime(svc.pid), .owner = linux.getpid(), .command = svc.command }).write(&text.writer) catch return;
-    std.fs.cwd().writeFile(.{ .sub_path = path, .data = text.written() }) catch |e| log.warn("couldn't write {s}: {}", .{ path, e });
+    std.Io.Dir.cwd().writeFile(sys.io(), .{ .sub_path = path, .data = text.written() }) catch |e| log.warn("couldn't write {s}: {}", .{ path, e });
 }
 
 fn removePidFile(svc: *Service) void {
     var arena: std.heap.ArenaAllocator = .init(ca);
     defer arena.deinit();
     const path = core.pidPath(arena.allocator(), svc.log_path) orelse return;
-    std.fs.deleteFileAbsolute(path) catch {};
+    std.Io.Dir.deleteFileAbsolute(sys.io(), path) catch {};
 }
 
 /// What a reload hands the new build: the running services, as JSON for
@@ -398,11 +400,11 @@ pub fn handoff(alloc: std.mem.Allocator) ?[:0]u8 {
 // --- Running -----------------------------------------------------------------
 
 fn nowMs() i64 {
-    return std.time.milliTimestamp();
+    return sys.milliTimestamp();
 }
 
 fn alive(pid: i32) bool {
-    posix.kill(pid, 0) catch |e| return e == error.PermissionDenied;
+    posix.kill(pid, @enumFromInt(0)) catch |e| return e == error.PermissionDenied;
     return true;
 }
 
@@ -439,13 +441,13 @@ pub fn shellEnvDone() void {
 }
 
 fn spawn(svc: *Service, fresh: bool) !void {
-    const path_z = try ca.dupeZ(u8, svc.log_path);
+    const path_z = try ca.dupeSentinel(u8, svc.log_path, 0);
     defer ca.free(path_z);
-    if (std.fs.path.dirname(svc.log_path)) |d| std.fs.cwd().makePath(d) catch {};
+    if (std.fs.path.dirname(svc.log_path)) |d| std.Io.Dir.cwd().createDirPath(sys.io(), d) catch {};
     if (fresh) {
         const old = try std.fmt.allocPrintSentinel(ca, "{s}.1", .{svc.log_path}, 0);
         defer ca.free(old);
-        std.fs.renameAbsolute(svc.log_path, old) catch {};
+        std.Io.Dir.renameAbsolute(svc.log_path, old, sys.io()) catch {};
     }
     const fd = try posix.openZ(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o644);
     defer posix.close(fd);
@@ -462,10 +464,10 @@ fn spawn(svc: *Service, fresh: bool) !void {
 
     // Everything the child needs is ready before the fork: after it, only
     // async-signal-safe calls.
-    const cmd_z = try ca.dupeZ(u8, svc.command);
+    const cmd_z = try ca.dupeSentinel(u8, svc.command, 0);
     defer ca.free(cmd_z);
     const cwd_src = svc.cwd orelse svc.project;
-    const cwd_z = try ca.dupeZ(u8, cwd_src);
+    const cwd_z = try ca.dupeSentinel(u8, cwd_src, 0);
     defer ca.free(cwd_z);
     const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z.ptr };
     // Your shell's environment when the window has it (`shell_env`).
@@ -478,9 +480,10 @@ fn spawn(svc: *Service, fresh: bool) !void {
         // ignored signal stays ignored through exec, where a shell can't
         // even trap it. And a clean mask.
         var dfl: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
-        var sig: u8 = 1;
-        while (sig < 32) : (sig += 1) {
-            if (sig == linux.SIG.KILL or sig == linux.SIG.STOP) continue;
+        var n: u8 = 1;
+        while (n < 32) : (n += 1) {
+            const sig: linux.SIG = @enumFromInt(n);
+            if (sig == .KILL or sig == .STOP) continue;
             _ = linux.sigaction(sig, &dfl, null);
         }
         const empty = linux.sigemptyset();
@@ -511,21 +514,21 @@ fn watch(pid: i32) void {
 const Ended = struct { pid: i32, status: u32, known: bool };
 
 fn waiter(pid: i32) void {
-    var status: u32 = 0;
+    var status: i32 = 0;
     const known = while (true) {
         const rc = linux.waitpid(pid, &status, 0);
-        switch (linux.E.init(rc)) {
+        switch (linux.errno(rc)) {
             .SUCCESS => break true,
             .INTR => continue,
             // Not ours to wait on: watch it until it's gone instead.
             else => {
-                while (alive(pid)) std.Thread.sleep(std.time.ns_per_s);
+                while (alive(pid)) sys.sleep(std.time.ns_per_s);
                 break false;
             },
         }
     };
     const msg = ca.create(Ended) catch return;
-    msg.* = .{ .pid = pid, .status = status, .known = known };
+    msg.* = .{ .pid = pid, .status = @bitCast(status), .known = known };
     _ = glib.idleAdd(onEnded, msg);
 }
 
@@ -652,7 +655,7 @@ fn waitAllGone(ms: u32) bool {
             if (svc.pid != 0 and alive(svc.pid)) break true;
         } else false;
         if (!any) return true;
-        std.Thread.sleep(50 * std.time.ns_per_ms);
+        sys.sleep(50 * std.time.ns_per_ms);
     }
     return false;
 }
@@ -660,7 +663,7 @@ fn waitAllGone(ms: u32) bool {
 fn notifyCrash(svc: *Service, end: []const u8) void {
     const app = gapp orelse return;
     var title_buf: [256]u8 = undefined;
-    const title = std.fmt.bufPrintZ(&title_buf, "{s} — {s} stopped", .{ std.fs.path.basename(svc.project), svc.label }) catch "A service stopped";
+    const title = std.fmt.bufPrintSentinel(&title_buf, "{s} — {s} stopped", .{ std.fs.path.basename(svc.project), svc.label }, 0) catch "A service stopped";
     var body_buf: [256]u8 = undefined;
     const body = std.fmt.bufPrint(&body_buf, "It ended ({s}). Roost is starting it again.", .{end}) catch "";
     ipc.notifyApp(app, "roost-service", .roost, title, body);
@@ -754,14 +757,14 @@ fn refresh() void {
     }
     var text_buf: [160]u8 = undefined;
     const text = if (svcs.len == 1)
-        std.fmt.bufPrintZ(&text_buf, "{s} {s}", .{ svcs[0].state.glyph(), svcs[0].label }) catch "Services"
+        std.fmt.bufPrintSentinel(&text_buf, "{s} {s}", .{ svcs[0].state.glyph(), svcs[0].label }, 0) catch "Services"
     else
-        std.fmt.bufPrintZ(&text_buf, "{s} {d}/{d} services", .{ worst.glyph(), running, svcs.len }) catch "Services";
+        std.fmt.bufPrintSentinel(&text_buf, "{s} {d}/{d} services", .{ worst.glyph(), running, svcs.len }, 0) catch "Services";
     if (header_label) |l| l.setText(text);
     var tip: std.Io.Writer.Allocating = .init(ca);
     defer tip.deinit();
     for (svcs, 0..) |s, i| tip.writer.print("{s}{s} — {s}", .{ if (i > 0) "\n" else "", s.label, s.state.words() }) catch {};
-    if (ca.dupeZ(u8, tip.written())) |z| {
+    if (ca.dupeSentinel(u8, tip.written(), 0)) |z| {
         defer ca.free(z);
         btn.as(gtk.Widget).setTooltipText(z);
     } else |_| {}
@@ -784,7 +787,7 @@ fn rank(state: State) u8 {
 
 fn serviceRow(svc: *Service) *gtk.Widget {
     const row = gtk.Box.new(.vertical, 4);
-    const title_z = ca.dupeZ(u8, svc.label) catch return row.as(gtk.Widget);
+    const title_z = ca.dupeSentinel(u8, svc.label, 0) catch return row.as(gtk.Widget);
     defer ca.free(title_z);
     const title = gtk.Label.new(title_z);
     title.setXalign(0);
@@ -793,12 +796,12 @@ fn serviceRow(svc: *Service) *gtk.Widget {
 
     var detail_buf: [256]u8 = undefined;
     const detail = switch (svc.state) {
-        .restarting => std.fmt.bufPrintZ(&detail_buf, "{s} ({s}); starting again in {d} s", .{ svc.state.words(), svc.lastEnd(), (svc.backoff_ms + 999) / 1000 }),
+        .restarting => std.fmt.bufPrintSentinel(&detail_buf, "{s} ({s}); starting again in {d} s", .{ svc.state.words(), svc.lastEnd(), (svc.backoff_ms + 999) / 1000 }, 0),
         .stopped => if (svc.last_end_len > 0)
-            std.fmt.bufPrintZ(&detail_buf, "{s} ({s})", .{ svc.state.words(), svc.lastEnd() })
+            std.fmt.bufPrintSentinel(&detail_buf, "{s} ({s})", .{ svc.state.words(), svc.lastEnd() }, 0)
         else
-            std.fmt.bufPrintZ(&detail_buf, "{s}", .{svc.state.words()}),
-        else => std.fmt.bufPrintZ(&detail_buf, "{s}", .{svc.state.words()}),
+            std.fmt.bufPrintSentinel(&detail_buf, "{s}", .{svc.state.words()}, 0),
+        else => std.fmt.bufPrintSentinel(&detail_buf, "{s}", .{svc.state.words()}, 0),
     } catch "";
     const state = gtk.Label.new(detail);
     state.setXalign(0);
@@ -808,7 +811,7 @@ fn serviceRow(svc: *Service) *gtk.Widget {
     if (svc.state == .needs_approval) {
         // Show exactly what would run, so the OK means something.
         var cmd_buf: [600]u8 = undefined;
-        const cmd = std.fmt.bufPrintZ(&cmd_buf, "This project's actions.json wants to run:\n{s}", .{svc.command}) catch "";
+        const cmd = std.fmt.bufPrintSentinel(&cmd_buf, "This project's actions.json wants to run:\n{s}", .{svc.command}, 0) catch "";
         const cmd_label = gtk.Label.new(cmd);
         cmd_label.setXalign(0);
         cmd_label.setWrap(1);
@@ -896,7 +899,7 @@ fn onOutput(_: *gtk.Button, svc: *Service) callconv(.c) void {
     popdown();
     const win = window orelse return;
     const ov = ca.create(OutputView) catch return;
-    const path = ca.dupeZ(u8, svc.log_path) catch {
+    const path = ca.dupeSentinel(u8, svc.log_path, 0) catch {
         ca.destroy(ov);
         return;
     };
@@ -913,7 +916,7 @@ fn onOutput(_: *gtk.Button, svc: *Service) callconv(.c) void {
     ov.timer = glib.timeoutAdd(1000, onOutputTick, ov);
 
     var title_buf: [160]u8 = undefined;
-    const title = std.fmt.bufPrintZ(&title_buf, "{s} — output", .{svc.label}) catch "Service output";
+    const title = std.fmt.bufPrintSentinel(&title_buf, "{s} — output", .{svc.label}, 0) catch "Service output";
     const dialog = adw.AlertDialog.new(title, null);
     dialog.setExtraChild(scroller.as(gtk.Widget));
     dialog.addResponse("close", "Close");
@@ -931,14 +934,14 @@ fn onOutputTick(data: ?*anyopaque) callconv(.c) c_int {
 
 /// Show the log's last 256 KB, when it has changed.
 fn reloadOutput(ov: *OutputView) void {
-    const size: u64 = if (std.fs.cwd().statFile(ov.path)) |st| st.size else |_| 0;
+    const size: u64 = if (std.Io.Dir.cwd().statFile(sys.io(), ov.path, .{})) |st| st.size else |_| 0;
     if (size == ov.size) return;
     ov.size = size;
     var arena: std.heap.ArenaAllocator = .init(ca);
     defer arena.deinit();
     const text = core.tailFile(arena.allocator(), ov.path, 256 * 1024);
     const clean = if (std.unicode.utf8ValidateSlice(text)) text else "(the log isn't valid UTF-8)";
-    const clean_z = arena.allocator().dupeZ(u8, clean) catch return;
+    const clean_z = arena.allocator().dupeSentinel(u8, clean, 0) catch return;
     const buffer = ov.view.getBuffer();
     buffer.setText(clean_z.ptr, @intCast(clean_z.len));
     var end: gtk.TextIter = undefined;

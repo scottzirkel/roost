@@ -25,6 +25,7 @@
 //! Plain std, so a Mac Roost can use it too.
 
 const std = @import("std");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 
 /// The longest title kept. GitHub allows 256 characters.
@@ -55,7 +56,7 @@ pub const Status = struct {
             st.readBranchLine(rest[3..nl]);
             rest = if (nl < rest.len) rest[nl + 1 ..] else "";
         }
-        st.files = std.mem.trimRight(u8, rest, "\n");
+        st.files = std.mem.trimEnd(u8, rest, "\n");
         return st;
     }
 
@@ -404,7 +405,7 @@ test "clean: a draft is trimmed, and a bad one says why" {
     try testing.expectError(error.NoTitle, clean(.{ .title = " \n" }));
     try testing.expectError(error.TitleLines, clean(.{ .title = "one\ntwo" }));
     try testing.expectError(error.NotText, clean(.{ .title = "x", .body = "a\x00b" }));
-    const long = [_]u8{'a'} ** (max_title + 1);
+    const long: [max_title + 1]u8 = @splat('a');
     try testing.expectError(error.TitleTooLong, clean(.{ .title = &long }));
     try testing.expect(std.mem.indexOf(u8, draftRefusal(error.NoTitle), "--title") != null);
 }
@@ -462,21 +463,19 @@ test "findUrl: the pull request's link, and nothing else" {
 }
 
 /// Run `argv` in `cwd` with `env`, returning its exit code and output.
-fn runIn(a: Allocator, argv: []const []const u8, cwd: []const u8, env: *const std.process.EnvMap) !struct { code: u8, out: []u8 } {
-    var child = std.process.Child.init(argv, a);
-    child.cwd = cwd;
-    child.env_map = env;
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    var err: std.ArrayListUnmanaged(u8) = .empty;
-    try child.spawn();
-    try child.collectOutput(a, &out, &err, 1024 * 1024);
-    const term = try child.wait();
-    try out.appendSlice(a, err.items);
-    return .{ .code = switch (term) {
-        .Exited => |c| c,
+fn runIn(a: Allocator, argv: []const []const u8, cwd: []const u8, env: *const std.process.Environ.Map) !struct { code: u8, out: []u8 } {
+    const r = try std.process.run(a, sys.io(), .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+        .environ_map = env,
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    defer a.free(r.stderr);
+    var out: std.ArrayListUnmanaged(u8) = .fromOwnedSlice(r.stdout);
+    try out.appendSlice(a, r.stderr);
+    return .{ .code = switch (r.term) {
+        .exited => |c| c,
         else => 255,
     }, .out = out.items };
 }
@@ -485,9 +484,9 @@ fn runIn(a: Allocator, argv: []const []const u8, cwd: []const u8, env: *const st
 /// changed tracked file and a new one, a bare `origin`, and a fake `gh` on
 /// PATH. With
 /// `open_pr`, gh says the branch already has an open pull request.
-fn scriptFixture(a: Allocator, root: []const u8, open_pr: bool) !std.process.EnvMap {
-    var env = std.process.EnvMap.init(a);
-    const path = std.posix.getenv("PATH") orelse "/usr/bin:/bin";
+fn scriptFixture(a: Allocator, root: []const u8, open_pr: bool) !std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(a);
+    const path = sys.getenv("PATH") orelse "/usr/bin:/bin";
     try env.put("PATH", try std.fmt.allocPrint(a, "{s}/bin:{s}", .{ root, path }));
     // Leave the user's git config (signing, hooks) out of it.
     try env.put("HOME", root);
@@ -497,10 +496,10 @@ fn scriptFixture(a: Allocator, root: []const u8, open_pr: bool) !std.process.Env
     inline for (.{ "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL" }) |k| try env.put(k, "test@example.com");
     try env.put("GH_LOG", try std.fs.path.join(a, &.{ root, "gh.log" }));
 
-    var dir = try std.fs.cwd().openDir(root, .{});
-    defer dir.close();
-    try dir.makePath("bin");
-    try dir.writeFile(.{ .sub_path = "bin/gh", .data = if (open_pr)
+    var dir = try std.Io.Dir.cwd().openDir(sys.io(), root, .{});
+    defer dir.close(sys.io());
+    try dir.createDirPath(sys.io(), "bin");
+    try dir.writeFile(sys.io(), .{ .sub_path = "bin/gh", .data = if (open_pr)
         \\#!/bin/sh
         \\case "$1 $2" in
         \\"pr view") echo "https://github.com/o/r/pull/5" ;;
@@ -516,9 +515,9 @@ fn scriptFixture(a: Allocator, root: []const u8, open_pr: bool) !std.process.Env
         \\esac
         \\
     });
-    const gh = try dir.openFile("bin/gh", .{});
-    defer gh.close();
-    try gh.chmod(0o755);
+    const gh = try dir.openFile(sys.io(), "bin/gh", .{});
+    defer gh.close(sys.io());
+    try gh.setPermissions(sys.io(), .fromMode(0o755));
 
     const steps = [_][]const []const u8{
         &.{ "git", "init", "--quiet", "--bare", "origin.git" },
@@ -538,15 +537,15 @@ fn scriptFixture(a: Allocator, root: []const u8, open_pr: bool) !std.process.Env
             return error.SetupFailed;
         }
     }
-    try dir.writeFile(.{ .sub_path = "work/new.txt", .data = "new\n" });
-    try dir.writeFile(.{ .sub_path = "work/tracked.txt", .data = "two\n" });
+    try dir.writeFile(sys.io(), .{ .sub_path = "work/new.txt", .data = "new\n" });
+    try dir.writeFile(sys.io(), .{ .sub_path = "work/tracked.txt", .data = "two\n" });
     return env;
 }
 
 fn gitAvailable(a: Allocator) bool {
-    var env = std.process.EnvMap.init(a);
+    var env = std.process.Environ.Map.init(a);
     defer env.deinit();
-    env.put("PATH", std.posix.getenv("PATH") orelse "/usr/bin:/bin") catch return false;
+    env.put("PATH", sys.getenv("PATH") orelse "/usr/bin:/bin") catch return false;
     const r = runIn(a, &.{ "git", "--version" }, ".", &env) catch return false;
     return r.code == 0;
 }
@@ -558,7 +557,7 @@ test "script: commits everything when asked, pushes the branch, and opens the pu
     if (!gitAvailable(a)) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(a, ".");
+    const root = try tmp.dir.realPathFileAlloc(sys.io(), ".", a);
     const env = try scriptFixture(a, root, false);
     const work = try std.fs.path.join(a, &.{ root, "work" });
 
@@ -575,7 +574,7 @@ test "script: commits everything when asked, pushes the branch, and opens the pu
     const files = try runIn(a, &.{ "git", "-C", "origin.git", "show", "--name-only", "--format=", "fix" }, root, &env);
     try testing.expectEqualStrings("new.txt\ntracked.txt\n", files.out);
     // gh got the title and body as given, without the shell reading them.
-    const gh_log = try std.fs.cwd().readFileAlloc(a, env.get("GH_LOG").?, 4096);
+    const gh_log = try std.Io.Dir.cwd().readFileAlloc(sys.io(), env.get("GH_LOG").?, a, .limited(4096));
     try testing.expectEqualStrings("args: pr create --title=-Fix \"login\" --body-file=-\n## Why\n\n- it `broke`; $HOME stays\n", gh_log);
 }
 
@@ -586,7 +585,7 @@ test "script: with nothing to commit and a pull request already open, it pushes 
     if (!gitAvailable(a)) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(a, ".");
+    const root = try tmp.dir.realPathFileAlloc(sys.io(), ".", a);
     const env = try scriptFixture(a, root, true);
     const work = try std.fs.path.join(a, &.{ root, "work" });
 
@@ -602,7 +601,7 @@ test "script: with nothing to commit and a pull request already open, it pushes 
     const pushed = try runIn(a, &.{ "git", "-C", "origin.git", "log", "--format=%s", "-1", "fix" }, root, &env);
     try testing.expectEqualStrings("First step\n", pushed.out);
     // gh was never asked to create one.
-    try testing.expectError(error.FileNotFound, std.fs.cwd().access(env.get("GH_LOG").?, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(sys.io(), env.get("GH_LOG").?, .{}));
 }
 
 test "script: without the new files, only tracked changes are committed, and it says what was left out" {
@@ -612,7 +611,7 @@ test "script: without the new files, only tracked changes are committed, and it 
     if (!gitAvailable(a)) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(a, ".");
+    const root = try tmp.dir.realPathFileAlloc(sys.io(), ".", a);
     const env = try scriptFixture(a, root, false);
     const work = try std.fs.path.join(a, &.{ root, "work" });
 
@@ -634,7 +633,7 @@ test "script: with only new files left out, nothing is committed and the push go
     if (!gitAvailable(a)) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(a, ".");
+    const root = try tmp.dir.realPathFileAlloc(sys.io(), ".", a);
     const env = try scriptFixture(a, root, false);
     const work = try std.fs.path.join(a, &.{ root, "work" });
     _ = try runIn(a, &.{ "git", "checkout", "--quiet", "tracked.txt" }, work, &env);
@@ -655,7 +654,7 @@ test "script: a failed push stops before gh" {
     if (!gitAvailable(a)) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(a, ".");
+    const root = try tmp.dir.realPathFileAlloc(sys.io(), ".", a);
     const env = try scriptFixture(a, root, false);
     const work = try std.fs.path.join(a, &.{ root, "work" });
 
@@ -663,5 +662,5 @@ test "script: a failed push stops before gh" {
     const r = try runIn(a, &[_][]const u8{ "/bin/sh", "-c", script } ++ args, work, &env);
     try testing.expect(r.code != 0);
     try testing.expectEqual(@as(?[]const u8, null), findUrl(r.out));
-    try testing.expectError(error.FileNotFound, std.fs.cwd().access(env.get("GH_LOG").?, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(sys.io(), env.get("GH_LOG").?, .{}));
 }

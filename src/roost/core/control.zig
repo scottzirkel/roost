@@ -348,7 +348,7 @@ pub const Request = union(enum) {
 /// The last `n` lines of `text`, leaving out blank lines at the end (a
 /// terminal's screen has empty rows below its prompt). Borrows from `text`.
 pub fn tailLines(text: []const u8, n: u32) []const u8 {
-    const body = std.mem.trimRight(u8, text, " \t\r\n");
+    const body = std.mem.trimEnd(u8, text, " \t\r\n");
     if (n == 0) return body[body.len..];
     var start = body.len;
     var seen: u32 = 0;
@@ -369,7 +369,7 @@ pub const Location = struct {
     col: u32 = 0,
 
     pub fn parse(arg: []const u8) Location {
-        var rest = std.mem.trimRight(u8, arg, ":");
+        var rest = std.mem.trimEnd(u8, arg, ":");
         var nums: [2]u32 = .{ 0, 0 };
         var count: usize = 0;
         while (count < 2) {
@@ -469,8 +469,7 @@ pub const State = enum {
     }
 
     pub fn fromName(s: []const u8) ?State {
-        inline for (std.meta.fields(State)) |f| {
-            const state: State = @enumFromInt(f.value);
+        for (std.enums.values(State)) |state| {
             if (std.mem.eql(u8, s, state.name())) return state;
         }
         return null;
@@ -858,8 +857,7 @@ test "status: a newer window's fields and states don't break parsing" {
 }
 
 test "state: every state has a name that reads back" {
-    inline for (std.meta.fields(State)) |f| {
-        const state: State = @enumFromInt(f.value);
+    for (std.enums.values(State)) |state| {
         try testing.expectEqual(state, State.fromName(state.name()).?);
     }
     try testing.expectEqual(@as(?State, null), State.fromName("needs_input"));

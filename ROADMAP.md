@@ -5,16 +5,8 @@ things work lives in [docs/architecture.md](docs/architecture.md).
 
 Last updated 2026-12-07.
 
-## Now: Ghostty 1.4 and program status
+## Now: program status
 
-- [ ] Upgrade Ghostty from 1.3.1 to 1.4 or newer. Ghostty 1.4 needs Zig 0.17
-      instead of 0.15.2, so Roost's own Zig code moves to the newer standard
-      library too. Recheck the "Command failed" workaround in
-      [architecture.md](docs/architecture.md), the Arch linker patch, and
-      the NVIDIA pane-close crash below. Diff Ghostty's `App.drainMailbox`
-      against Roost's copy, `tickApp` in `terminal_pane.zig`, which
-      `roost shell --wait` uses to hear exit codes. If the new GTK surface
-      reports finished commands to the app, use that and drop the copy.
 - [ ] Read the program status protocol (OSC 7501). A program reports idle,
       working, waiting, finished or failed with an escape code, so nothing
       has to read its screen. Ghostty 1.4's terminal stores it but doesn't
@@ -92,8 +84,10 @@ needs a Mac.
   It started after the 2026-10-13 graphics-driver update and still happens:
   six times from 2026-10-14 to 2026-11-16. Closing the window no longer
   triggers it, because quitting now exits before GTK frees anything. Closing
-  a single pane still can. We're waiting on a GTK or driver fix and not
-  reporting upstream for now. Details are in
+  a single pane still could on Ghostty 1.3.1. Ghostty 1.4 no longer draws
+  terminals with `GtkGLArea`, whose teardown is where it crashed, so this may
+  be gone. If closing panes on NVIDIA stays crash-free until 2027-01-07, drop
+  this entry. Details are in
   [development](docs/development.md#the-pane-close-crash).
 
 ## Not planned

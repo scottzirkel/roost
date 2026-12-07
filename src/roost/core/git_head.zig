@@ -10,6 +10,7 @@
 //! the real git directory (`gitdir: <path>`) in a worktree or submodule.
 
 const std = @import("std");
+const sys = @import("sys.zig");
 
 /// The branch checked out in the repository containing `dir`: its name, a
 /// short commit id when HEAD is detached, or null outside a repository. The
@@ -43,8 +44,8 @@ fn findGitDir(buf: *[std.fs.max_path_bytes]u8, dir: []const u8) ?[]const u8 {
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
     var d: ?[]const u8 = dir;
     while (d) |here| : (d = std.fs.path.dirname(here)) {
-        const dot_git = std.fmt.bufPrint(buf, "{s}/.git", .{std.mem.trimRight(u8, here, "/")}) catch return null;
-        const stat = std.fs.cwd().statFile(dot_git) catch continue;
+        const dot_git = std.fmt.bufPrint(buf, "{s}/.git", .{std.mem.trimEnd(u8, here, "/")}) catch return null;
+        const stat = std.Io.Dir.cwd().statFile(sys.io(), dot_git, .{}) catch continue;
         if (stat.kind == .directory) return dot_git;
 
         // A worktree's `.git` file: "gitdir: <path>", relative to `here`.
@@ -67,9 +68,9 @@ fn findGitDir(buf: *[std.fs.max_path_bytes]u8, dir: []const u8) ?[]const u8 {
 fn readFile(buf: []u8, dir: []const u8, name: []const u8) ?[]const u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir, name }) catch return null;
-    const file = std.fs.cwd().openFile(path, .{}) catch return null;
-    defer file.close();
-    const n = file.readAll(buf) catch return null;
+    const file = std.Io.Dir.cwd().openFile(sys.io(), path, .{}) catch return null;
+    defer file.close(sys.io());
+    const n = file.readPositionalAll(sys.io(), buf, 0) catch return null;
     return buf[0..n];
 }
 
@@ -101,15 +102,15 @@ test "branch: a clone, a subdirectory, a worktree, and no repo" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = try tmp.dir.realpath(".", &root_buf);
+    const root = try sys.realpath(tmp.dir, ".", &root_buf);
 
-    try tmp.dir.makePath("repo/.git/worktrees/wt");
-    try tmp.dir.makePath("repo/src/deep");
-    try tmp.dir.makePath("wt");
-    try tmp.dir.makePath("loose");
-    try tmp.dir.writeFile(.{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "repo/.git/worktrees/wt/HEAD", .data = "ref: refs/heads/fix\n" });
-    try tmp.dir.writeFile(.{ .sub_path = "wt/.git", .data = "gitdir: ../repo/.git/worktrees/wt\n" });
+    try tmp.dir.createDirPath(sys.io(), "repo/.git/worktrees/wt");
+    try tmp.dir.createDirPath(sys.io(), "repo/src/deep");
+    try tmp.dir.createDirPath(sys.io(), "wt");
+    try tmp.dir.createDirPath(sys.io(), "loose");
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "repo/.git/worktrees/wt/HEAD", .data = "ref: refs/heads/fix\n" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "wt/.git", .data = "gitdir: ../repo/.git/worktrees/wt\n" });
 
     var buf: [64]u8 = undefined;
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -125,12 +126,12 @@ test "branch: a clone, a subdirectory, a worktree, and no repo" {
     // An absolute gitdir works too.
     var link_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
     const link = try std.fmt.bufPrint(&link_buf, "gitdir: {s}/repo/.git/worktrees/wt", .{root});
-    try tmp.dir.writeFile(.{ .sub_path = "wt/.git", .data = link });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "wt/.git", .data = link });
     try testing.expectEqualStrings("fix", branch(&buf, at(&dir_buf, root, "wt")).?);
 
     // A broken `.git` file stops the walk rather than finding an outer repo.
-    try tmp.dir.makePath("repo/broken");
-    try tmp.dir.writeFile(.{ .sub_path = "repo/broken/.git", .data = "nonsense" });
+    try tmp.dir.createDirPath(sys.io(), "repo/broken");
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "repo/broken/.git", .data = "nonsense" });
     try testing.expectEqual(@as(?[]const u8, null), branch(&buf, at(&dir_buf, root, "repo/broken")));
 
     // Outside any repo, unless the machine's temp dir is itself in one.

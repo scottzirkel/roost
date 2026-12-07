@@ -23,6 +23,8 @@
 //! reuses Ghostty's `internal_os.xdg` helper for the config dir.
 
 const std = @import("std");
+const sys = @import("core/sys.zig");
+const process_env = @import("process_env.zig");
 const Allocator = std.mem.Allocator;
 
 const internal_os = @import("../os/main.zig");
@@ -52,7 +54,7 @@ pub const Project = struct {
         // 1. Try the ROOST_PROJECT env var as an explicit project dir.
         //    std.posix.getenv is fine here: resolve() runs once at startup,
         //    single-threaded, before any env mutation.
-        if (std.posix.getenv("ROOST_PROJECT")) |env_val| {
+        if (sys.getenv("ROOST_PROJECT")) |env_val| {
             if (env_val.len > 0) {
                 if (try canonicalDir(alloc, env_val)) |abs| {
                     log.info("project dir from ROOST_PROJECT: {s}", .{abs});
@@ -66,7 +68,7 @@ pub const Project = struct {
         }
 
         // 2. Fall back to the process current working directory.
-        const cwd = try std.process.getCwdAlloc(alloc);
+        const cwd = try std.process.currentPathAlloc(sys.io(), alloc);
         defer alloc.free(cwd);
         if (try canonicalDir(alloc, cwd)) |abs| {
             log.info("project dir from cwd: {s}", .{abs});
@@ -103,14 +105,14 @@ fn canonicalDir(alloc: Allocator, path: []const u8) !?[:0]const u8 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     // Any realpath failure (FileNotFound / NotDir / AccessDenied / ...) just
     // means "not a usable directory" here; the caller falls back.
-    const real = std.fs.cwd().realpath(path, &buf) catch return null;
+    const real = sys.realpath(std.Io.Dir.cwd(), path, &buf) catch return null;
 
     // realpath resolves symlinks but does not guarantee it is a directory;
     // confirm by trying to open it as one.
-    var dir = std.fs.openDirAbsolute(real, .{}) catch return null;
-    dir.close();
+    var dir = std.Io.Dir.openDirAbsolute(sys.io(), real, .{}) catch return null;
+    dir.close(sys.io());
 
-    return try alloc.dupeZ(u8, real);
+    return try alloc.dupeSentinel(u8, real, 0);
 }
 
 // --- Recent projects ------------------------------------------------------
@@ -120,7 +122,7 @@ fn canonicalDir(alloc: Allocator, path: []const u8) !?[:0]const u8 {
 fn recentsPath(alloc: Allocator) ![]u8 {
     // internal_os.xdg.config honors XDG_CONFIG_HOME and falls back to
     // ~/.config. `subdir` keeps it a single allocation.
-    const dir = try internal_os.xdg.config(alloc, .{ .subdir = "roost" });
+    const dir = try process_env.configDir(alloc);
     defer alloc.free(dir);
     return std.fs.path.join(alloc, &.{ dir, "recent-projects" });
 }
@@ -139,7 +141,7 @@ fn recentsPath(alloc: Allocator) ![]u8 {
 /// the (canonical) project path, hex-encoded, so it is always filename-safe.
 /// Caller frees the returned slice.
 fn layoutPathFor(alloc: Allocator, project_path: []const u8) ![]u8 {
-    const dir = try internal_os.xdg.config(alloc, .{ .subdir = "roost" });
+    const dir = try process_env.configDir(alloc);
     defer alloc.free(dir);
 
     var hex: [16]u8 = undefined;
@@ -157,7 +159,7 @@ fn layoutPathFor(alloc: Allocator, project_path: []const u8) ![]u8 {
 pub fn readLayout(alloc: Allocator, project_path: []const u8) ?[]u8 {
     const path = layoutPathFor(alloc, project_path) catch return null;
     defer alloc.free(path);
-    return std.fs.cwd().readFileAlloc(alloc, path, 256 * 1024) catch |err| {
+    return std.Io.Dir.cwd().readFileAlloc(sys.io(), path, alloc, .limited(256 * 1024)) catch |err| {
         if (err != error.FileNotFound) {
             log.warn("could not read layout file '{s}' err={}", .{ path, err });
         }
@@ -177,12 +179,12 @@ fn writeLayoutImpl(alloc: Allocator, project_path: []const u8, bytes: []const u8
     const path = try layoutPathFor(alloc, project_path);
     defer alloc.free(path);
     if (std.fs.path.dirname(path)) |dir| {
-        std.fs.cwd().makePath(dir) catch |err| switch (err) {
+        std.Io.Dir.cwd().createDirPath(sys.io(), dir) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
         };
     }
-    try std.fs.cwd().writeFile(.{ .sub_path = path, .data = bytes });
+    try std.Io.Dir.cwd().writeFile(sys.io(), .{ .sub_path = path, .data = bytes });
     log.info("saved layout ({d} bytes)", .{bytes.len});
 }
 
@@ -196,7 +198,7 @@ fn writeLayoutImpl(alloc: Allocator, project_path: []const u8, bytes: []const u8
 
 /// Path to the user default-layout file. Caller frees.
 fn defaultLayoutPath(alloc: Allocator) ![]u8 {
-    const dir = try internal_os.xdg.config(alloc, .{ .subdir = "roost" });
+    const dir = try process_env.configDir(alloc);
     defer alloc.free(dir);
     return std.fs.path.join(alloc, &.{ dir, "default-layout.json" });
 }
@@ -206,7 +208,7 @@ fn defaultLayoutPath(alloc: Allocator) ![]u8 {
 pub fn readDefaultLayout(alloc: Allocator) ?[]u8 {
     const path = defaultLayoutPath(alloc) catch return null;
     defer alloc.free(path);
-    return std.fs.cwd().readFileAlloc(alloc, path, 256 * 1024) catch |err| {
+    return std.Io.Dir.cwd().readFileAlloc(sys.io(), path, alloc, .limited(256 * 1024)) catch |err| {
         if (err != error.FileNotFound) {
             log.warn("could not read default layout '{s}' err={}", .{ path, err });
         }
@@ -218,7 +220,7 @@ pub fn readDefaultLayout(alloc: Allocator) ?[]u8 {
 pub fn hasDefaultLayout(alloc: Allocator) bool {
     const path = defaultLayoutPath(alloc) catch return false;
     defer alloc.free(path);
-    std.fs.cwd().access(path, .{}) catch return false;
+    std.Io.Dir.cwd().access(sys.io(), path, .{}) catch return false;
     return true;
 }
 
@@ -233,12 +235,12 @@ fn writeDefaultLayoutImpl(alloc: Allocator, bytes: []const u8) !void {
     const path = try defaultLayoutPath(alloc);
     defer alloc.free(path);
     if (std.fs.path.dirname(path)) |dir| {
-        std.fs.cwd().makePath(dir) catch |err| switch (err) {
+        std.Io.Dir.cwd().createDirPath(sys.io(), dir) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
         };
     }
-    try std.fs.cwd().writeFile(.{ .sub_path = path, .data = bytes });
+    try std.Io.Dir.cwd().writeFile(sys.io(), .{ .sub_path = path, .data = bytes });
     log.info("saved default layout ({d} bytes)", .{bytes.len});
 }
 
@@ -247,7 +249,7 @@ fn writeDefaultLayoutImpl(alloc: Allocator, bytes: []const u8) !void {
 pub fn clearDefaultLayout(alloc: Allocator) void {
     const path = defaultLayoutPath(alloc) catch return;
     defer alloc.free(path);
-    std.fs.cwd().deleteFile(path) catch |err| {
+    std.Io.Dir.cwd().deleteFile(sys.io(), path) catch |err| {
         if (err != error.FileNotFound) log.warn("could not clear default layout err={}", .{err});
     };
 }
@@ -258,7 +260,7 @@ pub fn readRecents(alloc: Allocator) ![][]const u8 {
     const path = try recentsPath(alloc);
     defer alloc.free(path);
 
-    const data = std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024) catch |err| switch (err) {
+    const data = std.Io.Dir.cwd().readFileAlloc(sys.io(), path, alloc, .limited(64 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return alloc.alloc([]const u8, 0),
         else => return err,
     };
@@ -302,7 +304,7 @@ fn recordRecentImpl(alloc: Allocator, project_path: []const u8) !void {
 
     // Ensure the parent dir (`<xdg-config>/roost`) exists.
     if (std.fs.path.dirname(path)) |dir| {
-        std.fs.cwd().makePath(dir) catch |err| switch (err) {
+        std.Io.Dir.cwd().createDirPath(sys.io(), dir) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
         };
@@ -329,6 +331,6 @@ fn recordRecentImpl(alloc: Allocator, project_path: []const u8) !void {
         written += 1;
     }
 
-    try std.fs.cwd().writeFile(.{ .sub_path = path, .data = buf.items });
+    try std.Io.Dir.cwd().writeFile(sys.io(), .{ .sub_path = path, .data = buf.items });
     log.info("recorded recent project: {s}", .{project_path});
 }

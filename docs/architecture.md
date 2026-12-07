@@ -11,12 +11,13 @@ Roost's code imports Ghostty internals directly, so it has to compile inside
 Ghostty's source tree. But it never edits Ghostty's files. The build is an
 overlay:
 
-- `vendor/ghostty` is a git submodule pinned to vanilla Ghostty `v1.3.1`.
+- `vendor/ghostty` is a git submodule pinned to vanilla Ghostty `v1.4.0`.
 - `build.sh` symlinks `src/roost/` and `src/main_roost.zig` into that tree.
 - `patches/build.zig.patch` adds one build step that registers the `roost`
-  executable. It's the only change to Ghostty's tree.
+  executable and installs Ghostty's resources (shell integration, terminfo,
+  themes) beside it. It's the only change to Ghostty's tree.
 
-**The gate:** `git -C vendor/ghostty diff --name-only v1.3.1` must list only
+**The gate:** `git -C vendor/ghostty diff --name-only v1.4.0` must list only
 `build.zig`. The question that set this rule was "will this stay maintainable
 when Ghostty updates?", not "can we make it work?". Edits scattered through
 upstream code are how a soft fork becomes unmaintainable, so we measure the
@@ -56,8 +57,8 @@ touching layout or app code.
   spawns its child with its own config's `env` entries. Each pane gets a
   private copy of the app config with `ROOST_PANE` added
   (`GhosttyTerminalPane.applyConfig`).
-- **Pane commands are `.direct`, never `.shell`.** Ghostty 1.3.1's termio
-  keeps a `.shell` command string by pointer into the surface's config,
+- **Pane commands are `.direct`, never `.shell`.** Ghostty's termio (still
+  in 1.4.0) keeps a `.shell` command string by pointer into the surface's config,
   which `initSurface` frees when setup ends, while the child spawns later on
   the IO thread (`execCommand` in `termio/Exec.zig`). When that memory is
   reused first, the pane runs garbage and shows "Command failed", for example
@@ -67,7 +68,8 @@ touching layout or app code.
   `/bin/sh -c <string>` itself. Recheck when bumping Ghostty.
 - **Hearing a command's exit code.** Ghostty reads the shell's
   end-of-command mark with its exit code (OSC 133;D), but passes the code
-  only to its own notification code, never to the app embedding it. The mark
+  only to its own notification code, never to the app embedding it (still
+  so in 1.4.0). The mark
   crosses from the IO thread to the main thread as a `stop_command` message
   in the app's mailbox, which only Roost's loop empties. So Roost empties it
   itself: `tickApp` in `terminal_pane.zig` does what `App.tick` does and
@@ -100,6 +102,7 @@ touching layout or app code.
 | `src/roost/project.zig` | Project resolution, recent projects, and layout files. |
 | `src/roost/git.zig` | Git helpers for worktrees, branch names, and a branch's state for a pull request. |
 | `src/roost/proc.zig` | Run a command and capture its output. |
+| `src/roost/process_env.zig` | Sets and clears Roost's own environment variables so new panes see them, and finds paths through that environment. |
 | `src/roost/actions.zig` | The wired-actions data model and JSON loading. |
 | `src/roost/md.zig` | The Markdown scanner behind scratchpad styling. |
 | `src/roost/ansi.zig` | Strips escape sequences from action output. |
@@ -123,6 +126,8 @@ touching layout or app code.
 | `src/roost/core/pull_request.zig` | The pull-request key: reading the branch, what can't become a pull request, the request to the agent, a draft from the commits, the commit-push-open script, and the link in its output. |
 | `src/roost/core/worktree.zig` | Where a new worktree goes (`<repo>.worktrees/<branch>`), and the branch name offered to a second agent. |
 | `src/roost/core/nvim.zig` | The Editor pane's command and its Neovim's listen address, and the expression that opens a file at a line. |
+| `src/roost/core/sys.zig` | The process's one `std.Io`, its arguments and environment, and small helpers on them: time, random numbers, running a command. |
+| `src/roost/core/posix.zig` | The POSIX calls Roost makes (sockets, pipes, fork, exec), kept under their old names since Zig 0.16 dropped most of `std.posix`. |
 | `src/roost/core/git_head.zig` | Reads the checked-out branch from `.git/HEAD`, without running git. |
 | `src/roost/core/claude_hooks.zig` | Checks and adds Claude Code hooks in `settings.json`, and tracks which ones run. |
 | `integrations/omarchy/` | The Omarchy bar widget: a QML plugin that reads `roost status --all --watch`. |

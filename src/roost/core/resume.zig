@@ -22,6 +22,7 @@
 //! Plain std, so a Mac Roost can use it too.
 
 const std = @import("std");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 const detect = @import("agent_detect.zig");
 const hook_msg = @import("hook_msg.zig");
@@ -135,7 +136,7 @@ pub const Start = struct {
 /// `exec` on the agent, so it's the pane's process whichever way it starts.
 pub fn command(buf: []u8, cmd: []const u8, start: Start) ?[:0]const u8 {
     const rule = ruleFor(cmd);
-    const plain = std.fmt.bufPrintZ(buf, "{s}", .{cmd}) catch null;
+    const plain = std.fmt.bufPrintSentinel(buf, "{s}", .{cmd}, 0) catch null;
     var args_buf: [128]u8 = undefined;
     const args: ?[]const u8 = if (start.session.len == 0 or rule == null)
         null
@@ -150,34 +151,22 @@ pub fn command(buf: []u8, cmd: []const u8, start: Start) ?[:0]const u8 {
     return switch (start.mode) {
         .fresh => plain,
         .resume_now => if (args) |a|
-            std.fmt.bufPrintZ(buf, "{s} {s} || {s}", .{ cmd, a, cmd }) catch null
+            std.fmt.bufPrintSentinel(buf, "{s} {s} || {s}", .{ cmd, a, cmd }, 0) catch null
         else
             plain,
-        .handoff => if (from) |f| std.fmt.bufPrintZ(buf, "{s}", .{f}) catch null else plain,
+        .handoff => if (from) |f| std.fmt.bufPrintSentinel(buf, "{s}", .{f}, 0) catch null else plain,
         .ask => if (args != null and from != null)
             // Enter resumes, "h" starts from the handoff, "n" starts fresh.
-            std.fmt.bufPrintZ(
-                buf,
-                "printf '\\nResume your last conversation in this pane?\\n  Enter: resume it\\n  h: start a new one from the handoff saved {s}\\n  n: start a new one\\n> '; read -r roost_answer; " ++
-                    "case \"$roost_answer\" in [nN]*) exec {s} ;; [hH]*) {s} ;; esac; {s} {s} || exec {s}",
-                .{ age, cmd, from.?, cmd, args.?, cmd },
-            ) catch null
+            std.fmt.bufPrintSentinel(buf, "printf '\\nResume your last conversation in this pane?\\n  Enter: resume it\\n  h: start a new one from the handoff saved {s}\\n  n: start a new one\\n> '; read -r roost_answer; " ++
+                    "case \"$roost_answer\" in [nN]*) exec {s} ;; [hH]*) {s} ;; esac; {s} {s} || exec {s}", .{ age, cmd, from.?, cmd, args.?, cmd }, 0) catch null
         else if (args) |a|
             // Enter resumes; "n" starts fresh.
-            std.fmt.bufPrintZ(
-                buf,
-                "printf '\\nResume your last conversation in this pane? [Y/n] '; read -r roost_answer; " ++
-                    "case \"$roost_answer\" in [nN]*) exec {s} ;; esac; {s} {s} || exec {s}",
-                .{ cmd, cmd, a, cmd },
-            ) catch null
+            std.fmt.bufPrintSentinel(buf, "printf '\\nResume your last conversation in this pane? [Y/n] '; read -r roost_answer; " ++
+                    "case \"$roost_answer\" in [nN]*) exec {s} ;; esac; {s} {s} || exec {s}", .{ cmd, cmd, a, cmd }, 0) catch null
         else if (from) |f|
             // Enter starts from the handoff; "n" starts fresh.
-            std.fmt.bufPrintZ(
-                buf,
-                "printf '\\nStart a new conversation from the handoff saved {s}? [Y/n] '; read -r roost_answer; " ++
-                    "case \"$roost_answer\" in [nN]*) exec {s} ;; esac; {s}",
-                .{ age, cmd, f },
-            ) catch null
+            std.fmt.bufPrintSentinel(buf, "printf '\\nStart a new conversation from the handoff saved {s}? [Y/n] '; read -r roost_answer; " ++
+                    "case \"$roost_answer\" in [nN]*) exec {s} ;; esac; {s}", .{ age, cmd, f }, 0) catch null
         else
             plain,
     };
@@ -278,7 +267,7 @@ pub const Closed = struct {
 /// The saved list at `path`, or an empty one when there's none or it can't
 /// be read. Allocations live in `arena`.
 pub fn loadClosed(arena: Allocator, path: []const u8) Closed {
-    const text = std.fs.cwd().readFileAlloc(arena, path, 1024 * 1024) catch return .{};
+    const text = std.Io.Dir.cwd().readFileAlloc(sys.io(), path, arena, .limited(1024 * 1024)) catch return .{};
     return Closed.parse(arena, text) catch .{};
 }
 
@@ -361,7 +350,8 @@ test "Queue: one session per Agent pane, then nothing" {
     q.set("s-2");
     q.clear();
     try testing.expectEqual(@as(?[]const u8, null), q.next());
-    q.set("x" ** 2000);
+    const long: [2000]u8 = @splat('x');
+    q.set(&long);
     try testing.expectEqual(@as(?[]const u8, null), q.next());
 }
 
@@ -370,15 +360,15 @@ test "command: the question runs in a real shell" {
     // args, first on PATH.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "claude", .data = "#!/bin/sh\necho claude \"$@\"\n" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "claude", .data = "#!/bin/sh\necho claude \"$@\"\n" });
     {
-        const f = try tmp.dir.openFile("claude", .{});
-        defer f.close();
-        try f.chmod(0o755);
+        const f = try tmp.dir.openFile(sys.io(), "claude", .{});
+        defer f.close(sys.io());
+        try f.setPermissions(sys.io(), .fromMode(0o755));
     }
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
-    var env = std.process.EnvMap.init(testing.allocator);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
+    var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     const path = try std.fmt.allocPrint(testing.allocator, "{s}:/usr/bin:/bin", .{dir});
     defer testing.allocator.free(path);
@@ -387,19 +377,31 @@ test "command: the question runs in a real shell" {
     var buf: [512]u8 = undefined;
     const cmd = command(&buf, "claude", .{ .session = "abc-123", .mode = .ask }).?;
     inline for (.{ .{ "n\n", "claude\n" }, .{ "\n", "claude --resume abc-123\n" } }) |c| {
-        var child = std.process.Child.init(&.{ "/bin/sh", "-c", cmd }, testing.allocator);
-        child.env_map = &env;
-        child.stdin_behavior = .Pipe;
-        child.stdout_behavior = .Pipe;
-        try child.spawn();
-        try child.stdin.?.writeAll(c[0]);
-        child.stdin.?.close();
-        child.stdin = null;
-        const out = try child.stdout.?.readToEndAlloc(testing.allocator, 4096);
+        const out = try shOutput(&env, cmd, c[0], 4096);
         defer testing.allocator.free(out);
-        _ = try child.wait();
         try testing.expect(std.mem.endsWith(u8, out, c[1]));
     }
+}
+
+/// What `sh -c cmd` prints given `input`, run with `env`. Owned by the
+/// testing allocator.
+fn shOutput(env: *const std.process.Environ.Map, cmd: []const u8, input: []const u8, max: usize) ![]u8 {
+    const io = sys.io();
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", cmd },
+        .environ_map = env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+    });
+    defer child.kill(io);
+    try child.stdin.?.writeStreamingAll(io, input);
+    child.stdin.?.close(io);
+    child.stdin = null;
+    var buf: [1024]u8 = undefined;
+    var reader = child.stdout.?.readerStreaming(io, &buf);
+    const out = try reader.interface.allocRemaining(testing.allocator, .limited(max));
+    _ = try child.wait(io);
+    return out;
 }
 
 test "command: a handoff adds a choice, or is the only one" {
@@ -430,16 +432,16 @@ test "command: the handoff choice runs in a real shell" {
     // A fake `claude` that prints its args, first on PATH, and a handoff.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "claude", .data = "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done; echo\n" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "claude", .data = "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done; echo\n" });
     {
-        const f = try tmp.dir.openFile("claude", .{});
-        defer f.close();
-        try f.chmod(0o755);
+        const f = try tmp.dir.openFile(sys.io(), "claude", .{});
+        defer f.close(sys.io());
+        try f.setPermissions(sys.io(), .fromMode(0o755));
     }
-    try tmp.dir.writeFile(.{ .sub_path = "it's handoff.md", .data = "## Next\n- ship \"it\" $HOME `x`\n" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "it's handoff.md", .data = "## Next\n- ship \"it\" $HOME `x`\n" });
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_buf);
-    var env = std.process.EnvMap.init(testing.allocator);
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
+    var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     const path = try std.fmt.allocPrint(testing.allocator, "{s}:/usr/bin:/bin", .{dir});
     defer testing.allocator.free(path);
@@ -455,17 +457,8 @@ test "command: the handoff choice runs in a real shell" {
     const from = try std.fmt.allocPrint(testing.allocator, "[{s}\n\n## Next\n- ship \"it\" $HOME `x`]\n", .{intro});
     defer testing.allocator.free(from);
     inline for (.{ .{ "h\n", from }, .{ "\n", "[--resume][abc-123]\n" }, .{ "n\n", "\n" } }) |c| {
-        var child = std.process.Child.init(&.{ "/bin/sh", "-c", cmd }, testing.allocator);
-        child.env_map = &env;
-        child.stdin_behavior = .Pipe;
-        child.stdout_behavior = .Pipe;
-        try child.spawn();
-        try child.stdin.?.writeAll(c[0]);
-        child.stdin.?.close();
-        child.stdin = null;
-        const out = try child.stdout.?.readToEndAlloc(testing.allocator, 8192);
+        const out = try shOutput(&env, cmd, c[0], 8192);
         defer testing.allocator.free(out);
-        _ = try child.wait();
         try testing.expect(std.mem.endsWith(u8, out, c[1]));
     }
 }
@@ -495,10 +488,10 @@ test "loadClosed: the file's windows, or none" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.writeFile(.{ .sub_path = "c.json", .data = "{\"windows\":[{\"project\":\"/p\"}]}" });
-    try tmp.dir.writeFile(.{ .sub_path = "bad.json", .data = "nope" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "c.json", .data = "{\"windows\":[{\"project\":\"/p\"}]}" });
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "bad.json", .data = "nope" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &buf);
+    const dir = try sys.realpath(tmp.dir, ".", &buf);
     try testing.expectEqual(@as(usize, 1), loadClosed(a, try std.fs.path.join(a, &.{ dir, "c.json" })).windows.len);
     try testing.expectEqual(@as(usize, 0), loadClosed(a, try std.fs.path.join(a, &.{ dir, "bad.json" })).windows.len);
     try testing.expectEqual(@as(usize, 0), loadClosed(a, try std.fs.path.join(a, &.{ dir, "none.json" })).windows.len);

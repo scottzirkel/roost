@@ -192,8 +192,8 @@ test "parse: session id, and ones unsafe for a shell" {
     try testing.expectEqual(@as(?Message, null), parse("session= done"));
     try testing.expectEqual(@as(?Message, null), parse("session=a;rm done"));
     try testing.expectEqual(@as(?Message, null), parse("session=$(x) done"));
-    try testing.expectEqual(@as(?Message, null), parse("session=" ++ "a" ** 65 ++ " done"));
-    try testing.expect(parse("session=" ++ "a" ** 64 ++ " done") != null);
+    try testing.expectEqual(@as(?Message, null), parse("session=" ++ @as([65]u8, @splat('a')) ++ " done"));
+    try testing.expect(parse("session=" ++ @as([64]u8, @splat('a')) ++ " done") != null);
 
     // SessionStart's line: just the session, no badge change.
     const start = parse("pane=1 hook=SessionStart session=abc-123 session").?;

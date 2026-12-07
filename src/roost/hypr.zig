@@ -15,13 +15,14 @@
 //! so it's unit-tested like `cli.zig`.
 
 const std = @import("std");
+const sys = @import("core/sys.zig");
 const Allocator = std.mem.Allocator;
 
 /// The window class every Roost window has.
 const class = "dev.scottzirkel.Roost";
 
 pub fn available() bool {
-    const sig = std.posix.getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse return false;
+    const sig = sys.getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse return false;
     return sig.len > 0;
 }
 
@@ -160,8 +161,8 @@ fn ok(reply: ?[]const u8) bool {
 
 /// Run `argv` and return its stdout, or null when it fails.
 fn run(arena: Allocator, argv: []const []const u8) ?[]const u8 {
-    const result = std.process.Child.run(.{ .allocator = arena, .argv = argv, .max_output_bytes = 4 * 1024 * 1024 }) catch return null;
-    if (result.term != .Exited or result.term.Exited != 0) return null;
+    const result = std.process.run(arena, sys.io(), .{ .argv = argv, .stdout_limit = .limited(4 * 1024 * 1024) }) catch return null;
+    if (!result.term.success()) return null;
     return result.stdout;
 }
 

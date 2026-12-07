@@ -139,7 +139,7 @@ pub fn worktreeList(alloc: Allocator, repo_root: []const u8) ?[][:0]u8 {
         if (!std.mem.startsWith(u8, line, prefix)) continue;
         const path = std.mem.trim(u8, line[prefix.len..], " \t\r");
         if (path.len == 0) continue;
-        const dup = alloc.dupeZ(u8, path) catch return null;
+        const dup = alloc.dupeSentinel(u8, path, 0) catch return null;
         list.append(alloc, dup) catch {
             alloc.free(dup);
             return null;

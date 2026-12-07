@@ -11,7 +11,6 @@
 | [`check-core.sh`](#check-coresh--the-core-purity-check) | Fails the build if `src/roost/core/` imports a UI toolkit. |
 | [`test.sh`](#testsh--the-checks-ci-runs) | Runs the core check and every unit test; CI runs the same script. |
 | `test-session-bus.conf` | A private D-Bus config for isolated test instances that can't start real services. See [Isolated test instances](../docs/development.md#isolated-test-instances). |
-| [`patch-zig-linker.sh`](#patch-zig-linkersh--arch-linker-workaround) | Works around an Arch + Zig 0.15.2 linker bug. |
 
 Paths below use `/path/to/roost` for your clone.
 
@@ -205,9 +204,3 @@ Runs `check-core.sh`, then `zig test` on every file in `src/roost/core/` and on
 the other std-only files. It needs only Zig, not GTK or the Ghostty checkout.
 The GitHub Action in `.github/workflows/ci.yml` runs this same script on every
 push.
-
-## `patch-zig-linker.sh` — Arch linker workaround
-
-Patches your local Zig 0.15.2 to link with LLVM and LLD, working around Zig
-issue #31272 on Arch. Safe to re-run; re-run it after reinstalling Zig. See
-[Toolchain](../docs/development.md#toolchain).
