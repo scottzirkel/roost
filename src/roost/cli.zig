@@ -10,6 +10,8 @@
 //!     roost scratch replace [text] swap all of it for new text
 //!     roost scratch clear          empty it
 //!     roost handoff save           keep a handoff (stdin) to start fresh from
+//!     roost pr                     ask the agent to draft a pull request, to confirm
+//!     roost pr draft --title ...   show the user a drafted pull request (body: stdin)
 //!     roost output <pane|action>   the end of a pane's screen or an action's output
 //!     roost run                    list this window's wired actions
 //!     roost run <action> [--wait]  run one, and with --wait report how it went
@@ -34,6 +36,7 @@ const control = @import("core/control.zig");
 const agent_msg = @import("core/agent_msg.zig");
 const resume_core = @import("core/resume.zig");
 const handoff = @import("core/handoff.zig");
+const pull_request = @import("core/pull_request.zig");
 const hypr = @import("hypr.zig");
 
 const scratch_usage =
@@ -68,6 +71,27 @@ const handoff_usage =
     \\or press h when the project next opens and asks to resume. The
     \\agent's first message is the handoff, after a line saying when it was
     \\saved and to check it against the code. Needs Claude Code.
+    \\
+;
+
+const pr_usage =
+    \\usage: roost pr
+    \\       roost pr draft --title "<title>" [--commit "<message>"] [--body "<body>"]
+    \\
+    \\Opens a pull request for the branch of the folder this pane runs in (the
+    \\project's, or its worktree's), like Ctrl+Shift+O in the window.
+    \\
+    \\  (none)    ask the agent running in this folder to draft the pull
+    \\            request. With no agent there, the window shows a draft made
+    \\            from the branch's commits.
+    \\  draft     show the user a pull request drafted here. The body is
+    \\            --body, or stdin. --commit is the message for committing what
+    \\            isn't committed yet; without it, the title is used.
+    \\
+    \\Nothing is committed or pushed until the user confirms the draft in the
+    \\window. Then Roost commits everything (git add --all), pushes the branch
+    \\and opens the pull request with gh. Its output shows like a wired
+    \\action's, with the pull request's link.
     \\
 ;
 
@@ -227,7 +251,7 @@ pub fn command() ?u8 {
 /// Keep in sync with the list in `scripts/roost-launch`, which passes these
 /// straight through instead of opening a window.
 fn isCommand(word: []const u8) bool {
-    const words = [_][]const u8{ "status", "scratch", "handoff", "output", "run", "open", "shell", "send", "close", "reopen", "reload" };
+    const words = [_][]const u8{ "status", "scratch", "handoff", "pr", "output", "run", "open", "shell", "send", "close", "reopen", "reload" };
     for (words) |w| if (std.mem.eql(u8, word, w)) return true;
     return false;
 }
@@ -256,6 +280,12 @@ pub fn run(args: []const [:0]const u8) u8 {
         var in = stdin.reader(&in_buf);
         const piped = if (stdin.isTty()) null else &in.interface;
         break :code handoffCmd(a, rest, paneSocket(), paneId(), piped, &out.interface, &err.interface);
+    } else if (std.mem.eql(u8, cmd, "pr")) code: {
+        const stdin = std.fs.File.stdin();
+        var in_buf: [4096]u8 = undefined;
+        var in = stdin.reader(&in_buf);
+        const piped = if (stdin.isTty()) null else &in.interface;
+        break :code prCmd(a, rest, paneSocket(), paneId(), piped, &out.interface, &err.interface);
     } else if (std.mem.eql(u8, cmd, "output"))
         output(a, rest, paneSocket(), &out.interface, &err.interface)
     else if (std.mem.eql(u8, cmd, "run"))
@@ -430,6 +460,87 @@ fn handoffCmd(
     };
     const r = askWindow(a, "handoff save", sock, .{ .handoff_save = .{ .text = text, .pane = pane } }, scratch_timeout_ms, err) orelse return 1;
     writeLine(out, r.text orelse "Saved the handoff.") catch return 1;
+    return 0;
+}
+
+/// `roost pr` and `roost pr draft` against the window at `sock`
+/// (ROOST_SOCK), for the folder of pane `pane` (ROOST_PANE). `stdin` is
+/// null when it's a terminal, so `draft` doesn't sit waiting for a body.
+fn prCmd(
+    a: std.mem.Allocator,
+    args: []const [:0]const u8,
+    sock: ?[]const u8,
+    pane: u32,
+    stdin: ?*std.Io.Reader,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+) u8 {
+    if (args.len == 0) {
+        const r = askWindow(a, "pr", sock, .{ .pr = pane }, scratch_timeout_ms, err) orelse return 1;
+        writeLine(out, r.text orelse "Started the pull request.") catch return 1;
+        return 0;
+    }
+    if (isHelp(args[0])) {
+        out.writeAll(pr_usage) catch {};
+        return 0;
+    }
+    if (!std.mem.eql(u8, args[0], "draft")) {
+        err.print("roost pr: unknown command '{s}'\n\n", .{args[0]}) catch {};
+        err.writeAll(pr_usage) catch {};
+        return 2;
+    }
+    var title: ?[]const u8 = null;
+    var commit: []const u8 = "";
+    var body: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (isHelp(arg)) {
+            out.writeAll(pr_usage) catch {};
+            return 0;
+        }
+        const Flag = enum { title, commit, body };
+        const flag: ?Flag, const inline_value: ?[]const u8 = inline for (.{ "title", "commit", "body" }) |f| {
+            if (std.mem.eql(u8, arg, "--" ++ f)) break .{ @field(Flag, f), null };
+            if (std.mem.startsWith(u8, arg, "--" ++ f ++ "=")) break .{ @field(Flag, f), arg[f.len + 3 ..] };
+        } else .{ null, null };
+        const which = flag orelse {
+            err.print("roost pr draft: unknown argument '{s}'\n\n", .{arg}) catch {};
+            err.writeAll(pr_usage) catch {};
+            return 2;
+        };
+        const value = inline_value orelse v: {
+            i += 1;
+            if (i >= args.len) {
+                err.print("roost pr draft: --{s} needs a value.\n", .{@tagName(which)}) catch {};
+                return 2;
+            }
+            break :v args[i];
+        };
+        switch (which) {
+            .title => title = value,
+            .commit => commit = value,
+            .body => body = value,
+        }
+    }
+    const body_text = body orelse if (stdin) |in|
+        // Read a little past the limit, so a long one says so instead of
+        // being cut short.
+        in.allocRemaining(a, .limited(pull_request.max_body * 2)) catch |e| {
+            if (e == error.StreamTooLong)
+                err.writeAll("roost pr draft: " ++ comptime pull_request.draftRefusal(error.BodyTooLong) ++ "\n") catch {}
+            else
+                err.writeAll("roost pr draft: couldn't read stdin.\n") catch {};
+            return 1;
+        }
+    else
+        "";
+    const d = pull_request.clean(.{ .title = title orelse "", .body = body_text, .commit = commit }) catch |e| {
+        err.print("roost pr draft: {s}\n", .{pull_request.draftRefusal(e)}) catch {};
+        return if (e == error.NoTitle) 2 else 1;
+    };
+    const r = askWindow(a, "pr draft", sock, .{ .pr_draft = .{ .title = d.title, .body = d.body, .commit = d.commit, .pane = pane } }, scratch_timeout_ms, err) orelse return 1;
+    writeLine(out, r.text orelse "Showed the draft to the user.") catch return 1;
     return 0;
 }
 
@@ -1550,6 +1661,7 @@ test "options: flags, help, and mistakes" {
     try testing.expect(isCommand("status"));
     try testing.expect(isCommand("scratch"));
     try testing.expect(isCommand("handoff"));
+    try testing.expect(isCommand("pr"));
     try testing.expect(isCommand("output"));
     try testing.expect(isCommand("run"));
     try testing.expect(isCommand("open"));
@@ -1730,6 +1842,82 @@ test "handoff: save sends stdin with the pane, and prints the window's answer" {
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectEqualStrings("Saved the handoff to /s/h.md.\n", out.buffered());
     try testing.expectEqualStrings("", err.buffered());
+}
+
+/// Run `roost pr` like `handoffAgainst`.
+fn prAgainst(
+    args: []const [:0]const u8,
+    stdin: ?*std.Io.Reader,
+    want: []const u8,
+    reply: []const u8,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+) !u8 {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmp.dir.realpath(".", &dir_buf);
+    if (dir.len + "/roost-1.sock".len >= 108) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ dir, "roost-1.sock" });
+    const fd = try listen(path);
+    defer posix.close(fd);
+    const t = try std.Thread.spawn(.{}, fakeWindow, .{ fd, want, reply });
+    defer t.join();
+    return prCmd(a, args, path, 7, stdin, out, err);
+}
+
+test "pr: starts the pull request for this pane, and prints the window's answer" {
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [256]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    const code = try prAgainst(&.{}, null, "pr {\"pane\":7}\n", "{\"ok\":true,\"text\":\"Asked the agent to draft it.\"}\n", &out, &err);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqualStrings("Asked the agent to draft it.\n", out.buffered());
+}
+
+test "pr draft: flags and the body on stdin go to the window, trimmed" {
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [256]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var in: std.Io.Reader = .fixed("\n## Why\n\nIt broke.\n");
+    const code = try prAgainst(&.{ "draft", "--title", " Fix login ", "--commit=Fix login\n\nDetails" }, &in, "pr-draft {\"title\":\"Fix login\",\"body\":\"## Why\\n\\nIt broke.\",\"commit\":\"Fix login\\n\\nDetails\",\"pane\":7}\n", "{\"ok\":true,\"text\":\"Showing it.\"}\n", &out, &err);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqualStrings("Showing it.\n", out.buffered());
+}
+
+test "pr draft: --body wins over stdin" {
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [256]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var in: std.Io.Reader = .fixed("from stdin");
+    const code = try prAgainst(&.{ "draft", "--title=T", "--body", "from the flag" }, &in, "pr-draft {\"title\":\"T\",\"body\":\"from the flag\",\"commit\":\"\",\"pane\":7}\n", "{\"ok\":true}\n", &out, &err);
+    try testing.expectEqual(@as(u8, 0), code);
+}
+
+test "pr: mistakes are caught before asking a window" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out_buf: [2048]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [2048]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    try testing.expectEqual(@as(u8, 2), prCmd(a, &.{"draft"}, "/nonexistent", 1, null, &out, &err));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "no title") != null);
+    try testing.expectEqual(@as(u8, 2), prCmd(a, &.{ "draft", "--title" }, "/nonexistent", 1, null, &out, &err));
+    try testing.expectEqual(@as(u8, 2), prCmd(a, &.{ "draft", "--titel", "x" }, "/nonexistent", 1, null, &out, &err));
+    try testing.expectEqual(@as(u8, 2), prCmd(a, &.{"open"}, "/nonexistent", 1, null, &out, &err));
+    try testing.expectEqual(@as(u8, 1), prCmd(a, &.{ "draft", "--title", "a\nb" }, "/nonexistent", 1, null, &out, &err));
+    try testing.expectEqual(@as(u8, 0), prCmd(a, &.{"--help"}, "/nonexistent", 1, null, &out, &err));
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), "Ctrl+Shift+O") != null);
+    // Outside a Roost pane there's no window to ask.
+    try testing.expectEqual(@as(u8, 1), prCmd(a, &.{}, null, 0, null, &out, &err));
 }
 
 test "handoff: mistakes are caught before asking a window" {

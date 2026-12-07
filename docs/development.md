@@ -166,6 +166,14 @@ presses Roost's own keys, `xdotool type` types into a pane, and `import
 the window opens start there, since the window is laid out. Stop Xvfb by its
 pid afterwards.
 
+To test the pull-request key (2026-12-07), give the project a local bare
+repository as `origin` and put a fake `gh` first on `PATH`, one that logs
+its arguments and stdin and prints a pull request URL. Commits and pushes
+run with your login shell's environment, so also start the window with a
+scratch `HOME` and `SHELL=/bin/bash`: that login shell keeps the fake `gh`
+first, where your own startup files might not. A test must never reach
+GitHub.
+
 Other ways to drive behavior:
 - a fake agent on `ROOST_AGENT`, a script that prints terminal titles with
   `\e]0;<title>\a` and calls `scripts/roost-notify`. Name it `claude` to get

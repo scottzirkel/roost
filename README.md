@@ -65,6 +65,10 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   worktree's own Agent or Shell pane.
   `Ctrl+O` opens a chooser across recent projects and the current repo's
   worktrees.
+- **One key back to a pull request** — `Ctrl+Shift+O` asks the agent to
+  draft a pull request for the focused pane's branch. You check the commit
+  message, title and description, then Roost commits, pushes and opens it
+  with `gh`, and links to it.
 - **Agent-aware notifications** — wire Roost into Claude Code's hooks and the
   Agent pane raises a desktop notification + a status badge when the agent
   finishes (`✓ done`) or needs you (`🔔 needs you`). The popup is titled with
@@ -250,6 +254,37 @@ starting over in the pane needs Roost's hooks. The agent learns about
 `roost handoff save` with the other commands, and saves one only when you
 ask.
 
+### Opening a pull request
+
+`Ctrl+Shift+B` takes you from a branch to a worktree. `Ctrl+Shift+O` takes
+the work back: it commits it, pushes the branch and opens a pull request on
+GitHub. It works in the focused pane's folder, so with a worktree's agent
+focused, it's that worktree's branch.
+
+1. Roost asks the agent running there to draft the pull request. The agent
+   knows why the changes were made, so it writes the commit message, the
+   title and the description, and hands them back with `roost pr draft`.
+   With no agent in that folder, Roost fills a draft from the branch's
+   commits instead.
+2. A dialog shows the draft and what will be committed. Edit anything you
+   like. Nothing has been committed or pushed yet.
+3. `Alt+P` goes ahead: Roost commits, pushes the branch and runs `gh pr
+   create`. The output opens in the Action Output view, like a wired
+   action's, with a link to the pull request. `Esc` cancels.
+
+The commit takes your changes to files git already tracks. New files are
+listed apart, and go in only if you tick **Commit the new files too**
+(`Alt+N`). That way a log or a secrets file that isn't in `.gitignore`
+doesn't get pushed by accident. When new files are all the branch has, the
+box starts ticked.
+
+Enter never pushes, since the agent's draft can arrive while you're typing
+somewhere else. If the branch already has an open pull request, Roost pushes
+to it and links to it rather than opening another. It needs the
+[GitHub CLI](https://cli.github.com), signed in with `gh auth login`, and it
+won't run on the branch pull requests go into, such as `main`. From a pane,
+`roost pr` does the same as the key.
+
 ### Closing and reopening every window
 
 To restart with several windows open, close them all at once and bring them
@@ -350,6 +385,7 @@ roost shell "make test"        # type a command into the Shell pane and run it
 roost shell --wait "make test" # the same, then print its output and exit with its code
 roost send agent "The API is on /v2 now."  # message the other Agent pane in this window
 roost send myapp "Is the build green?"     # message the agent in myapp's Roost window
+roost pr                       # ask the agent to draft a pull request, like Ctrl+Shift+O
 ```
 
 So you can ask Claude about "the error in the shell", or to "run the tests
@@ -410,6 +446,7 @@ Any other bar can run `roost status --all --watch` and read its JSON lines.
 | --- | --- |
 | `Ctrl+O` | Open the project / worktree chooser (recents, worktrees, open folder; **New Worktree…** opens in a new window) |
 | `Ctrl+Shift+B` | Create a git worktree from a branch name and switch the workspace into it |
+| `Ctrl+Shift+O` | Commit, push and open a pull request for the focused pane's branch, after you check the agent's draft (see [Opening a pull request](#opening-a-pull-request)) |
 | `Ctrl+Enter` | Send the Scratchpad's selection (or current line) to the Agent pane |
 | `Ctrl+Shift+Y` | Capture the Agent pane's output into the Scratchpad |
 | `Alt+1` … `Alt+9` | Focus pane by index |
@@ -614,9 +651,8 @@ More in [docs/architecture.md](docs/architecture.md).
 
 ## Status
 
-Roost is **early but usable**, and in daily use. What's next — commands the
-agent can run in the Shell pane, pop-up panes, and a native macOS version — is
-in [ROADMAP.md](ROADMAP.md).
+Roost is **early but usable**, and in daily use. What's next — moving to
+Ghostty 1.4, and a native macOS version — is in [ROADMAP.md](ROADMAP.md).
 
 ## Contributing
 

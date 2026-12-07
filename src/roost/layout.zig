@@ -213,6 +213,12 @@ pub const Workspace = struct {
 
     /// Whether an agent is already running in the folder a pane added now
     /// would start in: the focused pane's (`Tree.focusedDir`).
+    /// Whether an agent runs in the pane folder `dir` ("" for the
+    /// project's). See `Tree.agentRunningIn`.
+    pub fn agentRunningIn(self: *Workspace, dir: []const u8) bool {
+        return self.t.agentRunningIn(dir);
+    }
+
     pub fn agentRunningHere(self: *Workspace) bool {
         if (self.window) |w| self.t.syncFocusFromWindow(w);
         return self.t.agentRunningIn(self.t.focusedDir());

@@ -86,7 +86,7 @@ touching layout or app code.
 | File | What it does |
 | --- | --- |
 | `src/main_roost.zig` | Entry point: runs a `roost` command, or starts the window. |
-| `src/roost/cli.zig` | The `roost` commands (`status`, `scratch`, `output`, `run`, `open`, `shell`, `send`, `close`, `reopen`, `reload`): find the window's socket, ask, and print. |
+| `src/roost/cli.zig` | The `roost` commands (`status`, `scratch`, `handoff`, `pr`, `output`, `run`, `open`, `shell`, `send`, `close`, `reopen`, `reload`): find the window's socket, ask, and print. |
 | `src/roost/app.zig` | Startup, the window, the main loop, actions, dialogs, settings, and the wired-actions runner. |
 | `src/roost/tree.zig` | The GTK side of the pane tree: a paned per split, a header box per pane, the widget moves for split, close and swap, and agent polling. |
 | `src/roost/layout.zig` | `Workspace`, the thin layer between the app and the tree. |
@@ -98,7 +98,7 @@ touching layout or app code.
 | `src/roost/editor_remote.zig` | `roost open`: moves the Editor pane's Neovim through `nvim --server`. |
 | `src/roost/config.zig` | `~/.config/roost/config`, a `key = value` file. |
 | `src/roost/project.zig` | Project resolution, recent projects, and layout files. |
-| `src/roost/git.zig` | Git helpers for worktrees and branch names. |
+| `src/roost/git.zig` | Git helpers for worktrees, branch names, and a branch's state for a pull request. |
 | `src/roost/proc.zig` | Run a command and capture its output. |
 | `src/roost/actions.zig` | The wired-actions data model and JSON loading. |
 | `src/roost/md.zig` | The Markdown scanner behind scratchpad styling. |
@@ -120,6 +120,7 @@ touching layout or app code.
 | `src/roost/core/resume.zig` | The Agent pane's command: each agent's resume flags, starting with its saved conversation (resume, or ask first) or a handoff, and the list `roost close --all` saves. |
 | `src/roost/core/handoff.zig` | Handoffs: where one is kept, saving it, the line before it in the agent's first message, and starting a running agent over from one. |
 | `src/roost/core/files_pane.zig` | The Files pane's command: yazi at the project's `files-dir`, sorted by its `files-sort`, and the yazi config built for a sort. |
+| `src/roost/core/pull_request.zig` | The pull-request key: reading the branch, what can't become a pull request, the request to the agent, a draft from the commits, the commit-push-open script, and the link in its output. |
 | `src/roost/core/worktree.zig` | Where a new worktree goes (`<repo>.worktrees/<branch>`), and the branch name offered to a second agent. |
 | `src/roost/core/nvim.zig` | The Editor pane's command and its Neovim's listen address, and the expression that opens a file at a line. |
 | `src/roost/core/git_head.zig` | Reads the checked-out branch from `.git/HEAD`, without running git. |
@@ -533,10 +534,11 @@ The window replies with one line of JSON and closes.
   it: with some prompt themes, zsh's integration marks a continuation prompt
   like a fresh one (its line-init fallback, `133;P;k=i`), so the pane would
   look empty. One you leave that way yourself can't be told apart.
-- **`run`, `shell` and `handoff-save` come only from the window's own
-  panes** (`core/caller.zig`). The first two run commands in the window's
-  project, and a handoff becomes an agent's first message, so only its own
-  agent, or you, should send them. The window reads which process
+- **`run`, `shell`, `handoff-save`, `pr` and `pr-draft` come only from the
+  window's own panes** (`core/caller.zig`). `run` and `shell` run commands
+  in the window's project, a handoff becomes an agent's first message, and
+  a pull request ends in a push, so only its own agent, or you, should send
+  them. The window reads which process
   connected (`SO_PEERCRED`) and walks up its parents through
   `/proc/<pid>/stat`. A process in one of its panes, or a tool its agent
   ran, reaches the window's own pid; anything else is refused and told to
@@ -695,6 +697,55 @@ the agent while passing tests just notify.
   a pane closes is reported by the timer, and a reload hands its count to
   the new build in `ROOST_HELD_NOT_SENT`, which reports it. None of it is
   replayed. These rules follow Moe's queue for messages sent mid-turn.
+
+## Pull requests
+
+`Ctrl+Shift+O` and `roost pr` commit a branch's work, push it and open a
+pull request with `gh` (`core/pull_request.zig`, the dialog and run in
+`app.zig`). They work in the focused pane's folder, or the asking pane's,
+so a worktree's agent ships its worktree's branch.
+
+- **The checks are local.** `git.prState` runs `git status --porcelain=v1
+  --branch --untracked-files=all`, finds the base (the remote's `HEAD`,
+  else its `main` or `master`, else a local one) and lists the commits the
+  base lacks. That's a few quick git calls on the main loop, like making a
+  worktree. A detached HEAD, a branch with no commits, the base branch
+  itself, and a branch with nothing new are refused before the agent is
+  asked anything. Nothing here talks to GitHub.
+- **The agent drafts.** It knows why the changes were made, so Roost holds
+  a request for the Agent pane in that folder, like action output, labeled
+  with the run's name so pressing the key twice replaces the waiting one.
+  The request says which branch and base, whether there's anything to
+  commit, and to answer with `roost pr draft` without pushing anything. With
+  no agent running there, the dialog opens at once with a draft from the
+  commits: one commit's subject as the title, or the branch name.
+- **`pr-draft` opens the dialog,** after the same checks, since the branch
+  may have changed while the agent wrote. One dialog at a time; a second
+  draft is refused while one shows.
+- **Enter never pushes.** The dialog has no default response, because the
+  agent's draft can open it while you type in a pane. Focus starts at the
+  end of the title, with nothing selected: left to GTK it lands on Cancel,
+  where a stray Enter throws the draft away, and a selected title would be
+  replaced by stray typing. `Alt+P` (the button's mnemonic) goes ahead, and
+  `Esc` cancels.
+- **New files are opt-in.** The commit stages tracked files (`git add
+  --update`). New files are listed apart, with one box to include them all
+  (`git add --all`), so an unignored log or secrets file isn't pushed by
+  accident. The box starts ticked only when new files are all the branch
+  has. The run lists any it left out.
+- **It runs like a wired action.** `runActionWith` runs `pull_request.script`
+  as `/bin/sh -c <script> "Pull request" <title> <body> <message> <remote>
+  <new>`, so the user's text reaches git and gh as arguments, never through
+  the shell. `exec 2>&1` keeps git's and gh's output in order. The run
+  notifies, so the Action Output view opens. Once it's done, the run's
+  heading there links to the pull request (`findUrl`), and the notification
+  carries the link. `roost output "Pull request"` reads it, like any action.
+- **An open pull request gets the push.** Before creating one, the script
+  asks `gh pr view` for the branch's open pull request; if there is one, the
+  push already updated it, so it prints that link instead.
+- **Prompts can't hang it.** `GIT_TERMINAL_PROMPT=0` makes a push that needs
+  a password fail with git's message instead of waiting on a terminal that
+  isn't there.
 
 ## Services
 

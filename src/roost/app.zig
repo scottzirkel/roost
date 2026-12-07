@@ -50,6 +50,7 @@ const shell_run = @import("core/shell_run.zig");
 const project_scripts = @import("core/project_scripts.zig");
 const palette_rules = @import("core/palette.zig");
 const worktree = @import("core/worktree.zig");
+const pull_request = @import("core/pull_request.zig");
 const editor_remote = @import("editor_remote.zig");
 const services = @import("services.zig");
 const shell_env = @import("shell_env.zig");
@@ -127,6 +128,8 @@ const AppContext = struct {
     /// The pane the close prompt asked about, so confirming closes that pane
     /// even if focus moved meanwhile (focus follows the mouse).
     close_pane_id: ?u32 = null,
+    /// A pull request draft is showing (`presentPullRequest`). One at a time.
+    pr_dialog_open: bool = false,
     /// The currently-open Settings dialog (set in `presentSettings`, cleared on
     /// its `closed` signal). Held so in-dialog row handlers can post a toast back
     /// to it. null whenever Settings is closed.
@@ -1630,6 +1633,8 @@ fn setupShortcuts(
 
     // Create a new worktree+branch and switch into it (Ctrl+Shift+B).
     addAction(map, "create-worktree", onCreateWorktree, app_ctx);
+    // And back: commit, push and open a pull request (Ctrl+Shift+O).
+    addAction(map, "open-pull-request", onOpenPullRequest, app_ctx);
 
     // Cross-pane: send scratchpad text to the agent (Ctrl+Return).
     addAction(map, "send-to-agent", onSendToAgent, app_ctx);
@@ -1729,6 +1734,7 @@ fn setupShortcuts(
     setAccel(gtk_app, "win.reset-layout", "<Ctrl><Alt>r");
     setAccel(gtk_app, "app.present-chooser", "<Ctrl>o");
     setAccel(gtk_app, "win.create-worktree", "<Ctrl><Shift>b");
+    setAccel(gtk_app, "win.open-pull-request", "<Ctrl><Shift>O");
     setAccel(gtk_app, "win.send-to-agent", "<Ctrl>Return");
     // Capture Agent output → scratchpad. Uppercase Y (Shift delivers the
     // uppercase keyval); not a Ghostty default, so our window accelerator fires
@@ -2637,6 +2643,7 @@ const help_rows = [_]HelpRow{
     .{ .text = "Project & worktree" },
     .{ .keys = "Ctrl+O", .text = "Open project / worktree chooser" },
     .{ .keys = "Ctrl+Shift+B", .text = "New branch + worktree" },
+    .{ .keys = "Ctrl+Shift+O", .text = "Commit, push and open a pull request" },
     .{ .text = "Other" },
     .{ .keys = "Ctrl+Enter", .text = "Send scratchpad selection → agent" },
     .{ .keys = "Ctrl+Shift+Y", .text = "Capture Agent output → scratchpad" },
@@ -2990,6 +2997,17 @@ const ActionRun = struct {
     /// A `roost run --wait` client owed the result. When set, the result goes
     /// to it instead of the action's routes.
     waiter: ?*ipc.Server.Pending = null,
+    /// Arguments after the command: `/bin/sh -c <command> <args...>`, so
+    /// text the user wrote reaches it without being read by the shell.
+    /// Owned, each and all.
+    args: [][]u8 = &.{},
+    /// It's a pull request's commit, push and `gh pr create`
+    /// (`core/pull_request.zig`): its result names the pull request and
+    /// links to it.
+    pull_request: bool = false,
+    /// Its heading in the activity modal while one shows it, or null.
+    /// MAIN THREAD ONLY, like `view`.
+    heading: ?*gtk.Label = null,
     // Set by the worker before its final marshal:
     code: u8 = 0,
     failed_to_run: bool = false,
@@ -3033,18 +3051,37 @@ fn actionWantsModal(action: actions.Action) bool {
 /// the action names its own `cwd`, and output routed to a pane goes to one
 /// in that folder, so a worktree's test failures reach the worktree's agent.
 fn runAction(a: *AppContext, action: actions.Action, waiter: ?*ipc.Server.Pending, dir: []const u8) void {
+    runActionWith(a, action, waiter, dir, .{});
+}
+
+/// What a run has beyond its action: see `ActionRun.args` and
+/// `ActionRun.pull_request`.
+const RunExtra = struct {
+    args: []const []const u8 = &.{},
+    pull_request: bool = false,
+};
+
+fn runActionWith(a: *AppContext, action: actions.Action, waiter: ?*ipc.Server.Pending, dir: []const u8, extra: RunExtra) void {
     const ca = std.heap.c_allocator;
+    const args = dupeArgs(ca, extra.args) catch {
+        log.warn("action '{s}': out of memory", .{action.label});
+        if (waiter) |w| w.finish(.{ .@"error" = "Roost ran out of memory." });
+        return;
+    };
     const ar = ca.create(ActionRun) catch {
+        freeArgs(ca, args);
         log.warn("action '{s}': out of memory", .{action.label});
         if (waiter) |w| w.finish(.{ .@"error" = "Roost ran out of memory." });
         return;
     };
     const label = ca.dupe(u8, action.label) catch {
+        freeArgs(ca, args);
         ca.destroy(ar);
         if (waiter) |w| w.finish(.{ .@"error" = "Roost ran out of memory." });
         return;
     };
     const command = ca.dupe(u8, action.command) catch {
+        freeArgs(ca, args);
         ca.free(label);
         ca.destroy(ar);
         if (waiter) |w| w.finish(.{ .@"error" = "Roost ran out of memory." });
@@ -3068,6 +3105,8 @@ fn runAction(a: *AppContext, action: actions.Action, waiter: ?*ipc.Server.Pendin
         .on_success = action.on_success,
         .on_failure = action.on_failure,
         .waiter = waiter,
+        .args = args,
+        .pull_request = extra.pull_request,
     };
 
     active_runs.append(ca, ar) catch {};
@@ -3105,12 +3144,44 @@ fn runAction(a: *AppContext, action: actions.Action, waiter: ?*ipc.Server.Pendin
     }
 }
 
-/// Worker thread: spawn `/bin/sh -c <command>` with piped stdout+stderr, stream
-/// the combined output back to the main thread chunk-by-chunk, then marshal the
-/// final exit code. Blocking reads are fine here — we're off the main loop.
+/// Copies of `args`, each and all owned by `ca`.
+fn dupeArgs(ca: std.mem.Allocator, args: []const []const u8) ![][]u8 {
+    const out = try ca.alloc([]u8, args.len);
+    var done: usize = 0;
+    errdefer {
+        for (out[0..done]) |x| ca.free(x);
+        ca.free(out);
+    }
+    for (args, out) |arg, *o| {
+        o.* = try ca.dupe(u8, arg);
+        done += 1;
+    }
+    return out;
+}
+
+fn freeArgs(ca: std.mem.Allocator, args: [][]u8) void {
+    for (args) |x| ca.free(x);
+    if (args.len > 0) ca.free(args);
+}
+
+/// Worker thread: spawn `/bin/sh -c <command> [args...]` with piped
+/// stdout+stderr, stream the combined output back to the main thread
+/// chunk-by-chunk, then marshal the final exit code. Blocking reads are fine
+/// here — we're off the main loop.
 fn actionWorker(ar: *ActionRun) void {
     const ca = std.heap.c_allocator;
-    var child = std.process.Child.init(&.{ "/bin/sh", "-c", ar.command }, ca);
+    const argv = ca.alloc([]const u8, 3 + ar.args.len) catch {
+        ar.failed_to_run = true;
+        ar.code = 127;
+        _ = glib.idleAdd(onActionFinished, ar);
+        return;
+    };
+    defer ca.free(argv);
+    argv[0] = "/bin/sh";
+    argv[1] = "-c";
+    argv[2] = ar.command;
+    for (ar.args, argv[3..]) |arg, *slot| slot.* = arg;
+    var child = std.process.Child.init(argv, ca);
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Pipe;
     child.cwd = ar.cwd;
@@ -3233,6 +3304,7 @@ fn finalizeRun(ar: *ActionRun) void {
     if (running_count > 0) running_count -= 1;
     updateActivityIndicator(ar.app_ctx);
     rememberRun(ar);
+    if (ar.pull_request) if (ar.heading) |h| linkPullRequest(h, ar);
     if (ar.waiter) |w| {
         ar.waiter = null;
         w.finish(.{
@@ -3286,6 +3358,7 @@ fn routeFinished(ar: *ActionRun) void {
         .none => {},
         .notify => {
             const gapp = ar.app_ctx.window.as(gtk.Window).getApplication() orelse return;
+            if (ar.pull_request) return notifyPullRequest(ar, gapp);
             const verdict: []const u8 = if (ar.stopped) "stopped" else if (ar.failed_to_run) "error" else if (ar.code == 0) "passed" else "failed";
             var tbuf: [384]u8 = undefined;
             const title = actions.popupTitle(&tbuf, ar.project, ar.label, verdict);
@@ -3426,6 +3499,8 @@ fn onControlRequest(ctx: *anyopaque, req: control.Request, reply: *ipc.Server.Pe
         },
         .reload => |r| controlReload(a, r, reply),
         .handoff_save => |h| controlHandoffSave(a, h, reply),
+        .pr => |pane| controlPr(a, pane, reply),
+        .pr_draft => |d| controlPrDraft(a, d, reply),
         else => reply.finish(.{ .@"error" = "This request isn't one the window answers here." }),
     }
 }
@@ -3681,6 +3756,7 @@ fn freeActionRun(ar: *ActionRun) void {
     ca.free(ar.command);
     if (ar.cwd) |c| ca.free(c);
     if (ar.dir.len > 0) ca.free(ar.dir);
+    freeArgs(ca, ar.args);
     ar.output.deinit(ca);
     ca.destroy(ar);
 }
@@ -3746,6 +3822,10 @@ fn addActivityRun(act: *Activity, ar: *ActionRun) void {
     lbl.setXalign(0.0);
     lbl.as(gtk.Widget).setHalign(.start);
     act.runs_box.append(lbl.as(gtk.Widget));
+    if (ar.pull_request) {
+        ar.heading = lbl;
+        if (ar.done) linkPullRequest(lbl, ar);
+    }
 
     const view = gtk.TextView.new();
     view.setEditable(0);
@@ -3942,6 +4022,7 @@ fn onActivityClosed(_: *adw.Dialog, act: *Activity) callconv(.c) void {
     activity_modal = null;
     for (act.runs.items) |ar| {
         ar.view = null;
+        ar.heading = null;
         if (ar.done) {
             removeActiveRun(ar);
             freeActionRun(ar);
@@ -4015,6 +4096,353 @@ fn controlHandoffSave(a: *AppContext, h: control.Request.HandoffSave, reply: *ip
         .ok = true,
         .text = std.fmt.bufPrint(&text, "Saved the handoff to {s}. Start Fresh from Handoff, in the action menu or the palette (Ctrl+Shift+P), starts a new conversation from it.", .{file}) catch "Saved the handoff.",
     });
+}
+
+// --- Pull requests (rules in core/pull_request.zig) -------------------------
+
+/// `win.open-pull-request` (Ctrl+Shift+O), for the focused pane's folder.
+fn onOpenPullRequest(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
+    var buf: [512]u8 = undefined;
+    switch (startPullRequest(a, a.workspace.focusedDir(), &buf)) {
+        .asked, .opened => {},
+        .refused => |why| errorAlert(a.window, "Can't Open a Pull Request", why),
+    }
+}
+
+/// `roost pr`, for the asking pane's folder.
+fn controlPr(a: *AppContext, pane: u32, reply: *ipc.Server.Pending) void {
+    var buf: [512]u8 = undefined;
+    switch (startPullRequest(a, a.workspace.paneDir(pane), &buf)) {
+        .asked => reply.finish(.{ .ok = true, .text = "Asked the agent in this folder to draft the pull request. Roost shows you the draft, and nothing is committed or pushed until you confirm it." }),
+        .opened => reply.finish(.{ .ok = true, .text = "No agent runs in this folder, so Roost shows a draft made from the branch's commits. Nothing is committed or pushed until you confirm it." }),
+        .refused => |why| reply.finish(.{ .@"error" = why }),
+    }
+}
+
+/// `roost pr draft`: show the agent's draft for the asking pane's folder.
+fn controlPrDraft(a: *AppContext, d: control.Request.PrDraft, reply: *ipc.Server.Pending) void {
+    var arena: std.heap.ArenaAllocator = .init(a.alloc);
+    defer arena.deinit();
+    var buf: [512]u8 = undefined;
+    const dir = a.workspace.paneDir(d.pane);
+    const st = switch (prReady(a, arena.allocator(), dir, &buf)) {
+        .ready => |st| st,
+        .refused => |why| return reply.finish(.{ .@"error" = why }),
+    };
+    if (!presentPullRequest(a, dir, .{ .title = d.title, .body = d.body, .commit = d.commit }, st))
+        return reply.finish(.{ .@"error" = "Roost ran out of memory." });
+    reply.finish(.{ .ok = true, .text = "Roost shows your draft to the user. Once they confirm it, Roost commits, pushes and opens the pull request, so there's nothing more for you to do." });
+}
+
+const PrStart = union(enum) {
+    /// The agent in the folder was asked to draft it.
+    asked,
+    /// No agent runs there, so a draft from the commits is showing.
+    opened,
+    /// Why not: static, or in the caller's buffer.
+    refused: []const u8,
+};
+
+/// The pull-request key and `roost pr`, for the pane folder `dir` ("" for
+/// the project's): ask the agent running there to draft the pull request,
+/// which it answers with `roost pr draft`, or with none, show a draft made
+/// from the branch's commits.
+fn startPullRequest(a: *AppContext, dir: []const u8, buf: []u8) PrStart {
+    var arena: std.heap.ArenaAllocator = .init(a.alloc);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const st = switch (prReady(a, ar, dir, buf)) {
+        .ready => |st| st,
+        .refused => |why| return .{ .refused = why },
+    };
+    if (a.workspace.agentRunningIn(dir)) {
+        const msg = pull_request.agentRequest(ar, st.status, st.base) catch return .{ .refused = "Roost ran out of memory." };
+        // Labeled by the run's name, so pressing the key again replaces a
+        // request still waiting instead of adding another.
+        switch (a.workspace.routeToRole(.agent, pull_request.name, msg, dir)) {
+            .sent, .held, .replaced => {
+                log.info("asked the agent in '{s}' to draft a pull request", .{a.workspace.folderOf(dir)});
+                return .asked;
+            },
+            .full => return .{ .refused = std.fmt.bufPrint(buf, "{d} texts already wait for the agent in this folder. Try again once it has read them.", .{held_text.max_waiting}) catch "Too many texts already wait for the agent." },
+            .failed => {},
+        }
+    }
+    const d = pull_request.prefill(ar, st.status, st.subjects) catch return .{ .refused = "Roost ran out of memory." };
+    if (!presentPullRequest(a, dir, d, st)) return .{ .refused = "Roost ran out of memory." };
+    return .opened;
+}
+
+const PrReady = union(enum) {
+    ready: git.PrState,
+    refused: []const u8,
+};
+
+/// Whether a pull request can be opened for the pane folder `dir` now, and
+/// its branch as git sees it, in `arena`. A refusal is static or in `buf`.
+fn prReady(a: *AppContext, arena: std.mem.Allocator, dir: []const u8, buf: []u8) PrReady {
+    if (a.pr_dialog_open) return .{ .refused = "A pull request draft is already showing in the window. Confirm or cancel it first." };
+    const folder = a.workspace.folderOf(dir);
+    if (folder.len == 0) return .{ .refused = "This window has no project folder." };
+    if (!commandOnPath("git")) return .{ .refused = "git isn't on your PATH." };
+    if (!commandOnPath("gh")) return .{ .refused = "Opening a pull request needs the GitHub CLI. Install gh and sign in with gh auth login, then try again." };
+    const st = git.prState(arena, folder) orelse return .{ .refused = "This folder isn't in a git repository." };
+    if (pull_request.check(st.status, st.base, st.ahead)) |r|
+        return .{ .refused = pull_request.refusalText(buf, r, st.status, st.base) };
+    return .{ .ready = st };
+}
+
+/// State threaded through the pull request dialog. The widgets are the
+/// dialog's; the strings and this struct are freed in the response callback.
+const PrReq = struct {
+    a: *AppContext,
+    /// The pane folder it's for, "" for the project's.
+    dir: []u8,
+    /// Where the branch is pushed.
+    remote: []u8,
+    /// The title used if the field is left empty.
+    fallback: []u8,
+    title: *gtk.Entry,
+    body: *gtk.TextView,
+    /// The commit message, or null when there's nothing to commit.
+    commit: ?*gtk.TextView,
+    /// "Commit the new files too", or null when there are none.
+    include_new: ?*gtk.CheckButton,
+
+    fn free(self: *PrReq) void {
+        const alloc = self.a.alloc;
+        alloc.free(self.dir);
+        alloc.free(self.remote);
+        alloc.free(self.fallback);
+        alloc.destroy(self);
+    }
+};
+
+/// How many changed files the dialog lists before "and N more".
+const pr_files_shown = 8;
+
+/// Show draft `d` for the pane folder `dir`, with what `st` says will be
+/// committed, to edit and confirm. Nothing happens until Alt+P. False when
+/// out of memory.
+fn presentPullRequest(a: *AppContext, dir: []const u8, d: pull_request.Draft, st: git.PrState) bool {
+    const req = a.alloc.create(PrReq) catch return false;
+    const owned_dir = a.alloc.dupe(u8, dir) catch {
+        a.alloc.destroy(req);
+        return false;
+    };
+    const remote = a.alloc.dupe(u8, st.status.remote()) catch {
+        a.alloc.free(owned_dir);
+        a.alloc.destroy(req);
+        return false;
+    };
+    const fallback = a.alloc.dupe(u8, d.title) catch {
+        a.alloc.free(remote);
+        a.alloc.free(owned_dir);
+        a.alloc.destroy(req);
+        return false;
+    };
+
+    const vbox = gtk.Box.new(.vertical, 6);
+    vbox.as(gtk.Widget).setSizeRequest(standard_modal_width, -1);
+
+    const changed = st.status.changed();
+    const tracked = st.status.tracked();
+    const untracked = st.status.untracked();
+    var commit_view: ?*gtk.TextView = null;
+    var include_new: ?*gtk.CheckButton = null;
+    if (tracked > 0) {
+        var hb: [64]u8 = undefined;
+        prHeading(vbox, std.fmt.bufPrintZ(&hb, "Commit {d} changed {s}", .{ tracked, if (tracked == 1) "file" else "files" }) catch "Commit the changes");
+        prFileList(a, vbox, st.status, false, tracked);
+    }
+    if (untracked > 0) {
+        // New files stay out unless ticked: one that isn't ignored, like a
+        // log or a secrets file, would be pushed with the rest.
+        var hb: [64]u8 = undefined;
+        prHeading(vbox, std.fmt.bufPrintZ(&hb, "{d} new {s} git doesn't track yet", .{ untracked, if (untracked == 1) "file" else "files" }) catch "New files");
+        prFileList(a, vbox, st.status, true, untracked);
+        const check = gtk.CheckButton.newWithMnemonic(if (untracked == 1) "Commit the _new file too" else "Commit the _new files too");
+        check.setActive(@intFromBool(pull_request.includeNewByDefault(st.status, st.ahead)));
+        vbox.append(check.as(gtk.Widget));
+        include_new = check;
+    }
+    if (changed > 0) {
+        prHeading(vbox, "Commit message");
+        commit_view = prTextView(a, vbox, if (d.commit.len > 0) d.commit else d.title, 72);
+    }
+    prHeading(vbox, "Title");
+    const entry = gobject.ext.newInstance(gtk.Entry, .{});
+    if (a.alloc.dupeZ(u8, d.title)) |z| {
+        defer a.alloc.free(z);
+        entry.getBuffer().setText(z, -1);
+    } else |_| {}
+    vbox.append(entry.as(gtk.Widget));
+    prHeading(vbox, "Description");
+    const body = prTextView(a, vbox, d.body, 200);
+
+    req.* = .{ .a = a, .dir = owned_dir, .remote = remote, .fallback = fallback, .title = entry, .body = body, .commit = commit_view, .include_new = include_new };
+
+    var bb: [512]u8 = undefined;
+    const into: []const u8 = if (st.base.name.len > 0) st.base.name else "the default branch";
+    const what: []const u8 = if (changed > 0) "commit, push" else "push";
+    const intro = std.fmt.bufPrintZ(&bb, "From {s} into {s}. Edit the draft if you like, then press Alt+P to {s} the branch and open the pull request with gh. Esc cancels.", .{ st.status.branch, into, what }) catch "Press Alt+P to push the branch and open the pull request, or Esc to cancel.";
+    const dialog = adw.AlertDialog.new("Open a Pull Request", intro);
+    dialog.setExtraChild(vbox.as(gtk.Widget));
+    dialog.addResponse("cancel", "Cancel");
+    dialog.addResponse("open", if (changed > 0) "Commit, _Push and Open" else "_Push and Open");
+    dialog.setResponseAppearance("open", .suggested);
+    // No default response, so Enter never pushes: the dialog can open while
+    // you type in a pane, when the agent's draft arrives. Alt+P does.
+    dialog.setCloseResponse("cancel");
+    a.pr_dialog_open = true;
+    dialog.choose(a.window.as(gtk.Widget), null, onPullRequestResponse, req);
+    // Start at the end of the title, where Enter does nothing. Left to GTK,
+    // focus lands on Cancel, and a stray Enter would throw the draft away.
+    // Nothing is selected, so stray typing adds to the title, in plain
+    // sight, instead of replacing it.
+    _ = entry.grabFocusWithoutSelecting();
+    entry.as(gtk.Editable).setPosition(-1);
+    log.info("showing a pull request draft for '{s}'", .{a.workspace.folderOf(dir)});
+    return true;
+}
+
+fn prHeading(box: *gtk.Box, text: [*:0]const u8) void {
+    const lbl = gtk.Label.new(text);
+    lbl.setXalign(0.0);
+    lbl.as(gtk.Widget).addCssClass("heading");
+    lbl.as(gtk.Widget).setMarginTop(6);
+    box.append(lbl.as(gtk.Widget));
+}
+
+/// The first few changed files (`new` false) or new ones (`new` true), as
+/// `git status --short` shows them; `count` of them in all.
+fn prFileList(a: *AppContext, box: *gtk.Box, st: pull_request.Status, new: bool, count: usize) void {
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    defer text.deinit(a.alloc);
+    var it = st.lines();
+    var n: usize = 0;
+    while (it.next()) |line| {
+        if (pull_request.Status.isNew(line) != new) continue;
+        if (n == pr_files_shown) break;
+        if (n > 0) text.append(a.alloc, '\n') catch return;
+        text.appendSlice(a.alloc, if (new) line[3..] else line) catch return;
+        n += 1;
+    }
+    if (count > pr_files_shown) text.writer(a.alloc).print("\n…and {d} more", .{count - pr_files_shown}) catch return;
+    const z = a.alloc.dupeZ(u8, text.items) catch return;
+    defer a.alloc.free(z);
+    const lbl = gtk.Label.new(z);
+    lbl.setXalign(0.0);
+    lbl.as(gtk.Widget).addCssClass("monospace");
+    lbl.as(gtk.Widget).addCssClass("dim-label");
+    box.append(lbl.as(gtk.Widget));
+}
+
+/// An editable, wrapping text box holding `text`, at least `height` tall.
+/// Tab moves on instead of typing a tab, so the dialog works from the keys.
+fn prTextView(a: *AppContext, box: *gtk.Box, text: []const u8, height: c_int) *gtk.TextView {
+    const view = gtk.TextView.new();
+    view.setWrapMode(.word_char);
+    view.setAcceptsTab(0);
+    view.setTopMargin(6);
+    view.setBottomMargin(6);
+    view.setLeftMargin(8);
+    view.setRightMargin(8);
+    if (a.alloc.dupeZ(u8, text)) |z| {
+        defer a.alloc.free(z);
+        view.getBuffer().setText(z, @intCast(text.len));
+    } else |_| {}
+    const scroller = gtk.ScrolledWindow.new();
+    scroller.setPolicy(.never, .automatic);
+    scroller.setHasFrame(1);
+    scroller.setMinContentHeight(height);
+    scroller.setMaxContentHeight(height * 2);
+    scroller.setPropagateNaturalHeight(1);
+    scroller.setChild(view.as(gtk.Widget));
+    box.append(scroller.as(gtk.Widget));
+    return view;
+}
+
+/// A text view's whole text, owned by `alloc`.
+fn textViewText(alloc: std.mem.Allocator, view: *gtk.TextView) ?[]u8 {
+    const buffer = view.getBuffer();
+    var start: gtk.TextIter = undefined;
+    var end: gtk.TextIter = undefined;
+    buffer.getBounds(&start, &end);
+    const text = buffer.getText(&start, &end, 1);
+    defer glib.free(text);
+    return alloc.dupe(u8, std.mem.span(text)) catch null;
+}
+
+/// `gio.AsyncReadyCallback` for the pull request dialog. On Alt+P, commit,
+/// push and open it as a run like a wired action's (`pull_request.script`),
+/// so its output shows in the Action Output view. Frees the request.
+fn onPullRequestResponse(source: ?*gobject.Object, res: *gio.AsyncResult, data: ?*anyopaque) callconv(.c) void {
+    const req: *PrReq = @ptrCast(@alignCast(data orelse return));
+    const a = req.a;
+    defer req.free();
+    a.pr_dialog_open = false;
+    const dialog = gobject.ext.cast(adw.AlertDialog, source orelse return) orelse return;
+    if (std.mem.orderZ(u8, "open", dialog.chooseFinish(res)) != .eq) return;
+
+    const typed = std.mem.trim(u8, std.mem.span(req.title.getBuffer().getText()), &std.ascii.whitespace);
+    const title = if (typed.len > 0) typed else req.fallback;
+    const body = textViewText(a.alloc, req.body) orelse return;
+    defer a.alloc.free(body);
+    const message = if (req.commit) |v| textViewText(a.alloc, v) orelse return else null;
+    defer if (message) |m| a.alloc.free(m);
+    // An emptied commit message falls back to the title, so changes are
+    // never pushed without one.
+    const commit: []const u8 = if (message) |m|
+        (if (std.mem.trim(u8, m, &std.ascii.whitespace).len > 0) m else title)
+    else
+        "";
+    const d = pull_request.clean(.{ .title = title, .body = body, .commit = commit }) catch |e| {
+        var why: [256]u8 = undefined;
+        return errorAlert(a.window, "Can't Open the Pull Request", sentence(&why, pull_request.draftRefusal(e)));
+    };
+    const with_new = if (req.include_new) |c| c.getActive() != 0 else false;
+    const args = pull_request.scriptArgs(d, req.remote, with_new);
+    log.info("opening a pull request for '{s}': {s}", .{ a.workspace.folderOf(req.dir), d.title });
+    runActionWith(a, .{ .label = pull_request.name, .command = pull_request.script, .route = .notify }, null, req.dir, .{ .args = &args, .pull_request = true });
+}
+
+/// `text` with its first letter capitalized, in `buf`.
+fn sentence(buf: []u8, text: []const u8) []const u8 {
+    if (text.len == 0 or text.len > buf.len) return text;
+    @memcpy(buf[0..text.len], text);
+    buf[0] = std.ascii.toUpper(buf[0]);
+    return buf[0..text.len];
+}
+
+/// Once a pull request's run is done, make its heading in the activity
+/// modal say how it went, with the pull request's link, which a click opens.
+fn linkPullRequest(heading: *gtk.Label, ar: *ActionRun) void {
+    const ca = std.heap.c_allocator;
+    const url = if (ar.code == 0) pull_request.findUrl(ar.output.items) else null;
+    const u = url orelse {
+        const word: [:0]const u8 = if (ar.stopped) "<b>Pull request</b>: stopped" else if (ar.code == 0) "<b>Pull request</b>: done" else "<b>Pull request</b>: failed, so nothing was opened";
+        heading.setMarkup(word);
+        return;
+    };
+    const uz = ca.dupeZ(u8, u) catch return;
+    defer ca.free(uz);
+    const escaped = glib.markupEscapeText(uz, -1);
+    defer glib.free(escaped);
+    const markup = std.fmt.allocPrintSentinel(ca, "<b>Pull request</b>: <a href=\"{s}\">{s}</a>", .{ escaped, escaped }, 0) catch return;
+    defer ca.free(markup);
+    heading.setMarkup(markup);
+}
+
+/// The desktop notification for a finished pull request: opened, with its
+/// link, or failed.
+fn notifyPullRequest(ar: *ActionRun, gapp: *gtk.Application) void {
+    const url = if (ar.code == 0) pull_request.findUrl(ar.output.items) else null;
+    const verdict: []const u8 = if (ar.stopped) "stopped" else if (url != null) "opened" else if (ar.code == 0) "done" else "failed";
+    var tbuf: [384]u8 = undefined;
+    const title = actions.popupTitle(&tbuf, ar.project, "Pull request", verdict);
+    const body: []const u8 = url orelse if (ar.code != 0 and !ar.stopped) "See Action Output for why." else "";
+    ipc.notifyApp(gapp.as(gio.Application), "roost-action", .roost, title, body);
 }
 
 // --- Action palette (Ctrl+Shift+P) -----------------------------------------

@@ -27,7 +27,7 @@ bin="$here/../vendor/ghostty/zig-out/bin/roost"
 # may be an agent's shell or the desktop bar. Keep in sync with `isCommand` in
 # src/roost/cli.zig.
 case "${1-}" in
-  status|scratch|handoff|output|run|open|shell|send|close|reopen|reload) exec "$bin" "$@" ;;
+  status|scratch|handoff|pr|output|run|open|shell|send|close|reopen|reload) exec "$bin" "$@" ;;
   # Help prints and stops. Without this, `roost --help` would open a window
   # (and the app would read --help as a bad setting) and close the caller.
   -h|--help|help)
@@ -36,6 +36,7 @@ usage: roost                 open a Roost window for the current folder
        roost status ...      show a window's project, branch, agent state and task
        roost scratch ...     read or change this window's Scratchpad
        roost handoff save    keep a handoff (stdin) to start a new conversation from
+       roost pr              commit, push and open a pull request, after you confirm the draft
        roost output ...      print the end of a pane or an action's output
        roost run ...         list or run this window's wired actions
        roost open FILE:LINE  show a file in the Editor pane (Neovim)

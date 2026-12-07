@@ -5,19 +5,7 @@ things work lives in [docs/architecture.md](docs/architecture.md).
 
 Last updated 2026-12-07.
 
-## Now: ship a worktree's work in one step
-
-- [ ] **Commit, push and open a pull request with one key.** A key and a
-      `roost pr` command work in the focused pane's folder, its worktree if
-      it has one. The agent running there drafts the pull request's title
-      and body from the branch's changes. You see the commit message, title
-      and body before anything is pushed, and nothing is sent until you
-      confirm. Then Roost commits, pushes the branch, opens the pull request
-      with `gh`, and shows its link. It runs like a wired action, so its
-      output appears the same way. T3 Code has this, and it fits Roost's
-      worktree flow: one key from branch to worktree, and now one key back.
-
-## Next: Ghostty 1.4 and program status
+## Now: Ghostty 1.4 and program status
 
 - [ ] Upgrade Ghostty from 1.3.1 to 1.4 or newer. Ghostty 1.4 needs Zig 0.17
       instead of 0.15.2, so Roost's own Zig code moves to the newer standard
@@ -34,7 +22,7 @@ Last updated 2026-12-07.
       reads the screen. Rank it with hooks, above screen reading. Claude Code
       doesn't send it, so this pays off as other agents adopt it.
 
-## After that: decide whether panes outlive the window
+## Next: decide whether panes outlive the window
 
 A reload or crash ends every pane's process and loses its scrollback. Only
 the agent's conversation and services come back. Rex keeps every session in a

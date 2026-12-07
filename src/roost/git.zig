@@ -9,6 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const proc = @import("proc.zig");
+const pull_request = @import("core/pull_request.zig");
 
 const log = std.log.scoped(.roost_git);
 
@@ -148,4 +149,67 @@ pub fn worktreeList(alloc: Allocator, repo_root: []const u8) ?[][:0]u8 {
     const slice = list.toOwnedSlice(alloc) catch return null;
     ok = true;
     return slice;
+}
+
+/// What the pull-request key needs to know about the branch checked out in
+/// `dir` (rules in `core/pull_request.zig`). Strings live in `arena`.
+pub const PrState = struct {
+    status: pull_request.Status,
+    /// What the pull request goes into; empty when git knows of no base.
+    base: pull_request.Base,
+    /// Commits on the branch that the base doesn't have (counted up to
+    /// `max_subjects`).
+    ahead: usize,
+    /// Their subjects, `git log --format=%s <base>..HEAD`: newest first.
+    subjects: []const u8,
+
+    const max_subjects = "50";
+};
+
+/// Read `dir`'s branch for a pull request, or null when it isn't in a git
+/// work tree. Runs git a few times, all local and quick. New files are
+/// listed one by one, not by folder, so the dialog shows each file a
+/// commit would take.
+pub fn prState(arena: Allocator, dir: []const u8) ?PrState {
+    const status_text = gitOut(arena, dir, &.{ "status", "--porcelain=v1", "--branch", "--untracked-files=all" }) orelse return null;
+    const status = pull_request.Status.parse(status_text);
+    const base = findBase(arena, dir, status.remote());
+    var subjects: []const u8 = "";
+    if (base.ref.len > 0 and status.branch.len > 0 and !status.unborn) {
+        const range = std.fmt.allocPrint(arena, "{s}..HEAD", .{base.ref}) catch return null;
+        subjects = gitOut(arena, dir, &.{ "log", "--max-count=" ++ PrState.max_subjects, "--format=%s", range }) orelse "";
+    }
+    const trimmed = std.mem.trim(u8, subjects, "\n");
+    const ahead = if (trimmed.len == 0) 0 else std.mem.count(u8, trimmed, "\n") + 1;
+    return .{ .status = status, .base = base, .ahead = ahead, .subjects = trimmed };
+}
+
+/// The branch pull requests go into: the remote's default branch, as
+/// `refs/remotes/<remote>/HEAD` names it, else its `main` or `master`, else
+/// a local `main` or `master`. Empty when there's none.
+fn findBase(arena: Allocator, dir: []const u8, remote: []const u8) pull_request.Base {
+    const head_ref = std.fmt.allocPrint(arena, "refs/remotes/{s}/HEAD", .{remote}) catch return .{};
+    if (gitOut(arena, dir, &.{ "symbolic-ref", "--quiet", "--short", head_ref })) |out| {
+        const ref = std.mem.trim(u8, out, &std.ascii.whitespace);
+        if (ref.len > 0) return pull_request.Base.fromRef(remote, ref);
+    }
+    for ([_][]const u8{ "main", "master" }) |name| {
+        const ref = std.fmt.allocPrint(arena, "refs/remotes/{s}/{s}", .{ remote, name }) catch return .{};
+        if (gitOut(arena, dir, &.{ "rev-parse", "--verify", "--quiet", ref }) != null)
+            return pull_request.Base.fromRef(remote, ref["refs/remotes/".len..]);
+    }
+    for ([_][]const u8{ "main", "master" }) |name| {
+        const ref = std.fmt.allocPrint(arena, "refs/heads/{s}", .{name}) catch return .{};
+        if (gitOut(arena, dir, &.{ "rev-parse", "--verify", "--quiet", ref }) != null)
+            return .{ .ref = name, .name = name };
+    }
+    return .{};
+}
+
+/// `git -C <dir> <args>`'s stdout, in `arena`, or null when it fails.
+fn gitOut(arena: Allocator, dir: []const u8, args: []const []const u8) ?[]u8 {
+    const argv = std.mem.concat(arena, []const u8, &.{ &.{ "git", "-C", dir }, args }) catch return null;
+    const out = proc.run(arena, argv, null) catch return null;
+    if (out.code != 0) return null;
+    return out.stdout;
 }

@@ -333,7 +333,7 @@ pub const Server = struct {
             return self.send(connection, out.written());
         }
         switch (req) {
-            .output, .actions, .run, .open, .shell, .close, .reload, .handoff_save => {
+            .output, .actions, .run, .open, .shell, .close, .reload, .handoff_save, .pr, .pr_draft => {
                 const host = self.host orelse {
                     var out: std.Io.Writer.Allocating = .init(self.alloc);
                     defer out.deinit();
@@ -455,7 +455,7 @@ pub const Server = struct {
             },
             .send => |s| try self.replySend(s, w),
             .invalid => |why| try (control.Reply{ .@"error" = why }).write(w),
-            .output, .actions, .run, .open, .shell, .close, .reload, .handoff_save => unreachable, // answered by the host
+            .output, .actions, .run, .open, .shell, .close, .reload, .handoff_save, .pr, .pr_draft => unreachable, // answered by the host
         }
     }
 
