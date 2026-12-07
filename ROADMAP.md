@@ -5,16 +5,7 @@ things work lives in [docs/architecture.md](docs/architecture.md).
 
 Last updated 2026-12-07.
 
-## Now: program status
-
-- [ ] Read the program status protocol (OSC 7501). A program reports idle,
-      working, waiting, finished or failed with an escape code, so nothing
-      has to read its screen. Ghostty 1.4's terminal stores it but doesn't
-      pass it to apps yet; Roost can read it from the terminal, the way it
-      reads the screen. Rank it with hooks, above screen reading. Claude Code
-      doesn't send it, so this pays off as other agents adopt it.
-
-## Next: decide whether panes outlive the window
+## Now: decide whether panes outlive the window
 
 A reload or crash ends every pane's process and loses its scrollback. Only
 the agent's conversation and services come back. Rex keeps every session in a
@@ -31,14 +22,22 @@ left off.
       the Linux and Mac installs don't sync: each machine has its own server.
       Keep it local for now: Moe already reaches agents from a phone or
       another computer.
+- [ ] Read the program status protocol (OSC 7501) in that server. A
+      program reports idle, working, waiting, finished or failed with an
+      escape code, so nothing has to read its screen. Ghostty's app drops
+      it (still so on Ghostty's main branch in December 2026), so Roost
+      can't see it today without editing Ghostty. libghostty-vt hands it to
+      a callback, so a server built on it gets it for free. Rank it with
+      hooks, above screen reading. Claude Code doesn't send it, so this pays
+      off as other agents adopt it.
 
 ## Later: macOS
 
 A native Mac Roost: a Swift/AppKit shell around libghostty and Roost's shared
 core. GTK has no macOS path, so the shell has to be native; see
 [macOS](docs/architecture.md#macos). The Linux and Mac installs stay
-independent, with no session sync. Build it on Ghostty 1.4 or newer, after
-the upgrade above, so `core/` isn't ported to a new Zig twice.
+independent, with no session sync. Build it on Ghostty 1.4 or newer, which
+Roost now runs on, so `core/` isn't ported to a new Zig twice.
 
 - [ ] Wrap `core/` in a C library (`roost.h`), the way Ghostty packages its
       terminal as libghostty.

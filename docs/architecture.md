@@ -644,6 +644,18 @@ tools:
 Rules were written from what each tool shows on screen, not copied from herdr,
 which is Apache-2.0 while Roost is MIT.
 
+### Program status (OSC 7501): not read yet
+
+The program status protocol lets a program report idle, working, waiting,
+finished or failed with an escape code. Roost can't see it yet. Ghostty
+1.4.0's app parses it and drops it: termio's `StreamHandler` lists
+`program_status` as unimplemented, and nothing stores it. Only
+libghostty-vt's own terminal (`stream_terminal.zig`) hands it to a callback.
+The only in-process tap is Ghostty's inspector, which slows output to a byte
+at a time. So reading it waits for the session server on the
+[roadmap](../ROADMAP.md), which would be built on libghostty-vt, or for
+Ghostty to pass it to apps. Recheck when bumping Ghostty.
+
 ## Wired actions
 
 Actions are commands you define that run in the background and send their
