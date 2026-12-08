@@ -30,6 +30,7 @@
 //!     pr {"pane":3}                  ->  {"ok":true,"text":"Asked the agent ... to draft it."}
 //!     pr-draft {"title":"...","body":"...","commit":"...","pane":3} -> {"ok":true,"text":"..."}
 //!     agent-stopped {"pane":3}       ->  {"text":"<the pane's conversation, or empty>"}
+//!     agent-stopped {"pane":3,"restarting":true} -> {"ok":true}
 //! A request the window can't carry out gets {"error":"..."}. A waited `run`
 //! or `shell`, and `open`, answer later, when the work is done, on the same
 //! connection. `run`, `shell`, `handoff-save`, `pr`, `pr-draft` and
@@ -98,11 +99,12 @@ pub const Request = union(enum) {
     /// Show a drafted pull request for the asking pane's folder, for the
     /// user to confirm. `roost pr draft` sends it.
     pr_draft: PrDraft,
-    /// The agent in the Agent pane with this `ROOST_PANE` ended with an
-    /// error, and its shell asks whether to start it again
-    /// (`core/resume.zig`). The window stops counting it as busy, and
-    /// answers with the conversation to pick back up as `Reply.text`.
-    agent_stopped: u32,
+    /// The agent in an Agent pane ended with an error, and its shell asks
+    /// whether to start it again (`core/resume.zig`). The window stops
+    /// counting it as busy, holds text for it, and answers with the
+    /// conversation to pick back up as `Reply.text`. With `restarting`, the
+    /// question was answered and the agent starts again.
+    agent_stopped: AgentStopped,
     /// A request word whose argument doesn't parse; answered with an error.
     invalid: []const u8,
 
@@ -158,6 +160,12 @@ pub const Request = union(enum) {
         text: []const u8,
         /// Who sent it, from the sender's window; empty from outside Roost.
         from: agent_msg.From = .{},
+    };
+
+    pub const AgentStopped = struct {
+        /// The pane's `ROOST_PANE`.
+        pane: u32,
+        restarting: bool = false,
     };
 
     pub const HandoffSave = struct {
@@ -242,10 +250,10 @@ pub const Request = union(enum) {
             return .{ .sender = s.pane };
         }
         if (std.mem.eql(u8, word, "agent-stopped")) {
-            const Args = struct { pane: u32 = 0 };
+            const Args = struct { pane: u32 = 0, restarting: bool = false };
             const s = parseArg(Args, arena, rest) orelse return .{ .invalid = "this request needs {\"pane\": N}" };
             if (s.pane == 0) return .{ .invalid = "say which pane" };
-            return .{ .agent_stopped = s.pane };
+            return .{ .agent_stopped = .{ .pane = s.pane, .restarting = s.restarting } };
         }
         if (std.mem.eql(u8, word, "send")) {
             const s = parseArg(Send, arena, rest) orelse return .{ .invalid = "this request needs {\"text\": \"...\"}" };
@@ -351,9 +359,9 @@ pub const Request = union(enum) {
                 try w.writeAll("pr-draft ");
                 try std.json.Stringify.value(d, .{}, w);
             },
-            .agent_stopped => |pane| {
+            .agent_stopped => |s| {
                 try w.writeAll("agent-stopped ");
-                try std.json.Stringify.value(.{ .pane = pane }, .{}, w);
+                try std.json.Stringify.value(s, .{}, w);
             },
             .invalid => unreachable, // only parse makes these
         }
@@ -705,13 +713,16 @@ test "request: sender and send, with the sender passed along" {
     try testing.expectEqual(@as(u32, 3), Request.parse(a, "sender {\"pane\":3}").?.sender);
     try testing.expectEqual(@as(u32, 0), Request.parse(a, "sender {}").?.sender);
     try testing.expect(Request.parse(a, "sender").? == .invalid);
-    try testing.expectEqual(@as(u32, 4), Request.parse(a, "agent-stopped {\"pane\":4}").?.agent_stopped);
+    const stopped = Request.parse(a, "agent-stopped {\"pane\":4}").?.agent_stopped;
+    try testing.expectEqual(@as(u32, 4), stopped.pane);
+    try testing.expect(!stopped.restarting);
+    try testing.expect(Request.parse(a, "agent-stopped {\"pane\":4,\"restarting\":true}").?.agent_stopped.restarting);
     try testing.expect(Request.parse(a, "agent-stopped {}").? == .invalid);
     try testing.expect(Request.parse(a, "agent-stopped").? == .invalid);
     var line_buf: [64]u8 = undefined;
     var line: std.Io.Writer = .fixed(&line_buf);
-    try (Request{ .agent_stopped = 4 }).write(&line);
-    try testing.expectEqualStrings("agent-stopped {\"pane\":4}\n", line.buffered());
+    try (Request{ .agent_stopped = .{ .pane = 4, .restarting = true } }).write(&line);
+    try testing.expectEqualStrings("agent-stopped {\"pane\":4,\"restarting\":true}\n", line.buffered());
 
     const s = Request.parse(a, "send {\"to\":2,\"text\":\"\\nhi\\n\",\"from\":{\"pid\":5,\"name\":\"app\",\"pane\":3,\"number\":1,\"role\":\"agent\",\"hops\":2}}").?.send;
     try testing.expectEqual(@as(u32, 2), s.to);
@@ -783,7 +794,7 @@ test "request: pr and pr-draft round-trip, and a bad draft says why" {
 }
 
 test "request: only run, shell, handoff-save, pr and agent-stopped need to come from the window itself" {
-    try testing.expect((Request{ .agent_stopped = 1 }).ownWindowOnly());
+    try testing.expect((Request{ .agent_stopped = .{ .pane = 1 } }).ownWindowOnly());
     try testing.expect((Request{ .pr = 0 }).ownWindowOnly());
     try testing.expect((Request{ .pr_draft = .{ .title = "x" } }).ownWindowOnly());
     try testing.expect((Request{ .shell = .{ .command = "ls" } }).ownWindowOnly());

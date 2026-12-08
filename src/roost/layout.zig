@@ -317,6 +317,12 @@ pub const Workspace = struct {
         return self.t.agentStopped(pane);
     }
 
+    /// The agent in Agent pane `pane` starts again. See
+    /// `Tree.agentRestarting`.
+    pub fn agentRestarting(self: *Workspace, pane: u32) void {
+        self.t.agentRestarting(pane);
+    }
+
     /// Every Agent pane's session, for a reload to resume. See
     /// `Tree.agentSessions`.
     pub fn agentSessions(self: *Workspace, buf: []u8) []const u8 {

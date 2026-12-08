@@ -321,6 +321,10 @@ What each pane runs is plain data too: the Agent pane's resume command
   resets the pane's agent state, so a reload doesn't wait on a turn that
   will never end, and answers with the pane's session: the one its hooks
   reported last, which a fresh pane didn't have when its command was made.
+  It also marks the pane `stopped`, which holds text for the agent
+  (`roost send`, an action's output): typed into the question, it would
+  answer it. Once the question is answered, `roost agent-stopped
+  --restarting` clears the mark, as does any hook the agent reports.
   Before asking, the shell runs `stty sane` and switches off the keyboard
   and mouse modes a crashed agent may leave on, or Enter wouldn't reach
   `read`. It traps SIGINT with a handler, so Ctrl+C meant for the agent

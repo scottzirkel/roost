@@ -448,6 +448,10 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             /// by side, each with its own badge. Left at its default for every
             /// other role.
             agent: detect.Tracker = .{},
+            /// The agent ended with an error, and the pane's shell asks
+            /// whether to start it again (`resume.command`). Held text waits
+            /// meanwhile: typed into that question, it would answer it.
+            stopped: bool = false,
             /// The rules for reading this pane's screen, chosen from its
             /// launch command, so panes running different agent CLIs coexist.
             manifest: *const detect.Manifest = &detect.generic,
@@ -834,6 +838,8 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
         pub fn reportStatus(self: *Self, pane: ?u32, status: AgentStatus) ?*Node {
             const node = self.agentFor(pane) orelse return null;
             node.leaf.agent.report(status.toDetect());
+            // A hook ran, so an agent runs again.
+            node.leaf.stopped = false;
             return node;
         }
 
@@ -841,14 +847,23 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
         /// asks whether to start it again (`resume.command`). Nothing runs
         /// there now, so what its hooks last said no longer holds: the pane
         /// starts over as a new one would, idle and read from its screen
-        /// until the agent's hooks report again. Returns the pane, whose
-        /// session is the conversation to pick back up, or null when it
-        /// isn't an Agent pane.
+        /// until the agent's hooks report again. Held text waits until
+        /// `agentRestarting`. Returns the pane, whose session is the
+        /// conversation to pick back up, or null when it isn't an Agent
+        /// pane.
         pub fn agentStopped(self: *Self, pane: u32) ?*Node {
             const node = self.byId(pane) orelse return null;
             if (node.leaf.role != .agent) return null;
             node.leaf.agent = .{};
+            node.leaf.stopped = true;
             return node;
+        }
+
+        /// The question after `agentStopped` was answered, and the agent
+        /// starts again, so held text can go to it once it's free.
+        pub fn agentRestarting(self: *Self, pane: u32) void {
+            const node = self.byId(pane) orelse return;
+            if (node.leaf.role == .agent) node.leaf.stopped = false;
         }
 
         /// Remember the Claude session an Agent pane's hooks reported. The
@@ -1646,6 +1661,13 @@ test "hook events land on the Agent pane they name" {
     try testing.expect(!a2.leaf.agent.hooked);
     try testing.expectEqual(detect.State.idle, a2.leaf.agent.state);
     try testing.expectEqualStrings("abc-1", a2.leaf.session.get());
+    try testing.expect(a2.leaf.stopped);
+    t.agentRestarting(a2.leaf.id);
+    try testing.expect(!a2.leaf.stopped);
+    // A hook reporting means an agent runs again, whatever the shell said.
+    _ = t.agentStopped(a2.leaf.id);
+    _ = t.reportStatus(a2.leaf.id, .working);
+    try testing.expect(!a2.leaf.stopped);
     try testing.expect(t.agentStopped(shell.leaf.id) == null);
     try testing.expect(t.agentStopped(99) == null);
 }

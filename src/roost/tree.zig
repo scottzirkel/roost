@@ -1086,6 +1086,9 @@ pub const Tree = struct {
                 .scratchpad => continue,
             };
             if (!term.hasLiveProcess()) continue;
+            // Its shell is asking whether to start the agent again, and
+            // would read the text as the answer.
+            if (leaf.stopped) continue;
             if (leaf.held.len > 0 or leaf.restart.pending()) clearEmptyDraft(self.alloc, leaf, term);
             // Starting over from a handoff goes first; held text waits for
             // the new conversation.
@@ -1474,6 +1477,12 @@ pub const Tree = struct {
         const node = self.panes.agentStopped(pane) orelse return "";
         refreshAgentLabel(&node.leaf);
         return node.leaf.session.get();
+    }
+
+    /// The question after `agentStopped` was answered: the agent starts
+    /// again, and held text can go to it once it's free.
+    pub fn agentRestarting(self: *Tree, pane: u32) void {
+        self.panes.agentRestarting(pane);
     }
 
     /// Whether an Agent pane's session changed since the last call.

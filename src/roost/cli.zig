@@ -316,7 +316,7 @@ pub fn run(args: []const [:0]const u8) u8 {
     } else if (std.mem.eql(u8, cmd, "reload"))
         reload(a, rest, socketDir(), paneSocket(), &out.interface, &err.interface)
     else if (std.mem.eql(u8, cmd, "agent-stopped"))
-        agentStopped(a, paneSocket(), paneId(), &out.interface)
+        agentStopped(a, rest, paneSocket(), paneId(), &out.interface)
     else if (std.mem.eql(u8, cmd, "reopen")) code: {
         // Started by `close --all --reopen` from a pane: first wait for that
         // pane's window to close, or it would count as open and be skipped.
@@ -330,20 +330,25 @@ pub fn run(args: []const [:0]const u8) u8 {
 
 /// `roost agent-stopped`: an Agent pane's shell runs it when the agent ends
 /// with an error (`core/resume.zig`). It tells the window at `sock`, so it
-/// stops waiting on that agent, and prints the conversation to pick back
-/// up, if the window names one. Not for people, so it isn't in `isCommand`
-/// or `roost --help`, and the pane runs it by its full path, not through
-/// `scripts/roost-launch`. Quiet when it fails: the shell then uses the
-/// conversation the pane started with.
-fn agentStopped(a: std.mem.Allocator, sock: ?[]const u8, pane: u32, out: *std.Io.Writer) u8 {
+/// stops waiting on that agent and holds text for it, and prints the
+/// conversation to pick back up, if the window names one. With
+/// `--restarting`, once the question is answered, it says the agent starts
+/// again. Not for people, so it isn't in `isCommand` or `roost --help`, and
+/// the pane runs it by its full path, not through `scripts/roost-launch`.
+/// Quiet when it fails: the shell then uses the conversation the pane
+/// started with.
+fn agentStopped(a: std.mem.Allocator, args: []const [:0]const u8, sock: ?[]const u8, pane: u32, out: *std.Io.Writer) u8 {
     const path = sock orelse return 1;
     if (pane == 0) return 1;
+    const restarting = args.len == 1 and std.mem.eql(u8, args[0], "--restarting");
+    if (args.len > 0 and !restarting) return 2;
     var line: std.Io.Writer.Allocating = .init(a);
-    (control.Request{ .agent_stopped = pane }).write(&line.writer) catch return 1;
+    (control.Request{ .agent_stopped = .{ .pane = pane, .restarting = restarting } }).write(&line.writer) catch return 1;
     const raw = ask(a, path, line.written(), answer_timeout_ms) catch return 1;
     const reply_line = std.mem.trim(u8, raw, " \t\r\n");
     if (reply_line.len == 0) return 1;
     const r = control.Reply.parse(a, reply_line) catch return 1;
+    if (restarting) return if (r.ok orelse false) 0 else 1;
     const session = r.text orelse return 1;
     // Only a session id, which goes on the agent's command line.
     if (!hook_msg.validSession(session)) return 0;
@@ -1849,7 +1854,7 @@ test "agent-stopped: prints the window's conversation, and only an id" {
     const path = try std.fs.path.join(a, &.{ dir, "roost-1.sock" });
     const fd = try listen(path);
     defer posix.close(fd);
-    const want = "agent-stopped {\"pane\":3}\n";
+    const want = "agent-stopped {\"pane\":3,\"restarting\":false}\n";
     const cases = .{
         .{ "{\"text\":\"abc-123\"}\n", "abc-123\n", @as(u8, 0) },
         .{ "{\"text\":\"\"}\n", "", @as(u8, 0) },
@@ -1861,7 +1866,7 @@ test "agent-stopped: prints the window's conversation, and only an id" {
         const t = try std.Thread.spawn(.{}, fakeWindow, .{ fd, want, c[0] });
         var buf: [64]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buf);
-        const code = agentStopped(a, path, 3, &out);
+        const code = agentStopped(a, &.{}, path, 3, &out);
         t.join();
         try testing.expectEqual(c[2], code);
         try testing.expectEqualStrings(c[1], out.buffered());
@@ -1869,8 +1874,15 @@ test "agent-stopped: prints the window's conversation, and only an id" {
     // Outside a pane, nothing to ask.
     var buf: [8]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
-    try testing.expectEqual(@as(u8, 1), agentStopped(a, null, 3, &out));
-    try testing.expectEqual(@as(u8, 1), agentStopped(a, path, 0, &out));
+    try testing.expectEqual(@as(u8, 1), agentStopped(a, &.{}, null, 3, &out));
+    try testing.expectEqual(@as(u8, 1), agentStopped(a, &.{}, path, 0, &out));
+    try testing.expectEqual(@as(u8, 2), agentStopped(a, &.{"--now"}, path, 3, &out));
+    // Once the question is answered.
+    const t = try std.Thread.spawn(.{}, fakeWindow, .{ fd, "agent-stopped {\"pane\":3,\"restarting\":true}\n", "{\"ok\":true}\n" });
+    const code = agentStopped(a, &.{"--restarting"}, path, 3, &out);
+    t.join();
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqualStrings("", out.buffered());
 }
 
 /// Run `roost handoff` like `scratchAgainst`.

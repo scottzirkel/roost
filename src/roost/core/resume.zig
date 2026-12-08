@@ -212,7 +212,9 @@ const tty_reset = "\\033[<u\\033[>4m\\033[?2004l\\033[?1000l\\033[?1002l\\033[?1
 /// After the agent ends: while it ended with an error, ask whether to start
 /// it again, picking its conversation back up, or a new one. Ctrl+D closes
 /// the pane. `stty sane` undoes the raw mode a crashed agent leaves behind,
-/// or Enter would never end the line.
+/// or Enter would never end the line. The window hears when it stops and
+/// when it starts again (`roost agent-stopped`), and holds text for the
+/// agent in between, which would otherwise answer the question.
 fn keepGoing(w: *std.Io.Writer, cmd: []const u8, rule: ?*const Rule, roost_exe: []const u8) std.Io.Writer.Error!void {
     try w.writeAll("; roost_code=$?; while [ \"$roost_code\" -ne 0 ] && [ \"$roost_code\" -ne 130 ]; do roost_s=");
     if (roost_exe.len > 0) {
@@ -223,11 +225,15 @@ fn keepGoing(w: *std.Io.Writer, cmd: []const u8, rule: ?*const Rule, roost_exe: 
     try w.writeAll("; [ -n \"$roost_s\" ] || roost_s=$roost_saved; stty sane 2>/dev/null; printf '" ++ tty_reset ++
         "\\nThe agent stopped (exit code %s).\\n  Enter: start it again");
     const r = rule orelse {
-        try w.print("\\n  Ctrl+D: close this pane\\n> ' \"$roost_code\"; read -r roost_answer || exit 0; {s}; roost_code=$?; done", .{cmd});
+        try w.writeAll("\\n  Ctrl+D: close this pane\\n> ' \"$roost_code\"; read -r roost_answer || exit 0; ");
+        try restarting(w, roost_exe);
+        try w.print("{s}; roost_code=$?; done", .{cmd});
         return;
     };
-    try w.print(", picking its conversation back up\\n  n: start a new conversation\\n  Ctrl+D: close this pane\\n> ' \"$roost_code\"; " ++
-        "read -r roost_answer || exit 0; case \"$roost_answer\" in [nN]*) roost_saved=; {s} ;; " ++
+    try w.writeAll(", picking its conversation back up\\n  n: start a new conversation\\n  Ctrl+D: close this pane\\n> ' \"$roost_code\"; " ++
+        "read -r roost_answer || exit 0; ");
+    try restarting(w, roost_exe);
+    try w.print("case \"$roost_answer\" in [nN]*) roost_saved=; {s} ;; " ++
         "*) case \"$roost_s\" in '') {s} ;; ", .{ cmd, cmd });
     if (r.by_id.len > 0) {
         try w.print("{s}) roost_resume {s} ;; *) roost_resume {s} \"$roost_s\" ;; ", .{ last, r.continue_last, r.by_id });
@@ -235,6 +241,13 @@ fn keepGoing(w: *std.Io.Writer, cmd: []const u8, rule: ?*const Rule, roost_exe: 
         try w.print("*) roost_resume {s} ;; ", .{r.continue_last});
     }
     try w.writeAll("esac ;; esac; roost_code=$?; done");
+}
+
+/// Tell the window the agent starts again, when there's a Roost to ask.
+fn restarting(w: *std.Io.Writer, roost_exe: []const u8) std.Io.Writer.Error!void {
+    if (roost_exe.len == 0) return;
+    try nvim.shellQuote(w, roost_exe);
+    try w.writeAll(" agent-stopped --restarting >/dev/null 2>&1; ");
 }
 
 /// `<cmd> "<first message>"`, where the shell reads the message from the
@@ -395,7 +408,9 @@ test "command: asks the window which conversation to pick back up" {
     var buf: [2048]u8 = undefined;
     const cmd = command(&buf, "claude", .{}, "/opt/it's/roost").?;
     try testing.expect(has(cmd, "roost_s=$('/opt/it'\\''s/roost' agent-stopped 2>/dev/null); [ -n \"$roost_s\" ] || roost_s=$roost_saved;"));
+    try testing.expect(has(cmd, "read -r roost_answer || exit 0; '/opt/it'\\''s/roost' agent-stopped --restarting >/dev/null 2>&1; case "));
     try testing.expect(has(cmd, "last) roost_resume --continue ;; *) roost_resume --resume \"$roost_s\" ;; esac"));
+    try testing.expect(!has(command(&buf, "claude", .{}, "").?, "--restarting"));
     try testing.expect(has(command(&buf, "claude", .{}, "").?, "do roost_s=; [ -n"));
 }
 
@@ -408,7 +423,7 @@ test "command: an agent that stops with an error keeps the pane" {
     const scripts = .{
         .{ "claude", "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done; echo\nd=$(dirname \"$0\"); code=$(head -n 1 \"$d/codes\"); " ++
             "tail -n +2 \"$d/codes\" > \"$d/codes.next\"; mv \"$d/codes.next\" \"$d/codes\"; exit \"${code:-0}\"\n" },
-        .{ "roost", "#!/bin/sh\n[ \"$1\" = agent-stopped ] && echo def-456\n" },
+        .{ "roost", "#!/bin/sh\n[ \"$1 $2\" = \"agent-stopped \" ] && echo def-456\n[ \"$2\" = --restarting ] && echo restarting >> \"$(dirname \"$0\")/told\"\nexit 0\n" },
     };
     inline for (scripts) |s| {
         try tmp.dir.writeFile(sys.io(), .{ .sub_path = s[0], .data = s[1] });
@@ -426,7 +441,7 @@ test "command: an agent that stops with an error keeps the pane" {
     const roost = try std.fs.path.join(testing.allocator, &.{ dir, "roost" });
     defer testing.allocator.free(roost);
 
-    const Case = struct { start: Start, exe: []const u8 = "", codes: []const u8, input: []const u8, out: []const u8 };
+    const Case = struct { start: Start, exe: []const u8 = "", codes: []const u8, input: []const u8, out: []const u8, told: usize = 0 };
     const stopped = "The agent stopped (exit code 3).";
     const cases = [_]Case{
         // A normal quit closes the pane, as does Ctrl+C's 130.
@@ -434,8 +449,8 @@ test "command: an agent that stops with an error keeps the pane" {
         .{ .start = .{}, .codes = "130\n", .input = "\n", .out = "\n" },
         // Stopped: Enter starts it again, resuming what it had.
         .{ .start = .{ .session = "abc-123" }, .codes = "3\n0\n", .input = "\n", .out = "> [--resume][abc-123]\n" },
-        // The window's answer wins.
-        .{ .start = .{ .session = "abc-123" }, .exe = roost, .codes = "3\n0\n", .input = "\n", .out = "> [--resume][def-456]\n" },
+        // The window's answer wins, and it hears the agent start again.
+        .{ .start = .{ .session = "abc-123" }, .exe = roost, .codes = "3\n0\n", .input = "\n", .out = "> [--resume][def-456]\n", .told = 1 },
         // "n" starts a new conversation; Ctrl+D closes the pane.
         .{ .start = .{ .session = "abc-123" }, .codes = "3\n0\n", .input = "n\n", .out = "> \n" },
         .{ .start = .{ .session = "abc-123" }, .codes = "3\n", .input = "", .out = "> " },
@@ -458,6 +473,10 @@ test "command: an agent that stops with an error keeps the pane" {
         const asks = std.mem.count(u8, out, stopped);
         const want: usize = std.mem.count(u8, c.codes, "3\n");
         try testing.expectEqual(want, asks);
+        var told_buf: [64]u8 = undefined;
+        const told = tmp.dir.readFile(sys.io(), "told", &told_buf) catch "";
+        try testing.expectEqual(c.told, std.mem.count(u8, told, "restarting"));
+        tmp.dir.deleteFile(sys.io(), "told") catch {};
     }
 }
 
