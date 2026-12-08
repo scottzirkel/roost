@@ -247,7 +247,9 @@ What each pane runs is plain data too: the Agent pane's resume command
   floats the focused pane: out of the layout (`unhang`), into the overlay,
   showing. Not the only pane, and not when its role has a pop-up already.
 - **Panes close when their process exits.** Closing the last pane quits.
-  A pop-up's process exiting closes the pop-up only.
+  A pop-up's process exiting closes the pop-up only. An Agent pane's
+  process is the shell that runs the agent, which closes only on a normal
+  quit (see "An agent that stops keeps its pane" below).
 - **Ctrl+Z in an Agent pane is Claude Code's undo.** Ctrl+Z would suspend
   `claude` with no shell to resume it. A capture-phase key handler sends byte
   `0x1F` (Claude's undo) instead. Other panes keep normal suspend.
@@ -300,9 +302,30 @@ What each pane runs is plain data too: the Agent pane's resume command
   soon as a conversation starts or is resumed; without it, a reload before the
   first prompt would have no session to resume. Reload passes the sessions to the
   new image in `ROOST_RESUME_SESSIONS`, one per Agent pane in tree order. The
-  restored panes then start `claude --resume <id> || claude`, so a session
-  Claude can't find falls back to a fresh one instead of closing the pane. The
-  variable is cleared at startup, so new windows and later panes start fresh.
+  restored panes then start `claude --resume <id>`, and start a new
+  conversation instead when that fails within 10 seconds (`resume_grace_s`
+  in `core/resume.zig`), so a session Claude can't find doesn't leave the
+  pane asking. The variable is cleared at startup, so new windows and later
+  panes start fresh.
+- **An agent that stops keeps its pane.** The Agent pane's shell outlives
+  the agent (no `exec`). When the agent ends with an error, the shell runs
+  `roost agent-stopped`, then asks: Enter starts it again, picking its
+  conversation back up, `n` starts a new one, and Ctrl+D closes the pane.
+  Exit code 0 and Ctrl+C's 130 are a normal quit and close the pane as
+  before. WHY: a closed pane is saved out of the layout at once, so a crash,
+  or an install that broke under the agent (2026-12-08: an Omarchy update
+  swapped how Claude is installed), used to drop every Agent pane and its
+  conversation, and the next open had nothing to resume. `roost
+  agent-stopped` is a hidden command the pane runs by Roost's full path
+  (`session_client.exePath`). It sends the `agent-stopped` request, which
+  resets the pane's agent state, so a reload doesn't wait on a turn that
+  will never end, and answers with the pane's session: the one its hooks
+  reported last, which a fresh pane didn't have when its command was made.
+  Before asking, the shell runs `stty sane` and switches off the keyboard
+  and mouse modes a crashed agent may leave on, or Enter wouldn't reach
+  `read`. It traps SIGINT with a handler, so Ctrl+C meant for the agent
+  doesn't end the shell, while the agent, which a handler isn't passed on
+  to, still gets it.
 - **Other agents resume without a session id.** They have no hooks to report
   one, so once screen reading sees an Agent pane's agent working, the pane
   saves `last` as its session (`noteConversation` in `core/pane_tree.zig`).

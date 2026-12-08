@@ -461,6 +461,7 @@ pub const Server = struct {
                 } }).write(w);
             },
             .send => |s| try self.replySend(s, w),
+            .agent_stopped => |pane| try (control.Reply{ .text = self.workspace.agentStopped(pane) }).write(w),
             .invalid => |why| try (control.Reply{ .@"error" = why }).write(w),
             .output, .actions, .run, .open, .shell, .close, .reload, .handoff_save, .pr, .pr_draft => unreachable, // answered by the host
         }

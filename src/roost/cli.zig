@@ -36,6 +36,7 @@ const posix = @import("core/posix.zig");
 const control = @import("core/control.zig");
 const agent_msg = @import("core/agent_msg.zig");
 const resume_core = @import("core/resume.zig");
+const hook_msg = @import("core/hook_msg.zig");
 const handoff = @import("core/handoff.zig");
 const pull_request = @import("core/pull_request.zig");
 const hypr = @import("hypr.zig");
@@ -244,7 +245,9 @@ const watch_interval_ms = 1000;
 /// when the arguments don't start with a command and the window should start.
 pub fn command() ?u8 {
     const argv = sys.args();
-    if (argv.len < 2 or !isCommand(std.mem.span(argv[1]))) return null;
+    if (argv.len < 2) return null;
+    const word = std.mem.span(argv[1]);
+    if (!isCommand(word) and !std.mem.eql(u8, word, "agent-stopped")) return null;
     const args = std.heap.page_allocator.alloc([:0]const u8, argv.len - 1) catch return 1;
     for (argv[1..], args) |arg, *out| out.* = std.mem.span(arg);
     return run(args);
@@ -312,6 +315,8 @@ pub fn run(args: []const [:0]const u8) u8 {
         break :code closeAll(a, rest, socketDir(), paneSocket(), closedFile(a), tty, &out.interface, &err.interface, pidGone, where, .{ .now = reopenNow, .later = reopenLater });
     } else if (std.mem.eql(u8, cmd, "reload"))
         reload(a, rest, socketDir(), paneSocket(), &out.interface, &err.interface)
+    else if (std.mem.eql(u8, cmd, "agent-stopped"))
+        agentStopped(a, paneSocket(), paneId(), &out.interface)
     else if (std.mem.eql(u8, cmd, "reopen")) code: {
         // Started by `close --all --reopen` from a pane: first wait for that
         // pane's window to close, or it would count as open and be skipped.
@@ -321,6 +326,29 @@ pub fn run(args: []const [:0]const u8) u8 {
         status(rest, &out.interface, &err.interface);
     out.interface.flush() catch return 1;
     return code;
+}
+
+/// `roost agent-stopped`: an Agent pane's shell runs it when the agent ends
+/// with an error (`core/resume.zig`). It tells the window at `sock`, so it
+/// stops waiting on that agent, and prints the conversation to pick back
+/// up, if the window names one. Not for people, so it isn't in `isCommand`
+/// or `roost --help`, and the pane runs it by its full path, not through
+/// `scripts/roost-launch`. Quiet when it fails: the shell then uses the
+/// conversation the pane started with.
+fn agentStopped(a: std.mem.Allocator, sock: ?[]const u8, pane: u32, out: *std.Io.Writer) u8 {
+    const path = sock orelse return 1;
+    if (pane == 0) return 1;
+    var line: std.Io.Writer.Allocating = .init(a);
+    (control.Request{ .agent_stopped = pane }).write(&line.writer) catch return 1;
+    const raw = ask(a, path, line.written(), answer_timeout_ms) catch return 1;
+    const reply_line = std.mem.trim(u8, raw, " \t\r\n");
+    if (reply_line.len == 0) return 1;
+    const r = control.Reply.parse(a, reply_line) catch return 1;
+    const session = r.text orelse return 1;
+    // Only a session id, which goes on the agent's command line.
+    if (!hook_msg.validSession(session)) return 0;
+    out.print("{s}\n", .{session}) catch return 1;
+    return 0;
 }
 
 /// `roost scratch read|append|replace|clear` against the window at `sock`
@@ -1807,6 +1835,42 @@ fn scratchAgainst(
     const t = try std.Thread.spawn(.{}, fakeWindow, .{ fd, want, reply });
     defer t.join();
     return scratch(a, args, path, stdin, out, err);
+}
+
+test "agent-stopped: prints the window's conversation, and only an id" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
+    if (dir.len + "/roost-1.sock".len >= 108) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ dir, "roost-1.sock" });
+    const fd = try listen(path);
+    defer posix.close(fd);
+    const want = "agent-stopped {\"pane\":3}\n";
+    const cases = .{
+        .{ "{\"text\":\"abc-123\"}\n", "abc-123\n", @as(u8, 0) },
+        .{ "{\"text\":\"\"}\n", "", @as(u8, 0) },
+        .{ "{\"text\":\"$(rm -rf ~)\"}\n", "", @as(u8, 0) },
+        // An older window closes without a word.
+        .{ "", "", @as(u8, 1) },
+    };
+    inline for (cases) |c| {
+        const t = try std.Thread.spawn(.{}, fakeWindow, .{ fd, want, c[0] });
+        var buf: [64]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        const code = agentStopped(a, path, 3, &out);
+        t.join();
+        try testing.expectEqual(c[2], code);
+        try testing.expectEqualStrings(c[1], out.buffered());
+    }
+    // Outside a pane, nothing to ask.
+    var buf: [8]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    try testing.expectEqual(@as(u8, 1), agentStopped(a, null, 3, &out));
+    try testing.expectEqual(@as(u8, 1), agentStopped(a, path, 0, &out));
 }
 
 /// Run `roost handoff` like `scratchAgainst`.

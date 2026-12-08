@@ -563,8 +563,9 @@ pub const Tree = struct {
     fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8, own_dir: ?[:0]const u8, history: ?[]const u8, live: *bool) Pane {
         const cwd = own_dir orelse self.cwd;
         // Ghostty copies the command, so a stack buffer is enough. Room for
-        // the question with a handoff (`resume_cmd.command`).
-        var cmd_buf: [4096]u8 = undefined;
+        // the question with a handoff, and what follows when the agent
+        // stops (`resume_cmd.command`).
+        var cmd_buf: [8192]u8 = undefined;
         var files_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer files_arena.deinit();
         // yazi at the folder's `files-dir` and sort (see
@@ -578,7 +579,7 @@ pub const Tree = struct {
             // Agent runs the resolved agent command (e.g. `claude`) if we have
             // one; otherwise it falls back to the user's default shell (null).
             .agent => agent: {
-                const cmd: ?[:0]const u8 = if (self.agent_cmd) |c| resume_cmd.command(&cmd_buf, c, start) orelse c else null;
+                const cmd: ?[:0]const u8 = if (self.agent_cmd) |c| resume_cmd.command(&cmd_buf, c, start, session_client.exePath() orelse "") orelse c else null;
                 // In the session server, the pane runs the relay, which
                 // starts the command only if the session isn't running.
                 var relay: session_client.Argv = .{};
@@ -1462,6 +1463,17 @@ pub const Tree = struct {
     /// Remember the Claude session an Agent pane's hooks reported.
     pub fn setAgentSession(self: *Tree, pane: ?u32, session: []const u8) void {
         self.panes.setAgentSession(pane, session);
+    }
+
+    /// The agent in Agent pane `pane` ended with an error, and the pane asks
+    /// whether to start it again (`resume_cmd.command`): clear what its
+    /// hooks last said, so a reload doesn't wait on it, and return the
+    /// conversation to pick back up, or "" when there's none. The slice
+    /// lives in the pane.
+    pub fn agentStopped(self: *Tree, pane: u32) []const u8 {
+        const node = self.panes.agentStopped(pane) orelse return "";
+        refreshAgentLabel(&node.leaf);
+        return node.leaf.session.get();
     }
 
     /// Whether an Agent pane's session changed since the last call.

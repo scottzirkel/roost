@@ -837,6 +837,20 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             return node;
         }
 
+        /// The agent in this Agent pane ended with an error, and the pane
+        /// asks whether to start it again (`resume.command`). Nothing runs
+        /// there now, so what its hooks last said no longer holds: the pane
+        /// starts over as a new one would, idle and read from its screen
+        /// until the agent's hooks report again. Returns the pane, whose
+        /// session is the conversation to pick back up, or null when it
+        /// isn't an Agent pane.
+        pub fn agentStopped(self: *Self, pane: u32) ?*Node {
+            const node = self.byId(pane) orelse return null;
+            if (node.leaf.role != .agent) return null;
+            node.leaf.agent = .{};
+            return node;
+        }
+
         /// Remember the Claude session an Agent pane's hooks reported. The
         /// latest wins: `/clear` starts a new one.
         pub fn setAgentSession(self: *Self, pane: ?u32, session: []const u8) void {
@@ -1624,6 +1638,16 @@ test "hook events land on the Agent pane they name" {
     // No pane id: the first Agent pane.
     try testing.expectEqual(a1, t.agentFor(null).?);
     try testing.expectEqual(detect.State.blocked, t.agentAttention());
+
+    // A stopped agent no longer counts, keeps its conversation, and is read
+    // from its screen until its hooks report again.
+    t.setAgentSession(a2.leaf.id, "abc-1");
+    try testing.expectEqual(a2, t.agentStopped(a2.leaf.id).?);
+    try testing.expect(!a2.leaf.agent.hooked);
+    try testing.expectEqual(detect.State.idle, a2.leaf.agent.state);
+    try testing.expectEqualStrings("abc-1", a2.leaf.session.get());
+    try testing.expect(t.agentStopped(shell.leaf.id) == null);
+    try testing.expect(t.agentStopped(99) == null);
 }
 
 test "the task shown is the most urgent agent's" {

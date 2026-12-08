@@ -311,6 +311,12 @@ pub const Workspace = struct {
         self.t.setAgentSession(pane, session);
     }
 
+    /// The agent in Agent pane `pane` stopped with an error. Returns the
+    /// conversation to pick back up. See `Tree.agentStopped`.
+    pub fn agentStopped(self: *Workspace, pane: u32) []const u8 {
+        return self.t.agentStopped(pane);
+    }
+
     /// Every Agent pane's session, for a reload to resume. See
     /// `Tree.agentSessions`.
     pub fn agentSessions(self: *Workspace, buf: []u8) []const u8 {

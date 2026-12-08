@@ -129,62 +129,125 @@ pub const Start = struct {
     }
 };
 
+/// A resume that fails sooner than this, in seconds, found no conversation to
+/// pick up, so the agent starts a new one instead. A resume that ends with an
+/// error later is the agent stopping, which `command` asks about.
+pub const resume_grace_s = 10;
+
 /// The shell command for an Agent pane running `cmd`, started as `start`
 /// says, or null when it doesn't fit in `buf`. An agent with no `Rule`
 /// starts fresh. `start.session` must be a valid session id (letters,
-/// digits, dashes), which is safe in the shell as is. The questions run
-/// `exec` on the agent, so it's the pane's process whichever way it starts.
-pub fn command(buf: []u8, cmd: []const u8, start: Start) ?[:0]const u8 {
+/// digits, dashes).
+///
+/// When the agent ends with an error, the pane stays and asks whether to
+/// start it again. WHY: a pane whose program ends closes, and the layout is
+/// saved without it, so an agent that crashed, or an install that broke
+/// under it, used to take its pane and its saved conversation with it. A
+/// normal quit (exit code 0, or Ctrl+C's 130) still closes the pane. When
+/// it stops, the pane runs `roost agent-stopped` (`roost_exe`, or nothing
+/// when empty), which tells the window, so a reload doesn't wait on that
+/// agent, and prints the conversation to pick back up: the one the hooks
+/// reported last, else the one the pane started with.
+pub fn command(buf: []u8, cmd: []const u8, start: Start, roost_exe: []const u8) ?[:0]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    writeCommand(&w, cmd, start, roost_exe) catch return null;
+    w.writeByte(0) catch return null;
+    return buf[0 .. w.end - 1 :0];
+}
+
+fn writeCommand(w: *std.Io.Writer, cmd: []const u8, start: Start, roost_exe: []const u8) std.Io.Writer.Error!void {
     const rule = ruleFor(cmd);
-    const plain = std.fmt.bufPrintSentinel(buf, "{s}", .{cmd}, 0) catch null;
     var args_buf: [128]u8 = undefined;
     const args: ?[]const u8 = if (start.session.len == 0 or rule == null)
         null
     else
-        resumeArgs(&args_buf, rule.?, start.session) orelse return null;
+        resumeArgs(&args_buf, rule.?, start.session) orelse return error.WriteFailed;
     const h: ?Start.Handoff = if (rule != null and rule.?.first_message) start.handoff else null;
-    var from_buf: [1024]u8 = undefined;
-    const from: ?[]const u8 = if (h) |x| fromHandoff(&from_buf, cmd, x) orelse return null else null;
     var age_buf: [32]u8 = undefined;
     const age = if (h) |x| handoff.age(&age_buf, x.saved, x.now) else "";
 
-    return switch (start.mode) {
-        .fresh => plain,
-        .resume_now => if (args) |a|
-            std.fmt.bufPrintSentinel(buf, "{s} {s} || {s}", .{ cmd, a, cmd }, 0) catch null
-        else
-            plain,
-        .handoff => if (from) |f| std.fmt.bufPrintSentinel(buf, "{s}", .{f}, 0) catch null else plain,
-        .ask => if (args != null and from != null)
+    // The shell outlives the agent now, so Ctrl+C meant for the agent must
+    // not end it. A handler, not an ignore: an ignored signal stays ignored
+    // in the agent too.
+    try w.writeAll("trap : INT; roost_saved=");
+    try nvim.shellQuote(w, start.session);
+    try w.writeAll("; ");
+    // Resume with the arguments given; when that fails right away, start a
+    // new conversation instead, as there was none to resume. Not after
+    // Ctrl+C, which means quit.
+    if (rule != null) try w.print("roost_resume() {{ roost_t=$(date +%s); {s} \"$@\" && return 0; roost_c=$?; " ++
+        "[ $roost_c -ne 130 ] && [ $(($(date +%s) - roost_t)) -lt {d} ] || return $roost_c; {s}; }}; ", .{ cmd, resume_grace_s, cmd });
+
+    switch (start.mode) {
+        .fresh => try w.writeAll(cmd),
+        .resume_now => if (args) |a| try w.print("roost_resume {s}", .{a}) else try w.writeAll(cmd),
+        .handoff => if (h) |x| try fromHandoff(w, cmd, x) else try w.writeAll(cmd),
+        .ask => if (args != null and h != null) {
             // Enter resumes, "h" starts from the handoff, "n" starts fresh.
-            std.fmt.bufPrintSentinel(buf, "printf '\\nResume your last conversation in this pane?\\n  Enter: resume it\\n  h: start a new one from the handoff saved {s}\\n  n: start a new one\\n> '; read -r roost_answer; " ++
-                    "case \"$roost_answer\" in [nN]*) exec {s} ;; [hH]*) {s} ;; esac; {s} {s} || exec {s}", .{ age, cmd, from.?, cmd, args.?, cmd }, 0) catch null
-        else if (args) |a|
+            try w.print("printf '\\nResume your last conversation in this pane?\\n  Enter: resume it\\n  h: start a new one from the handoff saved {s}\\n  n: start a new one\\n> '; read -r roost_answer; " ++
+                "case \"$roost_answer\" in [nN]*) roost_saved=; {s} ;; [hH]*) roost_saved=; ", .{ age, cmd });
+            try fromHandoff(w, cmd, h.?);
+            try w.print(" ;; *) roost_resume {s} ;; esac", .{args.?});
+        } else if (args) |a| {
             // Enter resumes; "n" starts fresh.
-            std.fmt.bufPrintSentinel(buf, "printf '\\nResume your last conversation in this pane? [Y/n] '; read -r roost_answer; " ++
-                    "case \"$roost_answer\" in [nN]*) exec {s} ;; esac; {s} {s} || exec {s}", .{ cmd, cmd, a, cmd }, 0) catch null
-        else if (from) |f|
+            try w.print("printf '\\nResume your last conversation in this pane? [Y/n] '; read -r roost_answer; " ++
+                "case \"$roost_answer\" in [nN]*) roost_saved=; {s} ;; *) roost_resume {s} ;; esac", .{ cmd, a });
+        } else if (h) |x| {
             // Enter starts from the handoff; "n" starts fresh.
-            std.fmt.bufPrintSentinel(buf, "printf '\\nStart a new conversation from the handoff saved {s}? [Y/n] '; read -r roost_answer; " ++
-                    "case \"$roost_answer\" in [nN]*) exec {s} ;; esac; {s}", .{ age, cmd, f }, 0) catch null
-        else
-            plain,
-    };
+            try w.print("printf '\\nStart a new conversation from the handoff saved {s}? [Y/n] '; read -r roost_answer; " ++
+                "case \"$roost_answer\" in [nN]*) {s} ;; *) ", .{ age, cmd });
+            try fromHandoff(w, cmd, x);
+            try w.writeAll(" ;; esac");
+        } else try w.writeAll(cmd),
+    }
+    try keepGoing(w, cmd, rule, roost_exe);
 }
 
-/// `exec <cmd> "<first message>"`, where the shell reads the message from
-/// the handoff's file as the agent starts: `handoff.intro`, a blank line,
-/// then the handoff.
-fn fromHandoff(buf: []u8, cmd: []const u8, h: Start.Handoff) ?[]const u8 {
+/// Terminal modes an agent that crashed may have left on, switched off so
+/// the question after it reads keys as typed: the kitty keyboard protocol,
+/// xterm's modifyOtherKeys, bracketed paste and mouse reports. Then the
+/// cursor shows and colors reset.
+const tty_reset = "\\033[<u\\033[>4m\\033[?2004l\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?25h\\033[0m";
+
+/// After the agent ends: while it ended with an error, ask whether to start
+/// it again, picking its conversation back up, or a new one. Ctrl+D closes
+/// the pane. `stty sane` undoes the raw mode a crashed agent leaves behind,
+/// or Enter would never end the line.
+fn keepGoing(w: *std.Io.Writer, cmd: []const u8, rule: ?*const Rule, roost_exe: []const u8) std.Io.Writer.Error!void {
+    try w.writeAll("; roost_code=$?; while [ \"$roost_code\" -ne 0 ] && [ \"$roost_code\" -ne 130 ]; do roost_s=");
+    if (roost_exe.len > 0) {
+        try w.writeAll("$(");
+        try nvim.shellQuote(w, roost_exe);
+        try w.writeAll(" agent-stopped 2>/dev/null)");
+    }
+    try w.writeAll("; [ -n \"$roost_s\" ] || roost_s=$roost_saved; stty sane 2>/dev/null; printf '" ++ tty_reset ++
+        "\\nThe agent stopped (exit code %s).\\n  Enter: start it again");
+    const r = rule orelse {
+        try w.print("\\n  Ctrl+D: close this pane\\n> ' \"$roost_code\"; read -r roost_answer || exit 0; {s}; roost_code=$?; done", .{cmd});
+        return;
+    };
+    try w.print(", picking its conversation back up\\n  n: start a new conversation\\n  Ctrl+D: close this pane\\n> ' \"$roost_code\"; " ++
+        "read -r roost_answer || exit 0; case \"$roost_answer\" in [nN]*) roost_saved=; {s} ;; " ++
+        "*) case \"$roost_s\" in '') {s} ;; ", .{ cmd, cmd });
+    if (r.by_id.len > 0) {
+        try w.print("{s}) roost_resume {s} ;; *) roost_resume {s} \"$roost_s\" ;; ", .{ last, r.continue_last, r.by_id });
+    } else {
+        try w.print("*) roost_resume {s} ;; ", .{r.continue_last});
+    }
+    try w.writeAll("esac ;; esac; roost_code=$?; done");
+}
+
+/// `<cmd> "<first message>"`, where the shell reads the message from the
+/// handoff's file as the agent starts: `handoff.intro`, a blank line, then
+/// the handoff.
+fn fromHandoff(w: *std.Io.Writer, cmd: []const u8, h: Start.Handoff) std.Io.Writer.Error!void {
     var intro_buf: [256]u8 = undefined;
     const intro = handoff.intro(&intro_buf, h.saved, h.now);
-    var w: std.Io.Writer = .fixed(buf);
-    w.print("exec {s} \"$(printf '%s\\n\\n' ", .{cmd}) catch return null;
-    nvim.shellQuote(&w, intro) catch return null;
-    w.writeAll("; cat ") catch return null;
-    nvim.shellQuote(&w, h.path) catch return null;
-    w.writeAll(")\"") catch return null;
-    return w.buffered();
+    try w.print("{s} \"$(printf '%s\\n\\n' ", .{cmd});
+    try nvim.shellQuote(w, intro);
+    try w.writeAll("; cat ");
+    try nvim.shellQuote(w, h.path);
+    try w.writeAll(")\"");
 }
 
 /// The arguments that pick `session` back up: by its id when the agent
@@ -286,32 +349,116 @@ pub fn closedPath(arena: Allocator, state_home: ?[]const u8, home: ?[]const u8) 
 
 const testing = std.testing;
 
+fn has(haystack: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, haystack, needle) != null;
+}
+
 test "command: fresh, resume, or ask first" {
-    var buf: [512]u8 = undefined;
+    var buf: [2048]u8 = undefined;
     const id = "0b5c2f8e-1234-4abc-9def-000000000001";
-    try testing.expectEqualStrings("claude", command(&buf, "claude", .{ .session = id }).?);
-    try testing.expectEqualStrings("claude --resume " ++ id ++ " || claude", command(&buf, "claude", .{ .session = id, .mode = .resume_now }).?);
-    const ask = command(&buf, "claude --model x", .{ .session = id, .mode = .ask }).?;
-    try testing.expect(std.mem.indexOf(u8, ask, "[Y/n]") != null);
-    try testing.expect(std.mem.indexOf(u8, ask, "[nN]*) exec claude --model x ;;") != null);
-    try testing.expect(std.mem.endsWith(u8, ask, "claude --model x --resume " ++ id ++ " || exec claude --model x"));
+    const fresh = command(&buf, "claude", .{ .session = id }, "").?;
+    try testing.expect(std.mem.startsWith(u8, fresh, "trap : INT; roost_saved='" ++ id ++ "'; roost_resume() { "));
+    try testing.expect(has(fresh, "; }; claude; roost_code=$?; while "));
+    try testing.expect(has(command(&buf, "claude", .{ .session = id, .mode = .resume_now }, "").?, "; }; roost_resume --resume " ++ id ++ "; roost_code=$?"));
+    const ask = command(&buf, "claude --model x", .{ .session = id, .mode = .ask }, "").?;
+    try testing.expect(has(ask, "[Y/n]"));
+    try testing.expect(has(ask, "{ roost_t=$(date +%s); claude --model x \"$@\" && return 0;"));
+    try testing.expect(has(ask, "[nN]*) roost_saved=; claude --model x ;; *) roost_resume --resume " ++ id ++ " ;; esac; roost_code=$?"));
+    // The shell stays, so it can ask once the agent ends.
+    try testing.expect(!has(ask, "exec "));
     var tiny: [8]u8 = undefined;
-    try testing.expectEqual(@as(?[:0]const u8, null), command(&tiny, "claude", .{ .session = id, .mode = .ask }));
+    try testing.expectEqual(@as(?[:0]const u8, null), command(&tiny, "claude", .{ .session = id, .mode = .ask }, ""));
 }
 
 test "command: agents without hooks continue the last conversation" {
-    var buf: [512]u8 = undefined;
+    var buf: [2048]u8 = undefined;
     const now: Start = .{ .session = last, .mode = .resume_now };
-    try testing.expectEqualStrings("claude --continue || claude", command(&buf, "claude", now).?);
-    try testing.expectEqualStrings("codex -m o3 resume --last || codex -m o3", command(&buf, "codex -m o3", now).?);
-    try testing.expectEqualStrings("/usr/bin/opencode --continue || /usr/bin/opencode", command(&buf, "/usr/bin/opencode", now).?);
-    try testing.expectEqualStrings("gemini --resume latest || gemini", command(&buf, "gemini", now).?);
-    try testing.expectEqualStrings("amp threads continue --last || amp", command(&buf, "amp", now).?);
-    try testing.expect(std.mem.endsWith(u8, command(&buf, "crush", .{ .session = last, .mode = .ask }).?, "crush --continue || exec crush"));
+    try testing.expect(has(command(&buf, "claude", now, "").?, "}; roost_resume --continue; roost_code"));
+    const codex = command(&buf, "codex -m o3", now, "").?;
+    try testing.expect(has(codex, "}; roost_resume resume --last; roost_code"));
+    try testing.expect(has(codex, "codex -m o3 \"$@\" && return 0;"));
+    try testing.expect(has(codex, "*) case \"$roost_s\" in '') codex -m o3 ;; *) roost_resume resume --last ;; esac"));
+    try testing.expect(has(command(&buf, "/usr/bin/opencode", now, "").?, "}; roost_resume --continue; roost_code"));
+    try testing.expect(has(command(&buf, "gemini", now, "").?, "}; roost_resume --resume latest; roost_code"));
+    try testing.expect(has(command(&buf, "amp", now, "").?, "}; roost_resume threads continue --last; roost_code"));
+    try testing.expect(has(command(&buf, "crush", .{ .session = last, .mode = .ask }, "").?, "*) roost_resume --continue ;; esac; roost_code"));
     // A stray id for an agent that can't take one: still its last one.
-    try testing.expectEqualStrings("qwen --continue || qwen", command(&buf, "qwen", .{ .session = "abc-1", .mode = .resume_now }).?);
-    // An agent with no rule just starts.
-    try testing.expectEqualStrings("aider", command(&buf, "aider", now).?);
+    try testing.expect(has(command(&buf, "qwen", .{ .session = "abc-1", .mode = .resume_now }, "").?, "}; roost_resume --continue; roost_code"));
+    // An agent with no rule just starts, and starts again.
+    const aider = command(&buf, "aider", now, "").?;
+    try testing.expect(has(aider, "; aider; roost_code=$?; while "));
+    try testing.expect(has(aider, "read -r roost_answer || exit 0; aider; roost_code=$?; done"));
+    try testing.expect(!has(aider, "roost_resume"));
+}
+
+test "command: asks the window which conversation to pick back up" {
+    var buf: [2048]u8 = undefined;
+    const cmd = command(&buf, "claude", .{}, "/opt/it's/roost").?;
+    try testing.expect(has(cmd, "roost_s=$('/opt/it'\\''s/roost' agent-stopped 2>/dev/null); [ -n \"$roost_s\" ] || roost_s=$roost_saved;"));
+    try testing.expect(has(cmd, "last) roost_resume --continue ;; *) roost_resume --resume \"$roost_s\" ;; esac"));
+    try testing.expect(has(command(&buf, "claude", .{}, "").?, "do roost_s=; [ -n"));
+}
+
+test "command: an agent that stops with an error keeps the pane" {
+    // A fake `claude` that prints its args, then exits with the next code
+    // in `codes` (0 once they run out). A fake `roost` that names the
+    // conversation the window would.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const scripts = .{
+        .{ "claude", "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done; echo\nd=$(dirname \"$0\"); code=$(head -n 1 \"$d/codes\"); " ++
+            "tail -n +2 \"$d/codes\" > \"$d/codes.next\"; mv \"$d/codes.next\" \"$d/codes\"; exit \"${code:-0}\"\n" },
+        .{ "roost", "#!/bin/sh\n[ \"$1\" = agent-stopped ] && echo def-456\n" },
+    };
+    inline for (scripts) |s| {
+        try tmp.dir.writeFile(sys.io(), .{ .sub_path = s[0], .data = s[1] });
+        const f = try tmp.dir.openFile(sys.io(), s[0], .{});
+        defer f.close(sys.io());
+        try f.setPermissions(sys.io(), .fromMode(0o755));
+    }
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}:/usr/bin:/bin", .{dir});
+    defer testing.allocator.free(path);
+    try env.put("PATH", path);
+    const roost = try std.fs.path.join(testing.allocator, &.{ dir, "roost" });
+    defer testing.allocator.free(roost);
+
+    const Case = struct { start: Start, exe: []const u8 = "", codes: []const u8, input: []const u8, out: []const u8 };
+    const stopped = "The agent stopped (exit code 3).";
+    const cases = [_]Case{
+        // A normal quit closes the pane, as does Ctrl+C's 130.
+        .{ .start = .{}, .codes = "0\n", .input = "\n", .out = "\n" },
+        .{ .start = .{}, .codes = "130\n", .input = "\n", .out = "\n" },
+        // Stopped: Enter starts it again, resuming what it had.
+        .{ .start = .{ .session = "abc-123" }, .codes = "3\n0\n", .input = "\n", .out = "> [--resume][abc-123]\n" },
+        // The window's answer wins.
+        .{ .start = .{ .session = "abc-123" }, .exe = roost, .codes = "3\n0\n", .input = "\n", .out = "> [--resume][def-456]\n" },
+        // "n" starts a new conversation; Ctrl+D closes the pane.
+        .{ .start = .{ .session = "abc-123" }, .codes = "3\n0\n", .input = "n\n", .out = "> \n" },
+        .{ .start = .{ .session = "abc-123" }, .codes = "3\n", .input = "", .out = "> " },
+        // Nothing to resume: start it again, fresh. It asks again while it
+        // keeps failing.
+        .{ .start = .{}, .codes = "3\n3\n0\n", .input = "\n\n", .out = "> \n" },
+        // A resume that fails at once starts a new conversation, unasked,
+        // unless it ended with Ctrl+C.
+        .{ .start = .{ .session = "abc-123", .mode = .resume_now }, .codes = "1\n0\n", .input = "", .out = "[--resume][abc-123]\n\n" },
+        .{ .start = .{ .session = "abc-123", .mode = .resume_now }, .codes = "130\n0\n", .input = "", .out = "[--resume][abc-123]\n" },
+    };
+    for (cases) |c| {
+        try tmp.dir.writeFile(sys.io(), .{ .sub_path = "codes", .data = c.codes });
+        var buf: [4096]u8 = undefined;
+        const cmd = command(&buf, "claude", c.start, c.exe).?;
+        const out = try shOutput(&env, cmd, c.input, 8192);
+        defer testing.allocator.free(out);
+        errdefer std.debug.print("codes {s}input {s}got: {s}\n", .{ c.codes, c.input, out });
+        try testing.expect(std.mem.endsWith(u8, out, c.out));
+        const asks = std.mem.count(u8, out, stopped);
+        const want: usize = std.mem.count(u8, c.codes, "3\n");
+        try testing.expectEqual(want, asks);
+    }
 }
 
 test "ruleFor: by the program's name" {
@@ -374,8 +521,8 @@ test "command: the question runs in a real shell" {
     defer testing.allocator.free(path);
     try env.put("PATH", path);
 
-    var buf: [512]u8 = undefined;
-    const cmd = command(&buf, "claude", .{ .session = "abc-123", .mode = .ask }).?;
+    var buf: [2048]u8 = undefined;
+    const cmd = command(&buf, "claude", .{ .session = "abc-123", .mode = .ask }, "").?;
     inline for (.{ .{ "n\n", "claude\n" }, .{ "\n", "claude --resume abc-123\n" } }) |c| {
         const out = try shOutput(&env, cmd, c[0], 4096);
         defer testing.allocator.free(out);
@@ -408,24 +555,25 @@ test "command: a handoff adds a choice, or is the only one" {
     var buf: [2048]u8 = undefined;
     const id = "0b5c2f8e-1234-4abc-9def-000000000001";
     const h: Start.Handoff = .{ .path = "/s/roost/handoffs/app-1.md", .saved = 0, .now = 3 * 3600 };
-    const both = command(&buf, "claude", Start.of(null, id).offering(h)).?;
-    try testing.expect(std.mem.indexOf(u8, both, "h: start a new one from the handoff saved 3 hours ago") != null);
-    try testing.expect(std.mem.indexOf(u8, both, "[hH]*) exec claude \"$(printf '%s\\n\\n' 'This is a handoff") != null);
-    try testing.expect(std.mem.indexOf(u8, both, "; cat '/s/roost/handoffs/app-1.md')\"") != null);
-    try testing.expect(std.mem.endsWith(u8, both, "claude --resume " ++ id ++ " || exec claude"));
-    const only = command(&buf, "claude", Start.of(null, "").offering(h)).?;
-    try testing.expect(std.mem.startsWith(u8, only, "printf '\\nStart a new conversation from the handoff saved 3 hours ago? [Y/n] '"));
-    try testing.expect(std.mem.indexOf(u8, only, "--resume") == null);
-    const now = command(&buf, "claude --model x", .{ .mode = .handoff, .handoff = h }).?;
-    try testing.expect(std.mem.startsWith(u8, now, "exec claude --model x \"$(printf"));
+    const both = command(&buf, "claude", Start.of(null, id).offering(h), "").?;
+    try testing.expect(has(both, "h: start a new one from the handoff saved 3 hours ago"));
+    try testing.expect(has(both, "[hH]*) roost_saved=; claude \"$(printf '%s\\n\\n' 'This is a handoff"));
+    try testing.expect(has(both, "; cat '/s/roost/handoffs/app-1.md')\" ;; *) roost_resume --resume " ++ id ++ " ;; esac; roost_code"));
+    const only = command(&buf, "claude", Start.of(null, "").offering(h), "").?;
+    try testing.expect(has(only, "}; printf '\\nStart a new conversation from the handoff saved 3 hours ago? [Y/n] '"));
+    try testing.expect(!has(only, "--resume " ++ id));
+    const now = command(&buf, "claude --model x", .{ .mode = .handoff, .handoff = h }, "").?;
+    try testing.expect(has(now, "}; claude --model x \"$(printf"));
     // A reload's resume goes ahead without asking.
-    try testing.expectEqualStrings("claude --resume " ++ id ++ " || claude", command(&buf, "claude", Start.of(id, "").offering(h)).?);
+    const queued = command(&buf, "claude", Start.of(id, "").offering(h), "").?;
+    try testing.expect(has(queued, "}; roost_resume --resume " ++ id ++ "; roost_code"));
+    try testing.expect(!has(queued, "handoff"));
     // An agent that can't take a first message never sees it.
-    try testing.expectEqualStrings("codex", command(&buf, "codex", Start.of(null, "").offering(h)).?);
-    try testing.expect(std.mem.indexOf(u8, command(&buf, "codex", Start.of(null, last).offering(h)).?, "handoff") == null);
+    try testing.expect(has(command(&buf, "codex", Start.of(null, "").offering(h), "").?, "}; codex; roost_code"));
+    try testing.expect(!has(command(&buf, "codex", Start.of(null, last).offering(h), "").?, "handoff"));
     // A path with a quote stays one word.
-    const odd = command(&buf, "claude", .{ .mode = .handoff, .handoff = .{ .path = "/s/it's.md", .saved = 0, .now = 0 } }).?;
-    try testing.expect(std.mem.indexOf(u8, odd, "cat '/s/it'\\''s.md'") != null);
+    const odd = command(&buf, "claude", .{ .mode = .handoff, .handoff = .{ .path = "/s/it's.md", .saved = 0, .now = 0 } }, "").?;
+    try testing.expect(has(odd, "cat '/s/it'\\''s.md'"));
 }
 
 test "command: the handoff choice runs in a real shell" {
@@ -451,7 +599,7 @@ test "command: the handoff choice runs in a real shell" {
 
     var buf: [2048]u8 = undefined;
     const h: Start.Handoff = .{ .path = file, .saved = 1796438160, .now = 1796438160 + 120 };
-    const cmd = command(&buf, "claude", Start.of(null, "abc-123").offering(h)).?;
+    const cmd = command(&buf, "claude", Start.of(null, "abc-123").offering(h), "").?;
     var intro_buf: [256]u8 = undefined;
     const intro = handoff.intro(&intro_buf, h.saved, h.now);
     const from = try std.fmt.allocPrint(testing.allocator, "[{s}\n\n## Next\n- ship \"it\" $HOME `x`]\n", .{intro});

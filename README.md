@@ -214,6 +214,18 @@ Resume your last conversation in this pane? [Y/n]
 Enter resumes it; `n` starts a fresh one. A reload (`Ctrl+Shift+Q`) and
 `roost reopen` resume without asking.
 
+If the agent crashes, or its install breaks under it, the pane stays and
+keeps the conversation:
+
+```text
+The agent stopped (exit code 1).
+  Enter: start it again, picking its conversation back up
+  n: start a new conversation
+  Ctrl+D: close this pane
+```
+
+Quitting the agent normally, with `/exit` or Ctrl+C, still closes the pane.
+
 ### Shell panes keep their text
 
 When a window quits, reloads or switches project, each Shell pane's text is

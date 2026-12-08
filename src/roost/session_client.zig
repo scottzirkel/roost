@@ -39,6 +39,12 @@ pub fn init(on: bool) void {
     if (on) log.info("Agent panes run in the session server ({s} attach)", .{exe.?});
 }
 
+/// This binary's path, as `init` read it, or null when it couldn't. An
+/// Agent pane's shell runs it when the agent stops (`core/resume.zig`).
+pub fn exePath() ?[:0]const u8 {
+    return exe;
+}
+
 /// The server this window's new Agent panes go to, once `claim` found one.
 var key: ?[16]u8 = null;
 
