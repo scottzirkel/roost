@@ -313,7 +313,7 @@ pub const Workspace = struct {
 
     /// The agent in Agent pane `pane` stopped with an error. Returns the
     /// conversation to pick back up. See `Tree.agentStopped`.
-    pub fn agentStopped(self: *Workspace, pane: u32) []const u8 {
+    pub fn agentStopped(self: *Workspace, pane: u32) Tree.Stopped {
         return self.t.agentStopped(pane);
     }
 

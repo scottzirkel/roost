@@ -452,6 +452,11 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             /// whether to start it again (`resume.command`). Held text waits
             /// meanwhile: typed into that question, it would answer it.
             stopped: bool = false,
+            /// A hook reported for this pane since its agent last started.
+            /// Claude's SessionStart hook runs as soon as a resumed
+            /// conversation loads, and not at all when there's none to
+            /// resume, so a resume that ends without one found nothing.
+            heard: bool = false,
             /// The rules for reading this pane's screen, chosen from its
             /// launch command, so panes running different agent CLIs coexist.
             manifest: *const detect.Manifest = &detect.generic,
@@ -840,6 +845,7 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             node.leaf.agent.report(status.toDetect());
             // A hook ran, so an agent runs again.
             node.leaf.stopped = false;
+            node.leaf.heard = true;
             return node;
         }
 
@@ -849,27 +855,35 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
         /// starts over as a new one would, idle and read from its screen
         /// until the agent's hooks report again. Held text waits until
         /// `agentRestarting`. Returns the pane, whose session is the
-        /// conversation to pick back up, or null when it isn't an Agent
-        /// pane.
-        pub fn agentStopped(self: *Self, pane: u32) ?*Node {
+        /// conversation to pick back up, and whether its hooks reported
+        /// since the agent started; or null when it isn't an Agent pane.
+        pub fn agentStopped(self: *Self, pane: u32) ?Stopped {
             const node = self.byId(pane) orelse return null;
             if (node.leaf.role != .agent) return null;
+            const heard = node.leaf.heard;
             node.leaf.agent = .{};
             node.leaf.stopped = true;
-            return node;
+            node.leaf.heard = false;
+            return .{ .node = node, .heard = heard };
         }
 
-        /// The question after `agentStopped` was answered, and the agent
-        /// starts again, so held text can go to it once it's free.
+        pub const Stopped = struct { node: *Node, heard: bool };
+
+        /// The agent starts again, after `agentStopped`: held text can go
+        /// to it once it's free, and its hooks count from now.
         pub fn agentRestarting(self: *Self, pane: u32) void {
             const node = self.byId(pane) orelse return;
-            if (node.leaf.role == .agent) node.leaf.stopped = false;
+            if (node.leaf.role != .agent) return;
+            node.leaf.stopped = false;
+            node.leaf.heard = false;
         }
 
         /// Remember the Claude session an Agent pane's hooks reported. The
         /// latest wins: `/clear` starts a new one.
         pub fn setAgentSession(self: *Self, pane: ?u32, session: []const u8) void {
             const node = self.agentFor(pane) orelse return;
+            node.leaf.stopped = false;
+            node.leaf.heard = true;
             if (std.mem.eql(u8, node.leaf.session.get(), session)) return;
             node.leaf.session.set(session);
             self.sessions_changed = true;
@@ -1657,17 +1671,21 @@ test "hook events land on the Agent pane they name" {
     // A stopped agent no longer counts, keeps its conversation, and is read
     // from its screen until its hooks report again.
     t.setAgentSession(a2.leaf.id, "abc-1");
-    try testing.expectEqual(a2, t.agentStopped(a2.leaf.id).?);
+    const stop = t.agentStopped(a2.leaf.id).?;
+    try testing.expectEqual(a2, stop.node);
+    try testing.expect(stop.heard);
     try testing.expect(!a2.leaf.agent.hooked);
     try testing.expectEqual(detect.State.idle, a2.leaf.agent.state);
     try testing.expectEqualStrings("abc-1", a2.leaf.session.get());
     try testing.expect(a2.leaf.stopped);
     t.agentRestarting(a2.leaf.id);
     try testing.expect(!a2.leaf.stopped);
+    // Started again, it ends before any hook: it never got going.
+    try testing.expect(!t.agentStopped(a2.leaf.id).?.heard);
     // A hook reporting means an agent runs again, whatever the shell said.
-    _ = t.agentStopped(a2.leaf.id);
     _ = t.reportStatus(a2.leaf.id, .working);
     try testing.expect(!a2.leaf.stopped);
+    try testing.expect(t.agentStopped(a2.leaf.id).?.heard);
     try testing.expect(t.agentStopped(shell.leaf.id) == null);
     try testing.expect(t.agentStopped(99) == null);
 }

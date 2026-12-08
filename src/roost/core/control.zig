@@ -29,7 +29,7 @@
 //!     handoff-save {"text":"...","pane":3} -> {"ok":true,"text":"Saved the handoff to ..."}
 //!     pr {"pane":3}                  ->  {"ok":true,"text":"Asked the agent ... to draft it."}
 //!     pr-draft {"title":"...","body":"...","commit":"...","pane":3} -> {"ok":true,"text":"..."}
-//!     agent-stopped {"pane":3}       ->  {"text":"<the pane's conversation, or empty>"}
+//!     agent-stopped {"pane":3}       ->  {"text":"<the pane's conversation, or empty>","heard":true}
 //!     agent-stopped {"pane":3,"restarting":true} -> {"ok":true}
 //! A request the window can't carry out gets {"error":"..."}. A waited `run`
 //! or `shell`, and `open`, answer later, when the work is done, on the same
@@ -435,6 +435,8 @@ pub const Reply = struct {
     labels: ?[]const []const u8 = null,
     /// Who the asking pane is (`sender`).
     from: ?agent_msg.From = null,
+    /// The stopped agent's hooks reported since it started (`agent-stopped`).
+    heard: ?bool = null,
     @"error": ?[]const u8 = null,
 
     /// Write the reply line, newline included.

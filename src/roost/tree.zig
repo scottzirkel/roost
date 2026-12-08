@@ -1471,13 +1471,15 @@ pub const Tree = struct {
     /// The agent in Agent pane `pane` ended with an error, and the pane asks
     /// whether to start it again (`resume_cmd.command`): clear what its
     /// hooks last said, so a reload doesn't wait on it, and return the
-    /// conversation to pick back up, or "" when there's none. The slice
-    /// lives in the pane.
-    pub fn agentStopped(self: *Tree, pane: u32) []const u8 {
-        const node = self.panes.agentStopped(pane) orelse return "";
-        refreshAgentLabel(&node.leaf);
-        return node.leaf.session.get();
+    /// conversation to pick back up ("" when there's none; the slice lives
+    /// in the pane) and whether its hooks reported since it started.
+    pub fn agentStopped(self: *Tree, pane: u32) Stopped {
+        const s = self.panes.agentStopped(pane) orelse return .{};
+        refreshAgentLabel(&s.node.leaf);
+        return .{ .session = s.node.leaf.session.get(), .heard = s.heard };
     }
+
+    pub const Stopped = struct { session: []const u8 = "", heard: bool = false };
 
     /// The question after `agentStopped` was answered: the agent starts
     /// again, and held text can go to it once it's free.

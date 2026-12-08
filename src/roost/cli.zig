@@ -331,9 +331,10 @@ pub fn run(args: []const [:0]const u8) u8 {
 /// `roost agent-stopped`: an Agent pane's shell runs it when the agent ends
 /// with an error (`core/resume.zig`). It tells the window at `sock`, so it
 /// stops waiting on that agent and holds text for it, and prints the
-/// conversation to pick back up, if the window names one. With
-/// `--restarting`, once the question is answered, it says the agent starts
-/// again. Not for people, so it isn't in `isCommand` or `roost --help`, and
+/// conversation to pick back up, if the window names one. It exits 0 when
+/// the agent's hooks reported since it started, and 3 when they didn't: a
+/// resume that never got going found nothing to resume. With
+/// `--restarting`, it says the agent starts again. Not for people, so it isn't in `isCommand` or `roost --help`, and
 /// the pane runs it by its full path, not through `scripts/roost-launch`.
 /// Quiet when it fails: the shell then uses the conversation the pane
 /// started with.
@@ -350,10 +351,10 @@ fn agentStopped(a: std.mem.Allocator, args: []const [:0]const u8, sock: ?[]const
     const r = control.Reply.parse(a, reply_line) catch return 1;
     if (restarting) return if (r.ok orelse false) 0 else 1;
     const session = r.text orelse return 1;
+    const heard = r.heard orelse return 1;
     // Only a session id, which goes on the agent's command line.
-    if (!hook_msg.validSession(session)) return 0;
-    out.print("{s}\n", .{session}) catch return 1;
-    return 0;
+    if (hook_msg.validSession(session)) out.print("{s}\n", .{session}) catch return 1;
+    return if (heard) 0 else 3;
 }
 
 /// `roost scratch read|append|replace|clear` against the window at `sock`
@@ -1856,9 +1857,11 @@ test "agent-stopped: prints the window's conversation, and only an id" {
     defer posix.close(fd);
     const want = "agent-stopped {\"pane\":3,\"restarting\":false}\n";
     const cases = .{
-        .{ "{\"text\":\"abc-123\"}\n", "abc-123\n", @as(u8, 0) },
-        .{ "{\"text\":\"\"}\n", "", @as(u8, 0) },
-        .{ "{\"text\":\"$(rm -rf ~)\"}\n", "", @as(u8, 0) },
+        .{ "{\"text\":\"abc-123\",\"heard\":true}\n", "abc-123\n", @as(u8, 0) },
+        // Its hooks never reported: it never got going.
+        .{ "{\"text\":\"abc-123\",\"heard\":false}\n", "abc-123\n", @as(u8, 3) },
+        .{ "{\"text\":\"\",\"heard\":true}\n", "", @as(u8, 0) },
+        .{ "{\"text\":\"$(rm -rf ~)\",\"heard\":true}\n", "", @as(u8, 0) },
         // An older window closes without a word.
         .{ "", "", @as(u8, 1) },
     };

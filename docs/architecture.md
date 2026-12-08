@@ -302,11 +302,18 @@ What each pane runs is plain data too: the Agent pane's resume command
   soon as a conversation starts or is resumed; without it, a reload before the
   first prompt would have no session to resume. Reload passes the sessions to the
   new image in `ROOST_RESUME_SESSIONS`, one per Agent pane in tree order. The
-  restored panes then start `claude --resume <id>`, and start a new
-  conversation instead when that fails within 10 seconds (`resume_grace_s`
-  in `core/resume.zig`), so a session Claude can't find doesn't leave the
-  pane asking. The variable is cleared at startup, so new windows and later
-  panes start fresh.
+  restored panes then start `claude --resume <id>`. When Claude can't find
+  the conversation, a new one starts instead, so the pane doesn't ask. The
+  window tells the two apart by its hooks: Claude's SessionStart hook runs
+  within a fraction of a second when a resumed conversation loads, and not
+  at all when there's none (it says "No conversation found" and exits 1;
+  checked with Claude Code 2.1.339). So a resume that fails before any hook
+  reported (`heard` on the pane, returned by `agent-stopped`) found
+  nothing, and one that fails after is a crash, which asks (below). Without
+  hooks, or a window to ask, it goes by time instead: a failure within 10
+  seconds (`resume_grace_s` in `core/resume.zig`) found nothing. The
+  variable is cleared at startup, so new windows and later panes start
+  fresh.
 - **An agent that stops keeps its pane.** The Agent pane's shell outlives
   the agent (no `exec`). When the agent ends with an error, the shell runs
   `roost agent-stopped`, then asks: Enter starts it again, picking its

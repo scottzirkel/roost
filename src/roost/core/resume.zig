@@ -129,9 +129,9 @@ pub const Start = struct {
     }
 };
 
-/// A resume that fails sooner than this, in seconds, found no conversation to
-/// pick up, so the agent starts a new one instead. A resume that ends with an
-/// error later is the agent stopping, which `command` asks about.
+/// Without a window to ask (`roost agent-stopped`), a resume that fails
+/// sooner than this, in seconds, is taken to have found no conversation, so
+/// the agent starts a new one instead. With a window, its hooks decide.
 pub const resume_grace_s = 10;
 
 /// The shell command for an Agent pane running `cmd`, started as `start`
@@ -148,6 +148,12 @@ pub const resume_grace_s = 10;
 /// when empty), which tells the window, so a reload doesn't wait on that
 /// agent, and prints the conversation to pick back up: the one the hooks
 /// reported last, else the one the pane started with.
+///
+/// A resume that fails before the agent's hooks ever reported found no
+/// conversation (Claude says so and exits 1; its SessionStart hook runs
+/// only once one loads), so a new one starts, unasked. One that fails after
+/// they reported is a crash, and asks. Without hooks, or a window to hear
+/// them, it's by time (`resume_grace_s`).
 pub fn command(buf: []u8, cmd: []const u8, start: Start, roost_exe: []const u8) ?[:0]const u8 {
     var w: std.Io.Writer = .fixed(buf);
     writeCommand(&w, cmd, start, roost_exe) catch return null;
@@ -171,12 +177,9 @@ fn writeCommand(w: *std.Io.Writer, cmd: []const u8, start: Start, roost_exe: []c
     // in the agent too.
     try w.writeAll("trap : INT; roost_saved=");
     try nvim.shellQuote(w, start.session);
-    try w.writeAll("; ");
-    // Resume with the arguments given; when that fails right away, start a
-    // new conversation instead, as there was none to resume. Not after
-    // Ctrl+C, which means quit.
-    if (rule != null) try w.print("roost_resume() {{ roost_t=$(date +%s); {s} \"$@\" && return 0; roost_c=$?; " ++
-        "[ $roost_c -ne 130 ] && [ $(($(date +%s) - roost_t)) -lt {d} ] || return $roost_c; {s}; }}; ", .{ cmd, resume_grace_s, cmd });
+    try w.writeAll("; roost_try=0; ");
+    // A resume notes that it's one, and when it started, for `keepGoing`.
+    if (rule != null) try w.print("roost_resume() {{ roost_try=1; roost_t=$(date +%s); {s} \"$@\"; }}; ", .{cmd});
 
     switch (start.mode) {
         .fresh => try w.writeAll(cmd),
@@ -216,13 +219,23 @@ const tty_reset = "\\033[<u\\033[>4m\\033[?2004l\\033[?1000l\\033[?1002l\\033[?1
 /// when it starts again (`roost agent-stopped`), and holds text for the
 /// agent in between, which would otherwise answer the question.
 fn keepGoing(w: *std.Io.Writer, cmd: []const u8, rule: ?*const Rule, roost_exe: []const u8) std.Io.Writer.Error!void {
-    try w.writeAll("; roost_code=$?; while [ \"$roost_code\" -ne 0 ] && [ \"$roost_code\" -ne 130 ]; do roost_s=");
+    // `roost_heard`: 0 the window heard the agent's hooks since it started,
+    // 3 it didn't, anything else no answer.
+    try w.writeAll("; roost_code=$?; while [ \"$roost_code\" -ne 0 ] && [ \"$roost_code\" -ne 130 ]; do ");
     if (roost_exe.len > 0) {
-        try w.writeAll("$(");
+        try w.writeAll("roost_s=$(");
         try nvim.shellQuote(w, roost_exe);
-        try w.writeAll(" agent-stopped 2>/dev/null)");
+        try w.writeAll(" agent-stopped 2>/dev/null); roost_heard=$?; ");
+    } else try w.writeAll("roost_s=; roost_heard=1; ");
+    try w.writeAll("[ -n \"$roost_s\" ] || roost_s=$roost_saved; ");
+    // A resume that never got going found nothing to resume: start a new
+    // conversation, unasked.
+    if (rule != null) {
+        try w.print("if [ \"$roost_try\" = 1 ] && {{ [ \"$roost_heard\" -eq 3 ] || {{ [ \"$roost_heard\" -ne 0 ] && [ $(($(date +%s) - roost_t)) -lt {d} ]; }}; }}; then roost_try=0; ", .{resume_grace_s});
+        try restarting(w, roost_exe);
+        try w.print("{s}; roost_code=$?; continue; fi; roost_try=0; ", .{cmd});
     }
-    try w.writeAll("; [ -n \"$roost_s\" ] || roost_s=$roost_saved; stty sane 2>/dev/null; printf '" ++ tty_reset ++
+    try w.writeAll("stty sane 2>/dev/null; printf '" ++ tty_reset ++
         "\\nThe agent stopped (exit code %s).\\n  Enter: start it again");
     const r = rule orelse {
         try w.writeAll("\\n  Ctrl+D: close this pane\\n> ' \"$roost_code\"; read -r roost_answer || exit 0; ");
@@ -370,12 +383,12 @@ test "command: fresh, resume, or ask first" {
     var buf: [2048]u8 = undefined;
     const id = "0b5c2f8e-1234-4abc-9def-000000000001";
     const fresh = command(&buf, "claude", .{ .session = id }, "").?;
-    try testing.expect(std.mem.startsWith(u8, fresh, "trap : INT; roost_saved='" ++ id ++ "'; roost_resume() { "));
+    try testing.expect(std.mem.startsWith(u8, fresh, "trap : INT; roost_saved='" ++ id ++ "'; roost_try=0; roost_resume() { "));
     try testing.expect(has(fresh, "; }; claude; roost_code=$?; while "));
     try testing.expect(has(command(&buf, "claude", .{ .session = id, .mode = .resume_now }, "").?, "; }; roost_resume --resume " ++ id ++ "; roost_code=$?"));
     const ask = command(&buf, "claude --model x", .{ .session = id, .mode = .ask }, "").?;
     try testing.expect(has(ask, "[Y/n]"));
-    try testing.expect(has(ask, "{ roost_t=$(date +%s); claude --model x \"$@\" && return 0;"));
+    try testing.expect(has(ask, "{ roost_try=1; roost_t=$(date +%s); claude --model x \"$@\"; };"));
     try testing.expect(has(ask, "[nN]*) roost_saved=; claude --model x ;; *) roost_resume --resume " ++ id ++ " ;; esac; roost_code=$?"));
     // The shell stays, so it can ask once the agent ends.
     try testing.expect(!has(ask, "exec "));
@@ -389,7 +402,7 @@ test "command: agents without hooks continue the last conversation" {
     try testing.expect(has(command(&buf, "claude", now, "").?, "}; roost_resume --continue; roost_code"));
     const codex = command(&buf, "codex -m o3", now, "").?;
     try testing.expect(has(codex, "}; roost_resume resume --last; roost_code"));
-    try testing.expect(has(codex, "codex -m o3 \"$@\" && return 0;"));
+    try testing.expect(has(codex, "codex -m o3 \"$@\"; };"));
     try testing.expect(has(codex, "*) case \"$roost_s\" in '') codex -m o3 ;; *) roost_resume resume --last ;; esac"));
     try testing.expect(has(command(&buf, "/usr/bin/opencode", now, "").?, "}; roost_resume --continue; roost_code"));
     try testing.expect(has(command(&buf, "gemini", now, "").?, "}; roost_resume --resume latest; roost_code"));
@@ -407,11 +420,11 @@ test "command: agents without hooks continue the last conversation" {
 test "command: asks the window which conversation to pick back up" {
     var buf: [2048]u8 = undefined;
     const cmd = command(&buf, "claude", .{}, "/opt/it's/roost").?;
-    try testing.expect(has(cmd, "roost_s=$('/opt/it'\\''s/roost' agent-stopped 2>/dev/null); [ -n \"$roost_s\" ] || roost_s=$roost_saved;"));
+    try testing.expect(has(cmd, "roost_s=$('/opt/it'\\''s/roost' agent-stopped 2>/dev/null); roost_heard=$?; [ -n \"$roost_s\" ] || roost_s=$roost_saved;"));
     try testing.expect(has(cmd, "read -r roost_answer || exit 0; '/opt/it'\\''s/roost' agent-stopped --restarting >/dev/null 2>&1; case "));
     try testing.expect(has(cmd, "last) roost_resume --continue ;; *) roost_resume --resume \"$roost_s\" ;; esac"));
     try testing.expect(!has(command(&buf, "claude", .{}, "").?, "--restarting"));
-    try testing.expect(has(command(&buf, "claude", .{}, "").?, "do roost_s=; [ -n"));
+    try testing.expect(has(command(&buf, "claude", .{}, "").?, "do roost_s=; roost_heard=1; [ -n"));
 }
 
 test "command: an agent that stops with an error keeps the pane" {
@@ -423,7 +436,10 @@ test "command: an agent that stops with an error keeps the pane" {
     const scripts = .{
         .{ "claude", "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done; echo\nd=$(dirname \"$0\"); code=$(head -n 1 \"$d/codes\"); " ++
             "tail -n +2 \"$d/codes\" > \"$d/codes.next\"; mv \"$d/codes.next\" \"$d/codes\"; exit \"${code:-0}\"\n" },
-        .{ "roost", "#!/bin/sh\n[ \"$1 $2\" = \"agent-stopped \" ] && echo def-456\n[ \"$2\" = --restarting ] && echo restarting >> \"$(dirname \"$0\")/told\"\nexit 0\n" },
+        // Exits as `heard` says: 0 the window heard the agent's hooks, 3 it
+        // didn't.
+        .{ "roost", "#!/bin/sh\nd=$(dirname \"$0\")\nif [ \"$2\" = --restarting ]; then echo restarting >> \"$d/told\"; exit 0; fi\n" ++
+            "echo def-456\nexit \"$(cat \"$d/heard\" 2>/dev/null || echo 0)\"\n" },
     };
     inline for (scripts) |s| {
         try tmp.dir.writeFile(sys.io(), .{ .sub_path = s[0], .data = s[1] });
@@ -441,7 +457,7 @@ test "command: an agent that stops with an error keeps the pane" {
     const roost = try std.fs.path.join(testing.allocator, &.{ dir, "roost" });
     defer testing.allocator.free(roost);
 
-    const Case = struct { start: Start, exe: []const u8 = "", codes: []const u8, input: []const u8, out: []const u8, told: usize = 0 };
+    const Case = struct { start: Start, exe: []const u8 = "", heard: []const u8 = "0", codes: []const u8, input: []const u8, out: []const u8, told: usize = 0 };
     const stopped = "The agent stopped (exit code 3).";
     const cases = [_]Case{
         // A normal quit closes the pane, as does Ctrl+C's 130.
@@ -457,13 +473,23 @@ test "command: an agent that stops with an error keeps the pane" {
         // Nothing to resume: start it again, fresh. It asks again while it
         // keeps failing.
         .{ .start = .{}, .codes = "3\n3\n0\n", .input = "\n\n", .out = "> \n" },
-        // A resume that fails at once starts a new conversation, unasked,
-        // unless it ended with Ctrl+C.
+        // A resume the window heard nothing from found no conversation: a
+        // new one starts, unasked.
+        .{ .start = .{ .session = "abc-123", .mode = .resume_now }, .exe = roost, .heard = "3", .codes = "1\n0\n", .input = "", .out = "[--resume][abc-123]\n\n", .told = 1 },
+        // One the window heard from crashed, however soon: it asks.
+        .{ .start = .{ .session = "abc-123", .mode = .resume_now }, .exe = roost, .codes = "3\n0\n", .input = "\n", .out = "> [--resume][def-456]\n", .told = 1 },
+        // A broken agent: the resume and the new conversation both fail,
+        // then it asks.
+        .{ .start = .{ .session = "abc-123", .mode = .resume_now }, .exe = roost, .heard = "3", .codes = "1\n3\n", .input = "", .out = "> ", .told = 1 },
+        // Without a window, a resume that fails at once starts a new
+        // conversation, unasked.
         .{ .start = .{ .session = "abc-123", .mode = .resume_now }, .codes = "1\n0\n", .input = "", .out = "[--resume][abc-123]\n\n" },
-        .{ .start = .{ .session = "abc-123", .mode = .resume_now }, .codes = "130\n0\n", .input = "", .out = "[--resume][abc-123]\n" },
+        // Ctrl+C always means quit.
+        .{ .start = .{ .session = "abc-123", .mode = .resume_now }, .exe = roost, .heard = "3", .codes = "130\n0\n", .input = "", .out = "[--resume][abc-123]\n" },
     };
     for (cases) |c| {
         try tmp.dir.writeFile(sys.io(), .{ .sub_path = "codes", .data = c.codes });
+        try tmp.dir.writeFile(sys.io(), .{ .sub_path = "heard", .data = c.heard });
         var buf: [4096]u8 = undefined;
         const cmd = command(&buf, "claude", c.start, c.exe).?;
         const out = try shOutput(&env, cmd, c.input, 8192);
