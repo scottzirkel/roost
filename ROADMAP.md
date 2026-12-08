@@ -3,7 +3,7 @@
 What's next for Roost, in order. Finished work lives in the git log, and how
 things work lives in [docs/architecture.md](docs/architecture.md).
 
-Last updated 2026-12-07.
+Last updated 2026-12-08.
 
 ## Now: panes that outlive the window
 
@@ -38,6 +38,14 @@ agents from a phone or another computer.
       a callback, so a server built on it gets it for free. Rank it with
       hooks, above screen reading. Claude Code doesn't send it, so this pays
       off as other agents adopt it.
+
+## Fixes
+
+- [ ] The action palette (Ctrl+Shift+P) doesn't pick rows with the arrow
+      keys. The arrows leave the Close button focused, so Enter closes the
+      palette instead of running the row you moved to (reported
+      2026-12-08). Up and Down in the search field should move the list's
+      highlight, and Enter should run the highlighted row.
 
 ## Later: macOS
 
