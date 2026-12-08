@@ -212,8 +212,10 @@ has `session-server = true`. Give the instance its own `XDG_RUNTIME_DIR`
 `$XDG_RUNTIME_DIR/roost-sessions/`, never mix with your live windows'. A
 server outlives the window that started it until its last session ends, so
 after a test check for a leftover `roost server <key>` and stop it by pid.
-A reload keeps the old server and its code, so to try a change to the
-server in a window, quit and reopen it.
+A reload moves the server onto the new build too, so a change to the server
+takes effect on reload, as long as the binary really changed: copy it and
+move the copy over it (`cp $BIN $BIN.new && mv $BIN.new $BIN`), or
+`roost reload` says "Already on the latest build."
 
 - **Survival:** in an isolated window on Xvfb, run `roost reload --now`
   and `kill -9` the window, then start a new one with the same
@@ -224,6 +226,16 @@ server in a window, quit and reopen it.
   runs `roost shell` and `roost open` from lines the test appends to a file
   drives the Shell and Editor panes without typing into the window, and
   passes the check that only the window's own panes may send those.
+- **Upgrade:** build A, open a window, and start a loop in its Shell pane.
+  Build B with a change you can see, such as an extra line in the server's
+  log, move it over A's binary as above, and run `roost reload`. The server
+  keeps its pid and its programs, `readlink /proc/<server pid>/exe` no longer
+  ends in " (deleted)", and its log (`roost-sessions/<key>.log`) says
+  "upgraded in place". The loop goes on, and `roost shell --wait` runs at
+  once at an idle prompt. To upgrade a server without reloading the window,
+  so its relays stay attached through it, send the message yourself: kind
+  byte 6, the path's length as a little-endian u32, then the path, on the
+  server's socket.
 - **Round-trip:** record a program's raw output by running it in a server
   started with `ROOST_SESSION_RECORD=<folder>` in its environment (the relay
   that starts a server passes its own on), which writes

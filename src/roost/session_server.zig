@@ -17,6 +17,12 @@
 //!
 //! It has no GTK and none of Ghostty's app code: only the terminal core and
 //! the pty helper.
+//!
+//! When its window runs a newer build, the server upgrades in place: it
+//! re-execs into that build with the same pid, so the programs stay its
+//! children, and keeps its socket, ptys and connections open across the exec.
+//! The new code gets the rest in a memory file (`core/session_state.zig`)
+//! and builds each screen's copy again from a snapshot.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -28,6 +34,7 @@ const terminal = @import("../terminal/main.zig");
 const ptypkg = @import("../pty.zig");
 const Pty = ptypkg.Pty;
 const proto = @import("core/session_proto.zig");
+const state = @import("core/session_state.zig");
 const sys = @import("core/sys.zig");
 
 const log = std.log.scoped(.roost_server);
@@ -52,6 +59,9 @@ const mirror_scrollback = 10 * 1024 * 1024;
 /// The most of a history file a new session shows. The window saves at most
 /// 10,000 rows (`core/screen_history.zig`), far less than this.
 const max_history = 16 * 1024 * 1024;
+
+/// How long a new build gets to say it can take over (`canResume`).
+const resume_check_ms = 5000;
 
 const Session = struct {
     name: []u8,
@@ -153,6 +163,8 @@ const Server = struct {
     /// The window quit: end every session, take no new ones, then exit.
     quitting: bool = false,
     started_ms: i64,
+    /// The build to re-exec into at the end of this round (`upgrade`).
+    upgrade_to: ?[:0]u8 = null,
 
     fn find(self: *Server, name: []const u8) ?*Session {
         for (self.sessions.items) |s| if (!s.done and std.mem.eql(u8, s.name, name)) return s;
@@ -168,14 +180,24 @@ const Server = struct {
     }
 };
 
-/// `roost server <key>`. Started by the first `roost attach` that finds no
-/// server, detached from it.
 /// This server's name, for the files it shares with the window
 /// (`session_proto.sessionPath`).
 var server_key: [16]u8 = undefined;
 
+/// `roost server <key>`. Started by the first `roost attach` that finds no
+/// server, detached from it.
+///
+/// Two forms are for upgrades (`upgrade`): `roost server <key> --resume <fd>`
+/// is the new build taking over, with the old one's state in `fd`, and
+/// `roost server --can-resume <format>` says whether this build reads that
+/// state, by its exit code.
 pub fn main(args: []const [:0]const u8) u8 {
-    if (args.len != 2 or !proto.validKey(args[1])) {
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--can-resume")) {
+        const f = std.fmt.parseInt(u16, args[2], 10) catch return 1;
+        return if (state.reads(f)) 0 else 1;
+    }
+    const resuming = args.len == 4 and std.mem.eql(u8, args[2], "--resume");
+    if ((args.len != 2 and !resuming) or !proto.validKey(args[1])) {
         std.debug.print("usage: roost server <key>\n", .{});
         return 2;
     }
@@ -185,20 +207,9 @@ pub fn main(args: []const [:0]const u8) u8 {
     var path_buf: [256]u8 = undefined;
     const sock = proto.path(&path_buf, runtime, key, "sock") orelse return 1;
 
-    // A server already answering there owns these sessions.
-    if (connects(sock)) {
-        log.info("a server already runs at {s}", .{sock});
-        return 0;
-    }
-    _ = c.unlink(sock);
-
-    const listen_fd = listenOn(sock) catch |err| {
-        log.err("could not listen on {s}: {}", .{ sock, err });
-        return 1;
-    };
-    defer _ = c.unlink(sock);
-
     // SIGCHLD arrives as a readable fd, so the loop has one place to wait.
+    // After an upgrade the mask is already set, and a program that ended
+    // during the exec is still pending.
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .CHLD);
     posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
@@ -209,7 +220,29 @@ pub fn main(args: []const [:0]const u8) u8 {
     ignore(.PIPE);
     ignore(.HUP);
 
-    var srv: Server = .{ .listen_fd = listen_fd, .sig_fd = sig_fd, .started_ms = sys.milliTimestamp() };
+    var srv: Server = .{ .listen_fd = -1, .sig_fd = sig_fd, .started_ms = sys.milliTimestamp() };
+    if (resuming) {
+        defer _ = c.unlink(sock);
+        if (!resumeFrom(&srv, args[3])) return 1;
+        reap(&srv);
+        run(&srv);
+        log.info("no sessions left; exiting", .{});
+        return 0;
+    }
+
+    // A server already answering there owns these sessions.
+    if (connects(sock)) {
+        log.info("a server already runs at {s}", .{sock});
+        return 0;
+    }
+    _ = c.unlink(sock);
+
+    srv.listen_fd = listenOn(sock) catch |err| {
+        log.err("could not listen on {s}: {}", .{ sock, err });
+        return 1;
+    };
+    defer _ = c.unlink(sock);
+
     log.info("listening on {s} (pid {d}, protocol {d})", .{ sock, c.getpid(), proto.version });
     run(&srv);
     log.info("no sessions left; exiting", .{});
@@ -280,6 +313,11 @@ fn run(srv: *Server) void {
         killOverdue(srv);
         unshrinkDue(srv);
         sweep(srv);
+        if (srv.upgrade_to) |exe| {
+            srv.upgrade_to = null;
+            defer alloc.free(exe);
+            upgrade(srv, exe);
+        }
     }
 }
 
@@ -446,6 +484,7 @@ fn handle(srv: *Server, cl: *Client, f: proto.Frame) void {
             }
             if (!others) srv.quitting = true;
         },
+        .upgrade => requestUpgrade(srv, f.payload),
         else => {},
     }
 }
@@ -591,20 +630,11 @@ fn start(h: proto.Hello, size: proto.Size) !*Session {
         .size = size,
     };
     errdefer alloc.free(s.name);
-    s.term = try terminal.Terminal.init(sys.io(), alloc, .{
-        .cols = size.cols,
-        .rows = size.rows,
-        .max_scrollback_bytes = mirror_scrollback,
-        // Images aren't replayed (docs/session-server.md), so keep few.
-        .kitty_image_storage_limit = 16 * 1024 * 1024,
-    });
+    s.term = try newMirror(size);
     errdefer s.term.deinit(alloc);
     s.stream = newStream(&s.term);
     errdefer s.stream.deinit();
-    s.stream.handler.effects.write_pty = &onWritePty;
-    s.stream.handler.effects.device_attributes = &onDeviceAttributes;
-    s.stream.handler.effects.xtversion = &onXtversion;
-    s.stream.handler.effects.size = &onSize;
+    answerQueries(s);
 
     var pty = try Pty.open(winsize(size));
     errdefer pty.deinit();
@@ -620,6 +650,25 @@ fn start(h: proto.Hello, size: proto.Size) !*Session {
     s.record_fd = openRecording(s.name);
     log.info("session {s}: started pid {d}: {s}", .{ s.name, pid, h.argv[0] });
     return s;
+}
+
+/// Have the mirror answer the program's questions (see `onWritePty`).
+fn answerQueries(s: *Session) void {
+    s.stream.handler.effects.write_pty = &onWritePty;
+    s.stream.handler.effects.device_attributes = &onDeviceAttributes;
+    s.stream.handler.effects.xtversion = &onXtversion;
+    s.stream.handler.effects.size = &onSize;
+}
+
+/// A new mirror for a session of `size`.
+fn newMirror(size: proto.Size) !terminal.Terminal {
+    return terminal.Terminal.init(sys.io(), alloc, .{
+        .cols = size.cols,
+        .rows = size.rows,
+        .max_scrollback_bytes = mirror_scrollback,
+        // Images aren't replayed (docs/session-server.md), so keep few.
+        .kitty_image_storage_limit = 16 * 1024 * 1024,
+    });
 }
 
 /// A stream into `t` that keeps any escape sequence it's in the middle of,
@@ -773,6 +822,300 @@ fn reap(srv: *Server) void {
             s.done = true;
         };
     }
+}
+
+// --- Upgrades -----------------------------------------------------------------
+
+/// A window asked this server to run `path`, the build the window runs: after
+/// a reload into a new build, or when a window started after a crash. Done at
+/// the end of the round (`upgrade`), when nothing is half handled.
+fn requestUpgrade(srv: *Server, path: []const u8) void {
+    if (srv.quitting) return;
+    if (path.len == 0 or path[0] != '/' or path.len >= std.fs.max_path_bytes) return;
+    const exe = alloc.dupeSentinel(u8, path, 0) catch return;
+    const target = fileId(exe);
+    const own = fileId("/proc/self/exe");
+    if (target == null or own == null or std.meta.eql(target.?, own.?)) {
+        // Missing, or the build this server runs already.
+        alloc.free(exe);
+        return;
+    }
+    if (srv.upgrade_to) |old| alloc.free(old);
+    srv.upgrade_to = exe;
+}
+
+const FileId = struct { dev_major: u32, dev_minor: u32, ino: u64 };
+
+/// Which file `path` is, following links. `/proc/self/exe` gives the file
+/// this process runs, even once a build has replaced it.
+fn fileId(path: [*:0]const u8) ?FileId {
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &st)) != .SUCCESS) return null;
+    return .{ .dev_major = st.dev_major, .dev_minor = st.dev_minor, .ino = st.ino };
+}
+
+/// Re-exec into the build at `exe`, keeping every session. The pid stays,
+/// so the programs stay this process's children, and the socket, the ptys
+/// and the connections stay open across the exec. The rest goes to the new
+/// code in a memory file (`core/session_state.zig`), which it reads in
+/// `resumeFrom`. Returns only when the upgrade didn't happen: this build
+/// then goes on as before.
+fn upgrade(srv: *Server, exe: [:0]const u8) void {
+    // The window quit in the same round: its sessions are ending.
+    if (srv.quitting) return;
+    if (!canResume(exe)) {
+        log.warn("{s} can't take over these sessions; keeping this build", .{exe});
+        return;
+    }
+    const fd = writeState(srv) catch |err| {
+        log.warn("could not save the sessions for an upgrade: {}; keeping this build", .{err});
+        return;
+    };
+    defer _ = c.close(fd);
+
+    var key_z: [17]u8 = undefined;
+    @memcpy(key_z[0..16], &server_key);
+    key_z[16] = 0;
+    var fd_buf: [16]u8 = undefined;
+    const fd_z = std.fmt.bufPrintSentinel(&fd_buf, "{d}", .{fd}, 0) catch return;
+    const argv = [_:null]?[*:0]const u8{ "roost", "server", @ptrCast(&key_z), "--resume", fd_z.ptr };
+
+    log.info("upgrading to {s}: {d} sessions, {d} connections", .{ exe, srv.sessions.items.len, srv.clients.items.len });
+    inheritFiles(srv, true);
+    _ = c.execve(exe, &argv, @ptrCast(c.environ));
+    log.warn("could not run {s}: {s}; keeping this build", .{ exe, @tagName(posix.errno(-1)) });
+    inheritFiles(srv, false);
+}
+
+/// Whether the build at `exe` runs, and reads the state this build writes.
+/// Asked before the exec, since after it there's no going back.
+fn canResume(exe: [:0]const u8) bool {
+    var f_buf: [8]u8 = undefined;
+    const f = std.fmt.bufPrintSentinel(&f_buf, "{d}", .{state.format}, 0) catch return false;
+    const argv = [_:null]?[*:0]const u8{ "roost", "server", "--can-resume", f.ptr };
+    const pid = c.fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        var none = posix.sigemptyset();
+        posix.sigprocmask(posix.SIG.SETMASK, &none, null);
+        _ = c.execve(exe, &argv, @ptrCast(c.environ));
+        c._exit(127);
+    }
+    var waited: u32 = 0;
+    while (waited < resume_check_ms) : (waited += 5) {
+        var status: c_int = 0;
+        const r = c.waitpid(pid, &status, linux.W.NOHANG);
+        if (r == pid) return proto.exitCode(@bitCast(status)) == 0;
+        if (r < 0) return false;
+        sys.sleep(5 * std.time.ns_per_ms);
+    }
+    _ = c.kill(pid, .KILL);
+    _ = c.waitpid(pid, null, 0);
+    return false;
+}
+
+/// Everything the new build needs, in a memory file that stays open across
+/// the exec.
+fn writeState(srv: *Server) !posix.fd_t {
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var w: state.Writer = .{};
+    defer w.deinit(alloc);
+
+    const sessions = try arena.alloc(state.Session, srv.sessions.items.len);
+    for (srv.sessions.items, sessions) |s, *o| {
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        try snapshot(&s.term, &s.stream, &aw.writer);
+        o.* = .{
+            .name = s.name,
+            .pid = s.pid,
+            .master = s.master,
+            .cols = s.size.cols,
+            .rows = s.size.rows,
+            .width_px = s.size.width_px,
+            .height_px = s.size.height_px,
+            .window_pid = s.window_pid,
+            .kill_at = s.kill_at,
+            .unshrink_at = s.unshrink_at,
+            .at_prompt = s.term.cursorIsAtPrompt(),
+            .record_fd = s.record_fd,
+            .screen = try w.add(alloc, aw.written()),
+            .to_pty = try w.add(alloc, s.to_pty.items),
+        };
+    }
+    var clients: std.ArrayListUnmanaged(state.Client) = .empty;
+    for (srv.clients.items) |cl| {
+        if (cl.dead) continue;
+        try clients.append(arena, .{
+            .fd = cl.fd,
+            .session = if (cl.session) |s| s.name else null,
+            .closing = cl.closing,
+            .out = try w.add(alloc, cl.out.items[cl.sent..]),
+            .in = try w.add(alloc, cl.dec.buf.items[cl.dec.start..]),
+        });
+    }
+    const bytes = try w.finish(alloc, .{
+        .listen_fd = srv.listen_fd,
+        .started_ms = srv.started_ms,
+        .had_session = srv.had_session,
+        .sessions = sessions,
+        .clients = clients.items,
+    });
+    defer alloc.free(bytes);
+
+    // Not close-on-exec: the new build reads it.
+    const fd = c.memfd_create("roost-server-state", 0);
+    if (fd < 0) return error.MemfdFailed;
+    errdefer _ = c.close(fd);
+    var rest: []const u8 = bytes;
+    while (rest.len > 0) {
+        const n = c.write(fd, rest.ptr, rest.len);
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            return error.WriteFailed;
+        }
+        rest = rest[@intCast(n)..];
+    }
+    return fd;
+}
+
+/// Keep the server's files open across an exec, or, when the exec failed,
+/// close them on the next one again, so no program started later gets them.
+fn inheritFiles(srv: *Server, on: bool) void {
+    setCloseOnExec(srv.listen_fd, !on);
+    for (srv.sessions.items) |s| {
+        setCloseOnExec(s.master, !on);
+        setCloseOnExec(s.record_fd, !on);
+    }
+    for (srv.clients.items) |cl| if (!cl.dead) setCloseOnExec(cl.fd, !on);
+}
+
+fn setCloseOnExec(fd: posix.fd_t, on: bool) void {
+    if (fd < 0) return;
+    const flags = c.fcntl(fd, c.F.GETFD);
+    if (flags < 0) return;
+    _ = c.fcntl(fd, c.F.SETFD, if (on) flags | posix.FD_CLOEXEC else flags & ~@as(c_int, posix.FD_CLOEXEC));
+}
+
+/// The new build's start: take over the sessions and connections the old
+/// build left in the memory file `fd_arg`.
+fn resumeFrom(srv: *Server, fd_arg: []const u8) bool {
+    const fd = std.fmt.parseInt(posix.fd_t, fd_arg, 10) catch return false;
+    const bytes = readState(fd) orelse {
+        log.err("upgrade: could not read the old build's state", .{});
+        return false;
+    };
+    defer alloc.free(bytes);
+    var parsed = state.parse(alloc, bytes) catch |err| {
+        log.err("upgrade: the old build's state is unreadable: {}", .{err});
+        return false;
+    };
+    defer parsed.deinit();
+    const st = parsed.state();
+
+    srv.listen_fd = st.listen_fd;
+    srv.started_ms = st.started_ms;
+    srv.had_session = st.had_session;
+    setCloseOnExec(srv.listen_fd, true);
+    for (st.sessions) |ss| {
+        const s = restoreSession(ss, parsed.blob(ss.screen) orelse "", parsed.blob(ss.to_pty) orelse "") catch |err| {
+            // Its program can't be shown again: end it as a closed pane.
+            log.err("upgrade: session {s} lost: {}", .{ ss.name, err });
+            if (ss.master >= 0) _ = c.close(ss.master);
+            _ = c.kill(-ss.pid, .HUP);
+            continue;
+        };
+        srv.sessions.append(alloc, s) catch {
+            s.deinit();
+            continue;
+        };
+    }
+    for (st.clients) |cs| restoreClient(srv, cs, parsed.blob(cs.out) orelse "", parsed.blob(cs.in) orelse "");
+    log.info("upgraded in place (pid {d}, protocol {d}): kept {d} sessions and {d} connections", .{ c.getpid(), proto.version, srv.sessions.items.len, srv.clients.items.len });
+    return true;
+}
+
+fn readState(fd: posix.fd_t) ?[]u8 {
+    defer _ = c.close(fd);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var chunk: [64 * 1024]u8 = undefined;
+    while (true) {
+        // From the start: the old build's writes left the offset at the end.
+        const n = c.pread(fd, &chunk, chunk.len, @intCast(out.items.len));
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            out.deinit(alloc);
+            return null;
+        }
+        if (n == 0) break;
+        out.appendSlice(alloc, chunk[0..@intCast(n)]) catch {
+            out.deinit(alloc);
+            return null;
+        };
+    }
+    return out.toOwnedSlice(alloc) catch null;
+}
+
+/// A session the old build ran, with its mirror rebuilt from `screen`.
+fn restoreSession(ss: state.Session, screen: []const u8, to_pty: []const u8) !*Session {
+    if (!proto.validSession(ss.name)) return error.BadName;
+    const size: proto.Size = .{ .cols = ss.cols, .rows = ss.rows, .width_px = ss.width_px, .height_px = ss.height_px };
+    if (size.cols == 0 or size.rows == 0) return error.BadSize;
+    const s = try alloc.create(Session);
+    errdefer alloc.destroy(s);
+    s.* = .{
+        .name = try alloc.dupe(u8, ss.name),
+        .pid = ss.pid,
+        .master = ss.master,
+        .term = undefined,
+        .stream = undefined,
+        .size = size,
+        .window_pid = ss.window_pid,
+        .kill_at = ss.kill_at,
+        .unshrink_at = ss.unshrink_at,
+        .record_fd = ss.record_fd,
+    };
+    errdefer alloc.free(s.name);
+    s.term = try newMirror(size);
+    errdefer s.term.deinit(alloc);
+    s.stream = newStream(&s.term);
+    errdefer s.stream.deinit();
+    // The snapshot first, so nothing in it gets an answer.
+    s.stream.nextSlice(screen);
+    answerQueries(s);
+    try s.to_pty.appendSlice(alloc, to_pty);
+    setCloseOnExec(s.master, true);
+    setCloseOnExec(s.record_fd, true);
+    // The snapshot has no prompt marks, so the new copy of the screen can't
+    // tell the shell sits at its prompt. The shell's redraw puts them back,
+    // here and in an attached window.
+    if (ss.at_prompt) redrawPrompt(s);
+    return s;
+}
+
+/// A connection the old build had open: a relay keeps relaying, without
+/// noticing the upgrade.
+fn restoreClient(srv: *Server, cs: state.Client, out: []const u8, in: []const u8) void {
+    setCloseOnExec(cs.fd, true);
+    const cl = alloc.create(Client) catch {
+        _ = c.close(cs.fd);
+        return;
+    };
+    cl.* = .{ .fd = cs.fd, .closing = cs.closing };
+    cl.out.appendSlice(alloc, out) catch return dropClient(cl);
+    cl.dec.feed(alloc, in) catch return dropClient(cl);
+    srv.clients.append(alloc, cl) catch return dropClient(cl);
+    if (cs.session) |name| if (srv.find(name)) |s| {
+        cl.session = s;
+        s.client = cl;
+    };
+}
+
+fn dropClient(cl: *Client) void {
+    _ = c.close(cl.fd);
+    cl.deinit();
 }
 
 // --- The mirror's answers ---------------------------------------------------------

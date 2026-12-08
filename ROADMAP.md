@@ -13,7 +13,8 @@ which keeps a copy of each screen with libghostty-vt (Ghostty's terminal
 core as a library). The pane's terminal runs `roost attach`, which relays
 bytes untouched, so nothing in Ghostty changed. A reload or a killed window
 only detaches the pane's program, and the next window attaches again and
-gets its screen back. It met every go/no-go measure, with real Claude Code,
+gets its screen back. A reload also moves the server onto the new build,
+keeping its programs. It met every go/no-go measure, with real Claude Code,
 and got the go-ahead on 2026-12-07: see
 [docs/session-server.md](docs/session-server.md#the-prototype). The Mac app
 would become a client of that server. Keep it local: Moe already reaches
@@ -26,10 +27,6 @@ agents from a phone or another computer.
       isn't saved with the layout.
 - [ ] Drop the reload wait for agents in the server too: they survive a
       reload. Shell and Editor panes in the server no longer hold it up.
-- [ ] Move sessions to a new server after an upgrade, by passing each pty
-      over the socket. Until then a reload keeps the old server's code, so
-      a change to the server takes effect only after a quit. Needed before
-      the setting is on by default.
 - [ ] Read the program status protocol (OSC 7501) in that server. A
       program reports idle, working, waiting, finished or failed with an
       escape code, so nothing has to read its screen. Ghostty's app drops

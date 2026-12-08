@@ -3,7 +3,9 @@
 Status: the prototype is built, for Agent, Shell and Editor panes, behind
 the `session-server` setting, which is off by default. It met every go/no-go
 measure (see [The prototype](#the-prototype)), and the go-ahead for the next
-steps came on 2026-12-07. What's left is in the [Plan](#plan).
+steps came on 2026-12-07. Since 2026-12-08 a reload also moves the server
+onto the new build (see [Moving to a new build](#moving-to-a-new-build)).
+What's left is in the [Plan](#plan).
 
 ## The problem
 
@@ -173,6 +175,9 @@ before.
   window falls more than 4 MiB behind, the server stops reading the
   program's output until it catches up, which slows the program the way a
   slow terminal does. The server exits once its last session ends.
+- **`core/session_state.zig`:** what the server hands to a new build of
+  itself when it upgrades in place (see
+  [Moving to a new build](#moving-to-a-new-build)). Plain std, with tests.
 - **`session_attach.zig`:** `roost attach`, the relay. When no server
   answers, it starts one, detached in its own session, under a lock so two
   relays don't both start one. When none can start, it runs the command
@@ -192,7 +197,9 @@ JSON and carries the protocol version (1). The server answers with a JSON
 `welcome`, or `refused` with a reason. After that, program output and
 keystrokes go as raw bytes. Sizes are 8 bytes: columns, rows, and the
 pixel width and height. `exit` carries the program's exit code, or 128 plus
-the signal that ended it, as shells report it.
+the signal that ended it, as shells report it. `upgrade`, from the window,
+carries the path of the build it runs (see
+[Moving to a new build](#moving-to-a-new-build)).
 
 ### Which server is a window's
 
@@ -259,6 +266,56 @@ closing it ends nothing.
 - **New panes:** adding or closing a pane in the server saves the layout
   within 600 ms, so a window started after a crash knows its sessions.
 
+### Moving to a new build
+
+A reload re-execs only the window, so the server would keep running the
+build it started with until its last session ended. Now the window asks it
+to move. When the window takes its server slot (`claim`), before it builds
+any pane, it sends `upgrade` with the path of its own binary, unless its own
+binary has been replaced on disk, since a window on an older build mustn't
+move its server past itself. That happens after a reload, after a crash, and
+on a project switch.
+
+The server re-execs into that build in place:
+
+- **Only when needed.** It compares the file at the path with the one it
+  runs (`/proc/self/exe`, which still names the old file after a rebuild),
+  by device and inode. The same file, or a missing one, and nothing
+  happens.
+- **At a clean point.** At the end of a round of the loop, when every
+  message read has been handled, and never once the window has quit.
+- **Only to a build that can take over.** It first runs
+  `<path> server --can-resume <format>`, which exits 0 only when that build
+  runs at all and reads the state this one writes. Otherwise it logs why and
+  keeps its build.
+- **Keeping what can't be copied.** The pid stays, so the programs stay its
+  children and it still gets their exit codes. The listening socket, each
+  pty and each connection stay open across the exec, so a relay attached at
+  that moment keeps relaying and never notices, and a relay that connects
+  meanwhile waits in the socket's queue.
+- **Handing over the rest** in a memory file (`memfd_create`), as a line of
+  JSON and the bytes it points to (`core/session_state.zig`): which open
+  file is which, each session's name, program, size, window and timers, the
+  keystrokes and output not yet delivered, and a snapshot of each screen.
+  The new build starts as `roost server <key> --resume <fd>`, builds each
+  copy of the screen again from its snapshot, and takes it from there.
+- **Prompt marks.** A snapshot has none, so a shell that was at its prompt
+  gets the one-row-shorter nudge (`redrawPrompt`), and its redrawn prompt
+  puts the marks back in the server's copy and in an attached window.
+- **If the exec fails,** `execve` returns, the server closes those files on
+  exec again, and goes on with its old build.
+
+The format must keep working across builds: add fields with defaults, never
+rename or drop one, and change `format` only when that can't be done.
+
+A server started before 2026-12-08 ignores `upgrade`, as it ignores any kind
+it doesn't know, so it keeps its build until a quit.
+
+The design first planned to pass each pty to a new server process over the
+socket (`SCM_RIGHTS`). That loses the programs' exit codes, since they would
+stay children of the old process, and needs a second socket path while both
+run. Re-exec in place has neither problem.
+
 ### Results
 
 - **The gate holds:** `git -C vendor/ghostty diff --name-only v1.4.0` lists
@@ -296,6 +353,18 @@ closing it ends nothing.
   back. `roost open` moved the surviving Neovim from the new window. After
   a quit and reopen, the Shell pane showed its earlier text, once, and still
   did after a reload.
+- **Upgrades:** in the same kind of window, on ReleaseSafe builds, with an
+  Agent, a Shell and an Editor pane in the server. Build B, which logged an
+  extra line, replaced build A, and `roost reload` moved the server onto it:
+  the same server pid and the same programs, `/proc/<pid>/exe` no longer
+  marked deleted, and B's line in the log. A loop in the Shell pane kept
+  counting, and Neovim and the agent kept their screens. Right after a
+  reload at an idle prompt, `roost shell --wait` ran at once, so the prompt
+  marks came back. An upgrade asked for by hand, without a reload, kept
+  three attached relays relaying. With 150,000 lines of scrollback in the
+  Shell pane, an upgrade took 180 ms, including the check of the new build.
+  An upgrade to `/bin/false` was refused and the server kept running, and a
+  missing path was ignored. Quit still ended every program and the server.
 
 ### Known gaps
 
@@ -306,10 +375,8 @@ closing it ends nothing.
 - **No Keep Running yet:** quitting always ends the window's sessions.
 - **`roost reload` still waits** for agents to be free, though they now
   survive it.
-- **A reload keeps the server's old code.** A reload re-execs only the
-  window; the server runs the build it started with until its last session
-  ends. So a change to the server takes effect after a quit, not a reload.
-  The new window talks to the old server fine while protocol 1 holds.
+- **An upgrade loses what a snapshot loses:** Kitty graphics images and
+  the prompt marks above the shell's current prompt.
 - **Ghostty logs "shell could not be detected"** for each pane in the
   server: it tries its shell integration on the relay. Harmless.
 - **Kitty graphics images** aren't in the snapshot.
@@ -360,11 +427,12 @@ the same way.
 1. **Snapshot gaps.** The biggest source of bugs for shpool. A round-trip
    test (below) measures it.
 2. **Upgrading the server.** After a rebuild, the new window talks to the
-   old running server. The protocol needs a version from the first day. To
-   move sessions onto a new server, the old one can pass each pty to it over
-   the socket (`SCM_RIGHTS`, which hands an open file to another process),
-   along with a snapshot for its mirror. Needed before this ships, not for
-   the prototype.
+   old running server, so the protocol has a version from the first day.
+   Handled since 2026-12-08: the server re-execs into its window's build in
+   place, keeping its programs (see
+   [Moving to a new build](#moving-to-a-new-build)). What can still go
+   wrong is a new build that crashes while taking over, which ends the
+   window's programs like any server crash.
 3. **A server crash ends every pane in its window,** which is no worse than a
    window crash today, and should be rarer with no GTK or GPU code in it.
 4. **Speed.** Two more hops per keystroke, and every byte is parsed twice.
@@ -396,8 +464,8 @@ default. It's a go when all of these hold:
    2026-12-07); Keep Running in the Quit dialog; pop-up panes.
 2. Program status and state from the mirror; drop the reload wait for
    agents too.
-3. Server upgrades by passing ptys over the socket, so a reload also moves
-   the sessions onto the new build's server. Then the Mac app, as a
+3. Server upgrades, so a reload also moves the sessions onto the new
+   build (done 2026-12-08, by re-exec in place). Then the Mac app, as a
    client.
 
 ## Screen history after a restart

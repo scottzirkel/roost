@@ -212,6 +212,7 @@ pub fn claim(project: []const u8, window_sock: []const u8) void {
         if (!linkTo(&k, window_sock)) return;
         key = k;
         log.info("session server {s} (slot {d} on {s})", .{ &k, slot, project });
+        upgradeServer(&k);
         break;
     } else log.warn("{d} windows already hold {s}'s session servers; Agent panes run as plain panes", .{ proto.max_slots, project });
 
@@ -220,6 +221,23 @@ pub fn claim(project: []const u8, window_sock: []const u8) void {
         var old_buf: [256]u8 = undefined;
         if (proto.path(&old_buf, runtime, old, "window")) |p| _ = c.unlink(p);
     };
+}
+
+/// Have the server `server` run this window's build, keeping its sessions.
+/// After a reload into a new build, or in a window started after a crash, the
+/// server may still run an older one, and it keeps that build until its last
+/// session ends unless asked. It re-execs in place and the panes' relays wait
+/// meanwhile, so this goes before the panes are built. Only when this window
+/// runs the file at its path: a window still on an older build mustn't move
+/// its server past itself. The server does nothing when it runs this build
+/// already, and nothing happens when no server runs.
+fn upgradeServer(server: *const [16]u8) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = c.readlink("/proc/self/exe", &buf, buf.len);
+    if (n <= 0) return;
+    const path = buf[0..@intCast(n)];
+    if (std.mem.endsWith(u8, path, " (deleted)")) return;
+    request(server, .upgrade, path);
 }
 
 fn alive(pid: i32) bool {

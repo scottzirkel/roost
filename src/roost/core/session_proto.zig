@@ -47,6 +47,12 @@ pub const Kind = enum(u8) {
     end = 4,
     /// End every session of the window: it's quitting.
     end_all = 5,
+    /// The path of the Roost binary the window runs: when the server runs
+    /// another build, it re-execs into this one in place, keeping every
+    /// session (`core/session_state.zig`). Sent after a reload or a crash.
+    /// A server from before this message ignores it, as it does any kind it
+    /// doesn't know, and keeps its build until its sessions end.
+    upgrade = 6,
 
     // Server to relay.
     /// JSON `Welcome`: attached. Output follows.
