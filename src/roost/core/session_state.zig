@@ -16,9 +16,10 @@
 //! The format is a line of JSON, then the bytes it refers to (`Blob`). A new
 //! build must keep reading what an older one writes: add fields with
 //! defaults, never rename or drop one, and bump `format` only when that
-//! can't be done. Before it execs, the old server asks the new build whether
-//! it reads its format (`roost server --can-resume <format>`), so a build
-//! that can't is never run.
+//! can't be done. Before it execs, the old server has the new build
+//! rehearse the takeover on this state in a throwaway process (`roost
+//! server --try-resume <fd>`), so a build that can't read it, or crashes
+//! building the screens from it, is never run.
 //!
 //! Plain std, so it's tested without Ghostty.
 

@@ -221,10 +221,11 @@ move the copy over it (`cp $BIN $BIN.new && mv $BIN.new $BIN`), or
   drives the Shell and Editor panes without typing into the window, and
   passes the check that only the window's own panes may send those.
 - **Try a server change in a test window first.** A reload now runs the
-  new server code under the programs already running. The server checks
-  only that the new build starts and reads its state, not that it keeps
-  working, so a build that crashes while taking over ends every program in
-  that window, an agent mid-answer included. With `session-server = true`
+  new server code under the programs already running. The new build first
+  rehearses taking over (`roost server --try-resume`), which catches a
+  build that can't read the state or crashes rebuilding the screens. It
+  doesn't catch one that crashes later, in its loop, and that ends every
+  program in that window, an agent mid-answer included. With `session-server = true`
   in your own windows, test a change to the server in an isolated instance
   before `roost reload --all`.
 - **Upgrade:** build A, open a window, and start a loop in its Shell pane.
@@ -237,6 +238,13 @@ move the copy over it (`cp $BIN $BIN.new && mv $BIN.new $BIN`), or
   so its relays stay attached through it, send the message yourself: kind
   byte 6, the path's length as a little-endian u32, then the path, on the
   server's socket.
+- **A refused upgrade:** send that message naming a script, which the
+  server runs as `<script> server --try-resume <fd>`. One that sends itself
+  SIGSEGV, sleeps past 30 s, or exits 1 must be refused, with "failed its
+  rehearsal" or "didn't finish its rehearsal" in the log, and the server's
+  pid and build unchanged. One that `exec`s a copy of the binary with
+  `"$@"` passes, and takes over. A Debug build rehearses about 300 times
+  slower than ReleaseSafe: 11 s with 150,000 lines of scrollback.
 - **Round-trip:** record a program's raw output by running it in a server
   started with `ROOST_SESSION_RECORD=<folder>` in its environment (the relay
   that starts a server passes its own on), which writes

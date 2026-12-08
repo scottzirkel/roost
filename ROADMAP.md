@@ -14,11 +14,11 @@ core as a library). The pane's terminal runs `roost attach`, which relays
 bytes untouched, so nothing in Ghostty changed. A reload or a killed window
 only detaches the pane's program, and the next window attaches again and
 gets its screen back. A reload also moves the server onto the new build,
-keeping its programs, and doesn't wait for them to be free. Keep Running
-in the Quit dialog leaves them running until the project opens again.
-Shell and Editor pop-ups run there too, and come back hidden. It met every
-go/no-go measure, with real Claude Code, and got the go-ahead on
-2026-12-07: see
+keeping its programs, once that build has rehearsed taking over, and
+doesn't wait for them to be free. Keep Running in the Quit dialog leaves
+them running until the project opens again. Shell and Editor pop-ups run
+there too, and come back hidden. It met every go/no-go measure, with real
+Claude Code, and got the go-ahead on 2026-12-07: see
 [docs/session-server.md](docs/session-server.md#the-prototype). The Mac app
 would become a client of that server. Keep it local: Moe already reaches
 agents from a phone or another computer.

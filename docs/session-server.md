@@ -357,10 +357,20 @@ The server re-execs into that build in place:
   happens.
 - **At a clean point.** At the end of a round of the loop, when every
   message read has been handled, and never once the window has quit.
-- **Only to a build that can take over.** It first runs
-  `<path> server --can-resume <format>`, which exits 0 only when that build
-  runs at all and reads the state this one writes. Otherwise it logs why and
-  keeps its build.
+- **Only to a build that rehearsed taking over.** It first writes the
+  state (below), then runs `<path> server --try-resume <fd>` in a throwaway
+  process. That reads the state and builds each screen's copy from it with
+  the same code as the real takeover, then takes a snapshot of each, as the
+  first window to attach would. It gets none of the server's ptys, sockets
+  or connections, and the copies it builds get no pty, so it can't reach a
+  program. A build that fails, crashes or takes over 30 s is refused: the
+  server logs why, with the exit code, and keeps its build. WHY: after the
+  exec there's no going back, and since `roost reload` no longer waits for
+  agents in the server, a crash there would cut off an agent mid-answer.
+  With 150,000 lines of scrollback, the rehearsal took 36 ms on ReleaseSafe
+  and 11 s on a Debug build. A build from before 2026-12-08 doesn't know
+  the rehearsal, so a server never moves onto one. `--can-resume <format>`
+  stays, for older servers, which ask it instead.
 - **Keeping what can't be copied.** The pid stays, so the programs stay its
   children and it still gets their exit codes. The listening socket, each
   pty and each connection stay open across the exec, so a relay attached at
@@ -438,6 +448,13 @@ run. Re-exec in place has neither problem.
   Shell pane, an upgrade took 180 ms, including the check of the new build.
   An upgrade to `/bin/false` was refused and the server kept running, and a
   missing path was ignored. Quit still ended every program and the server.
+- **Rehearsal:** in a window on Xvfb (2026-12-08), with a stand-in agent
+  holding 150,000 lines of scrollback. Builds that crashed (SIGSEGV), hung,
+  or exited 1 when rehearsing were refused, each time with the same server
+  pid, build and agent. The rehearsal had only its standard files and the
+  state's memory file open. A working build rehearsed, took over through
+  `roost reload` while the agent was working, and kept the same server and
+  agent: in 36 ms on ReleaseSafe, and 11 s on a Debug build.
 - **Pop-ups:** in a window on Xvfb (2026-12-08, debug build). A Shell
   pop-up running a counting loop, and an Editor pop-up with unsaved text,
   came back hidden through `roost reload --now`, through `kill -9` of the
@@ -532,9 +549,11 @@ terminal runs `roost attach` the same way.
    old running server, so the protocol has a version from the first day.
    Handled since 2026-12-08: the server re-execs into its window's build in
    place, keeping its programs (see
-   [Moving to a new build](#moving-to-a-new-build)). What can still go
-   wrong is a new build that crashes while taking over, which ends the
-   window's programs like any server crash.
+   [Moving to a new build](#moving-to-a-new-build)). The new build
+   rehearses taking over first, so one that can't read the state or crashes
+   rebuilding the screens is refused. What can still go wrong is a new
+   build that crashes later, in its loop, which ends the window's programs
+   like any server crash.
 3. **A server crash ends every pane in its window,** which is no worse than a
    window crash today, and should be rarer with no GTK or GPU code in it.
 4. **Speed.** Two more hops per keystroke, and every byte is parsed twice.

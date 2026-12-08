@@ -378,7 +378,8 @@ What each pane runs is plain data too: the Agent pane's resume command
   back those pop-ups, hidden. The window applies Ghostty's
   shell integration to a Shell pane's shell itself, since Ghostty sees only
   the relay. A reload moves the server onto the new build as well: the
-  window asks it to, and it re-execs in place, keeping its programs, ptys
+  window asks it to, the new build rehearses taking over in a throwaway
+  process, and the server re-execs in place, keeping its programs, ptys
   and connections. How it works, what it measured, and its gaps are in
   [session-server.md](session-server.md#the-prototype).
 - **Shell panes keep their text** (`core/screen_history.zig`). Quit,

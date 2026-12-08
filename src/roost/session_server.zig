@@ -22,7 +22,9 @@
 //! re-execs into that build with the same pid, so the programs stay its
 //! children, and keeps its socket, ptys and connections open across the exec.
 //! The new code gets the rest in a memory file (`core/session_state.zig`)
-//! and builds each screen's copy again from a snapshot.
+//! and builds each screen's copy again from a snapshot. Before the exec, the
+//! new build rehearses that takeover in a throwaway process (`rehearse`), so a
+//! build that would crash while taking over is never run.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -60,8 +62,12 @@ const mirror_scrollback = 10 * 1024 * 1024;
 /// 10,000 rows (`core/screen_history.zig`), far less than this.
 const max_history = 16 * 1024 * 1024;
 
-/// How long a new build gets to say it can take over (`canResume`).
-const resume_check_ms = 5000;
+/// How long a new build gets to rehearse taking over (`rehearse`). The
+/// server waits meanwhile, and so do its programs' output and the window's
+/// relays. Generous, since only a build that hangs reaches it, and the
+/// takeover it stands for would have hung the server for good. A Debug
+/// build is far slower than ReleaseSafe at rebuilding screens.
+const rehearsal_ms = 30_000;
 
 const Session = struct {
     name: []u8,
@@ -187,15 +193,18 @@ var server_key: [16]u8 = undefined;
 /// `roost server <key>`. Started by the first `roost attach` that finds no
 /// server, detached from it.
 ///
-/// Two forms are for upgrades (`upgrade`): `roost server <key> --resume <fd>`
-/// is the new build taking over, with the old one's state in `fd`, and
-/// `roost server --can-resume <format>` says whether this build reads that
-/// state, by its exit code.
+/// Three forms are for upgrades (`upgrade`): `roost server <key> --resume
+/// <fd>` is the new build taking over, with the old one's state in `fd`;
+/// `roost server --try-resume <fd>` rehearses that and says by its exit code
+/// whether it worked (`tryResume`); and `roost server --can-resume <format>`
+/// says whether this build reads that state. Builds from before 2026-12-08
+/// ask the last one, so it stays.
 pub fn main(args: []const [:0]const u8) u8 {
     if (args.len == 3 and std.mem.eql(u8, args[1], "--can-resume")) {
         const f = std.fmt.parseInt(u16, args[2], 10) catch return 1;
         return if (state.reads(f)) 0 else 1;
     }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--try-resume")) return tryResume(args[2]);
     const resuming = args.len == 4 and std.mem.eql(u8, args[2], "--resume");
     if ((args.len != 2 and !resuming) or !proto.validKey(args[1])) {
         std.debug.print("usage: roost server <key>\n", .{});
@@ -875,15 +884,15 @@ fn fileId(path: [*:0]const u8) ?FileId {
 fn upgrade(srv: *Server, exe: [:0]const u8) void {
     // The window quit in the same round: its sessions are ending.
     if (srv.quitting) return;
-    if (!canResume(exe)) {
-        log.warn("{s} can't take over these sessions; keeping this build", .{exe});
-        return;
-    }
     const fd = writeState(srv) catch |err| {
         log.warn("could not save the sessions for an upgrade: {}; keeping this build", .{err});
         return;
     };
     defer _ = c.close(fd);
+    if (!rehearse(exe, fd)) {
+        log.warn("{s} can't take over these sessions; keeping this build", .{exe});
+        return;
+    }
 
     var key_z: [17]u8 = undefined;
     @memcpy(key_z[0..16], &server_key);
@@ -899,12 +908,20 @@ fn upgrade(srv: *Server, exe: [:0]const u8) void {
     inheritFiles(srv, false);
 }
 
-/// Whether the build at `exe` runs, and reads the state this build writes.
-/// Asked before the exec, since after it there's no going back.
-fn canResume(exe: [:0]const u8) bool {
-    var f_buf: [8]u8 = undefined;
-    const f = std.fmt.bufPrintSentinel(&f_buf, "{d}", .{state.format}, 0) catch return false;
-    const argv = [_:null]?[*:0]const u8{ "roost", "server", "--can-resume", f.ptr };
+/// Whether the build at `exe` can take over: it rehearses the takeover on
+/// the state in `fd` in a throwaway process (`roost server --try-resume`,
+/// `tryResume`). Asked before the exec, since after it there's no going
+/// back: a build that crashed while taking over would end every program in
+/// the window, an agent mid-answer included.
+///
+/// The rehearsal gets none of the server's ptys, sockets or connections,
+/// which close on exec until `inheritFiles`; only the state's memory file,
+/// which it reads with `pread`, so the real takeover still reads it whole.
+fn rehearse(exe: [:0]const u8, fd: posix.fd_t) bool {
+    var fd_buf: [16]u8 = undefined;
+    const fd_z = std.fmt.bufPrintSentinel(&fd_buf, "{d}", .{fd}, 0) catch return false;
+    const argv = [_:null]?[*:0]const u8{ "roost", "server", "--try-resume", fd_z.ptr };
+    const started = sys.milliTimestamp();
     const pid = c.fork();
     if (pid < 0) return false;
     if (pid == 0) {
@@ -913,17 +930,67 @@ fn canResume(exe: [:0]const u8) bool {
         _ = c.execve(exe, &argv, @ptrCast(c.environ));
         c._exit(127);
     }
-    var waited: u32 = 0;
-    while (waited < resume_check_ms) : (waited += 5) {
+    while (sys.milliTimestamp() - started < rehearsal_ms) {
         var status: c_int = 0;
         const r = c.waitpid(pid, &status, linux.W.NOHANG);
-        if (r == pid) return proto.exitCode(@bitCast(status)) == 0;
         if (r < 0) return false;
+        if (r == pid) {
+            const code = proto.exitCode(@bitCast(status));
+            if (code == 0) {
+                log.info("{s} rehearsed taking over in {d} ms", .{ exe, sys.milliTimestamp() - started });
+                return true;
+            }
+            // 128 and up: ended by a signal, such as a crash (SIGSEGV, 139)
+            // or a failed safety check (SIGABRT, 134). 2: a build from
+            // before 2026-12-08, which doesn't know the rehearsal.
+            log.warn("{s} failed its rehearsal of taking over (exit code {d})", .{ exe, code });
+            return false;
+        }
         sys.sleep(5 * std.time.ns_per_ms);
     }
+    log.warn("{s} didn't finish its rehearsal of taking over within {d} ms", .{ exe, rehearsal_ms });
     _ = c.kill(pid, .KILL);
     _ = c.waitpid(pid, null, 0);
     return false;
+}
+
+/// `roost server --try-resume <fd>`: the new build's rehearsal of taking
+/// over, run by the old build before it execs (`rehearse`). It reads the
+/// state in `fd` and builds every screen's copy from its snapshot, with the
+/// same code as `resumeFrom`, then takes a snapshot of each, as the first
+/// window to attach afterwards would. It takes over nothing: the sessions
+/// it builds get no pty or recording file, so it never writes to a program
+/// or resizes its pty, and it ends no program when one fails. Exits 0 when
+/// every session came back.
+fn tryResume(fd_arg: []const u8) u8 {
+    const fd = std.fmt.parseInt(posix.fd_t, fd_arg, 10) catch return 1;
+    const bytes = readState(fd) orelse {
+        log.err("rehearsal: could not read the old build's state", .{});
+        return 1;
+    };
+    defer alloc.free(bytes);
+    var parsed = state.parse(alloc, bytes) catch |err| {
+        log.err("rehearsal: the old build's state is unreadable: {}", .{err});
+        return 1;
+    };
+    defer parsed.deinit();
+    for (parsed.state().sessions) |ss| {
+        var dry = ss;
+        dry.master = -1;
+        dry.record_fd = -1;
+        const s = restoreSession(dry, parsed.blob(ss.screen) orelse "", parsed.blob(ss.to_pty) orelse "") catch |err| {
+            log.err("rehearsal: session {s} would be lost: {}", .{ ss.name, err });
+            return 1;
+        };
+        defer s.deinit();
+        var snap: std.Io.Writer.Allocating = .init(alloc);
+        defer snap.deinit();
+        snapshot(&s.term, &s.stream, &snap.writer) catch |err| {
+            log.err("rehearsal: session {s} can't be shown again: {}", .{ ss.name, err });
+            return 1;
+        };
+    }
+    return 0;
 }
 
 /// Everything the new build needs, in a memory file that stays open across
