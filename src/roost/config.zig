@@ -17,6 +17,10 @@ const internal_os = @import("../os/main.zig");
 
 const log = std.log.scoped(.roost_config);
 
+/// The `session-server` setting's default. A saved file holds the line only
+/// when it differs, so it keeps your choice when the default changes.
+const session_server_default = false;
+
 pub const Config = struct {
     alloc: Allocator,
 
@@ -51,7 +55,7 @@ pub const Config = struct {
     /// Run Agent, Shell and Editor panes in the session server, so they keep
     /// running through a reload or a crash of the window
     /// (docs/session-server.md). A prototype, off by default. Read at startup.
-    session_server: bool = false,
+    session_server: bool = session_server_default,
 
     /// Load the config, applying file overrides on top of the defaults. Never
     /// fails: a missing/unreadable file yields the defaults. The returned Config
@@ -223,9 +227,9 @@ pub const Config = struct {
         } else {
             try buf.appendSlice(self.alloc, "scratchpad-font-size = \n");
         }
-        // Written only when on: it's a prototype, and the line would read as
-        // a setting to try.
-        if (self.session_server) try buf.appendSlice(self.alloc, "session-server = true\n");
+        // Written only when it isn't the default (`session_server_default`).
+        if (self.session_server != session_server_default)
+            try buf.print(self.alloc, "session-server = {s}\n", .{boolStr(self.session_server)});
 
         // Write atomically (temp + rename) so a torn write — crash, power loss,
         // or ENOSPC mid-write — can't truncate the live config and silently

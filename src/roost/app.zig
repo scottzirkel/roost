@@ -397,8 +397,8 @@ pub fn run(environ: std.process.Environ) !void {
     // below) match config.
     tree.setFollowMouse(cfg.focus_follows_mouse);
     tree.setShowPaneTitles(cfg.show_pane_titles);
-    // Fixed for the window's life: panes already running in the server
-    // stay there.
+    // Read once per start. Panes that already run in the server stay
+    // there even when it's turned off (`session_client.claim`).
     session_client.init(cfg.session_server);
 
     // 6. Build the role-typed 4-pane workspace. Git pane runs lazygit if it's

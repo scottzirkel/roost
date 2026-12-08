@@ -250,6 +250,14 @@ window that has died. When another window attaches to a running session,
 the session moves to it, and the old pane says so and stays open, so
 closing it ends nothing.
 
+Turning the setting off takes effect once the window has quit. With it
+off, a window still takes its own slot after a reload, or a dead window's
+slot after a crash or Keep Running, when that server still runs sessions,
+and keeps using it until it quits. Starting those panes outside the server
+would run each program twice: a second agent on the same conversation, a
+second Neovim on the same file. Quit ends them, as always, and the next
+window starts its panes as plain panes.
+
 ### What replaced the design's gaps
 
 - **`ROOST_SOCK` after a crash:** each session's program gets the server's

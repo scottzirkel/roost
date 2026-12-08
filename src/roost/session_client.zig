@@ -14,9 +14,13 @@ const sys = @import("core/sys.zig");
 
 const log = std.log.scoped(.roost_sessions);
 
-/// Whether Agent panes run in the session server. Set once at startup from
-/// the `session-server` setting.
+/// Whether this window's panes run in the session server: the
+/// `session-server` setting, or, with it off, a server that still runs this
+/// window's sessions (`claim`).
 pub var enabled: bool = false;
+
+/// The `session-server` setting, read once at startup.
+var configured: bool = false;
 
 /// This binary's path, for the relay command. Read at startup: after a
 /// rebuild, `/proc/self/exe` names a deleted file, while this path then
@@ -25,9 +29,11 @@ var exe_buf: [std.fs.max_path_bytes:0]u8 = undefined;
 var exe: ?[:0]const u8 = null;
 
 pub fn init(on: bool) void {
+    configured = on;
     enabled = on;
     const n = c.readlink("/proc/self/exe", &exe_buf, exe_buf.len - 1);
     if (n <= 0) {
+        configured = false;
         enabled = false;
         return;
     }
@@ -235,13 +241,18 @@ pub fn serverPid() ?i32 {
 /// session's programs reach the window through the link (`ROOST_SOCK`), so
 /// their hooks still arrive after the window restarts with a new pid.
 /// Called when the window opens a project, before its panes are built.
+///
+/// With the setting off, the window still takes a slot whose server runs
+/// sessions it should pick up (`stillRuns`), and its panes run there until
+/// it quits. So turning the setting off takes effect at the next window
+/// start after a quit, the way a reload never ends what runs in the server.
 pub fn claim(project: []const u8, window_sock: []const u8) void {
-    if (!enabled) return;
+    if (exe == null) return;
     const runtime = runtimeDir();
     var dir_buf: [256:0]u8 = undefined;
     const d = proto.dir(&dir_buf, runtime) orelse return;
     dir_buf[d.len] = 0;
-    _ = c.mkdir(&dir_buf, 0o700);
+    if (configured) _ = c.mkdir(&dir_buf, 0o700);
 
     // Under a lock, so two windows opening on one folder at once don't both
     // take the same slot.
@@ -255,16 +266,26 @@ pub fn claim(project: []const u8, window_sock: []const u8) void {
 
     const previous = key;
     key = null;
+    enabled = configured;
     var slots: [proto.max_slots]proto.Slot = undefined;
     for (&slots, 0..) |*s, i| s.* = slotState(runtime, &proto.serverKey(project, @intCast(i)));
     if (proto.pickSlot(&slots)) |slot| {
         const k = proto.serverKey(project, @intCast(slot));
-        if (!linkTo(&k, window_sock)) return;
-        key = k;
-        writeProject(&k, project);
-        log.info("session server {s} (slot {d} on {s}{s})", .{ &k, slot, project, if (slots[slot] == .waiting) ", where sessions wait" else "" });
-        upgradeServer(&k);
-    } else log.warn("{d} windows already hold {s}'s session servers; Agent panes run as plain panes", .{ proto.max_slots, project });
+        if (configured or stillRuns(&k, slots[slot])) {
+            if (!linkTo(&k, window_sock)) return;
+            key = k;
+            enabled = true;
+            writeProject(&k, project);
+            log.info("session server {s} (slot {d} on {s}{s})", .{ &k, slot, project, if (slots[slot] == .waiting) ", where sessions wait" else "" });
+            if (!configured) log.info("session-server is off, but this window's sessions still run in {s}: its panes stay there until the window quits", .{&k});
+            upgradeServer(&k);
+        } else if (slots[slot] == .own) {
+            // Off after a reload, with nothing left running: let the slot go.
+            var own_buf: [256]u8 = undefined;
+            if (proto.path(&own_buf, runtime, &k, "window")) |p| _ = c.unlink(p);
+            if (proto.path(&own_buf, runtime, &k, "project")) |p| _ = c.unlink(p);
+        }
+    } else if (configured) log.warn("{d} windows already hold {s}'s session servers; Agent panes run as plain panes", .{ proto.max_slots, project });
 
     // A project switch: the old project's link would keep its slot taken.
     if (previous) |*old| if (key == null or !std.mem.eql(u8, old, &key.?)) {
@@ -272,6 +293,19 @@ pub fn claim(project: []const u8, window_sock: []const u8) void {
         if (proto.path(&old_buf, runtime, old, "window")) |p| _ = c.unlink(p);
         if (proto.path(&old_buf, runtime, old, "project")) |p| _ = c.unlink(p);
     };
+}
+
+/// With the setting off, whether the window should still take slot `slot`'s
+/// server `k`: it's this window's own after a reload, or a gone window's
+/// after a crash or Keep Running, and sessions still run there. Starting
+/// those panes outside it would run each program twice: a second agent on
+/// the same conversation, a second Neovim on the same file.
+fn stillRuns(k: *const [16]u8, slot: proto.Slot) bool {
+    if (slot != .own and slot != .waiting) return false;
+    var buf: [4096]u8 = undefined;
+    // No list in time: assume it runs sessions if it answers at all.
+    const names = running(k, &buf) orelse return answers(k);
+    return names.len > 0;
 }
 
 /// Have the server `server` run this window's build, keeping its sessions.

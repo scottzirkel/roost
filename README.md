@@ -674,7 +674,9 @@ A service is an action that keeps running, such as a dev server. Add
   shell and editor keep running until you open the project again, which
   picks them up. Until then, `roost status --all` and the bar list the
   project as running without a window, with whether its agent is working
-  or waiting for you, and `roost reopen` brings it back.
+  or waiting for you, and `roost reopen` brings it back. To turn it off,
+  set `session-server = false`, then quit each window (`Ctrl+Q`) and open
+  it again: a reload keeps what runs in the server.
   See [docs/session-server.md](docs/session-server.md).
 - **Layouts & recents** live in `~/.config/roost/` (one layout file per project,
   keyed by path).

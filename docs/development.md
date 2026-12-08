@@ -220,6 +220,13 @@ move the copy over it (`cp $BIN $BIN.new && mv $BIN.new $BIN`), or
   runs `roost shell` and `roost open` from lines the test appends to a file
   drives the Shell and Editor panes without typing into the window, and
   passes the check that only the window's own panes may send those.
+- **Turning it off:** with a fake agent running in the server, set
+  `session-server = false` in the instance's config and reload. The agent
+  keeps its pid, no second one starts, and the window's log says its
+  sessions still run in the server. After `roost close --all --yes` (with
+  the instance's `XDG_RUNTIME_DIR`), a new window runs its panes without a
+  server. A `kill -9` of the window instead, then a new window, picks the
+  waiting agent up.
 - **Try a server change in a test window first.** A reload now runs the
   new server code under the programs already running. The new build first
   rehearses taking over (`roost server --try-resume`), which catches a
