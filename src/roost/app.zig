@@ -17,6 +17,7 @@ const builtin = @import("builtin");
 const posix = @import("core/posix.zig");
 
 const adw = @import("adw");
+const gdk = @import("gdk");
 const gio = @import("gio");
 const glib = @import("glib");
 const gobject = @import("gobject");
@@ -4519,9 +4520,15 @@ fn notifyPullRequest(ar: *ActionRun, gapp: *gtk.Application) void {
 /// live search query so the filter func and the Enter-runs-first-match handler
 /// agree on what's visible. Row i is `a.actions[i]`, then
 /// `a.suggestions[i - a.actions.len]` (`fillPalette`).
+///
+/// Keyboard focus stays in the search field: Up and Down highlight a row
+/// (the list's selection), and Enter runs the highlighted row, or else the
+/// best match for what's typed. Left to GTK, the arrows would move focus
+/// into the list, where Enter goes to the dialog instead and closes it.
 const Palette = struct {
     a: *AppContext,
     list: *gtk.ListBox,
+    scroller: *gtk.ScrolledWindow,
     search: *gtk.SearchEntry,
     dialog: *adw.AlertDialog,
     query: [128]u8 = undefined,
@@ -4591,7 +4598,8 @@ fn presentActionPalette(a: *AppContext) void {
     const list = gtk.ListBox.new();
     list.setSelectionMode(.single);
     const search = gtk.SearchEntry.new();
-    palette.* = .{ .a = a, .list = list, .search = search, .dialog = undefined };
+    const scroller = gtk.ScrolledWindow.new();
+    palette.* = .{ .a = a, .list = list, .scroller = scroller, .search = search, .dialog = undefined };
     fillPalette(palette);
 
     list.setFilterFunc(paletteFilter, palette, null);
@@ -4604,8 +4612,13 @@ fn presentActionPalette(a: *AppContext) void {
     // The search entry takes Escape for itself ("stop-search"), so the dialog
     // never sees it. Esc closes the palette, as it does everywhere else.
     _ = gtk.SearchEntry.signals.stop_search.connect(search, *Palette, onPaletteStopSearch, palette, .{});
+    // Before the search field's own text handling, which would pass the
+    // arrows on as focus moves.
+    const keys = gtk.EventControllerKey.new();
+    keys.as(gtk.EventController).setPropagationPhase(.capture);
+    _ = gtk.EventControllerKey.signals.key_pressed.connect(keys, *Palette, onPaletteSearchKey, palette, .{});
+    search.as(gtk.Widget).addController(keys.as(gtk.EventController));
 
-    const scroller = gtk.ScrolledWindow.new();
     scroller.setPolicy(.never, .automatic);
     scroller.setMaxContentHeight(400);
     scroller.setPropagateNaturalHeight(1);
@@ -4623,7 +4636,8 @@ fn presentActionPalette(a: *AppContext) void {
     palette.dialog = dialog;
     dialog.setExtraChild(vbox.as(gtk.Widget));
     dialog.addResponse("close", "Close");
-    dialog.setDefaultResponse("close");
+    // No default response: it would take Enter from a row that has focus
+    // (by Tab or a click), and close the palette instead of running it.
     dialog.setCloseResponse("close");
     _ = adw.Dialog.signals.closed.connect(dialog.as(adw.Dialog), *Palette, onPaletteClosed, palette, .{});
     dialog.choose(a.window.as(gtk.Widget), null, null, null);
@@ -4717,12 +4731,47 @@ fn onPaletteSearchChanged(search: *gtk.SearchEntry, palette: *Palette) callconv(
     palette.query_len = n;
     palette.list.invalidateFilter();
     palette.list.invalidateHeaders();
+    // A highlighted row the search hid no longer counts.
+    if (palette.list.getSelectedRow()) |row| if (row.as(gtk.Widget).getChildVisible() == 0) palette.list.unselectAll();
+}
+
+/// Up and Down in the search field move the highlight over the rows showing.
+/// With none highlighted, Down starts at the first and Up at the last.
+fn onPaletteSearchKey(_: *gtk.EventControllerKey, keyval: c_uint, _: c_uint, _: gdk.ModifierType, palette: *Palette) callconv(.c) c_int {
+    const down = switch (keyval) {
+        gdk.KEY_Down, gdk.KEY_KP_Down => true,
+        gdk.KEY_Up, gdk.KEY_KP_Up => false,
+        else => return 0,
+    };
+    var shown: std.ArrayListUnmanaged(*gtk.ListBoxRow) = .empty;
+    defer shown.deinit(palette.a.alloc);
+    var i: c_int = 0;
+    while (palette.list.getRowAtIndex(i)) |row| : (i += 1) {
+        if (row.as(gtk.Widget).getChildVisible() != 0) shown.append(palette.a.alloc, row) catch return 1;
+    }
+    if (shown.items.len == 0) return 1;
+    const last = shown.items.len - 1;
+    const selected = palette.list.getSelectedRow();
+    const at: ?usize = for (shown.items, 0..) |row, k| {
+        if (selected == row) break k;
+    } else null;
+    const next = if (at) |k| (if (down) @min(k + 1, last) else k -| 1) else if (down) 0 else last;
+    const row = shown.items[next];
+    palette.list.selectRow(row);
+    if (palette.scroller.getChild()) |child| if (gobject.ext.cast(gtk.Viewport, child)) |viewport| viewport.scrollTo(row.as(gtk.Widget), null);
+    return 1;
 }
 
 fn onPaletteSearchActivate(_: *gtk.SearchEntry, palette: *Palette) callconv(.c) void {
-    // Enter runs the first action showing, but a script only by its whole
-    // name (`core/palette.zig`).
     const a = palette.a;
+    // The row the arrows highlighted, whatever it is: you picked it.
+    if (palette.list.getSelectedRow()) |row| if (row.as(gtk.Widget).getChildVisible() != 0) {
+        const item = paletteItem(a, row.getIndex()) orelse return;
+        _ = palette.dialog.as(adw.Dialog).close();
+        return runPaletteItem(a, item);
+    };
+    // Otherwise the first action showing, but a script only by its whole
+    // name (`core/palette.zig`).
     var rows: std.ArrayListUnmanaged(palette_rules.Row) = .empty;
     defer rows.deinit(a.alloc);
     var i: c_int = 0;

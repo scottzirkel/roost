@@ -720,7 +720,11 @@ the agent while passing tests just notify.
   so its output opens in the progress view.
 - In the palette, Enter runs the first matching action, but a script only
   on an exact name match (`core/palette.zig`). Clicking a row runs either,
-  since that's a deliberate pick.
+  since that's a deliberate pick, and so does Enter on a row Up and Down
+  highlighted. Focus stays in the search field while the arrows move the
+  list's selection (a capture-phase key controller), and the dialog has no
+  default response: GTK would otherwise move focus into the list, where
+  the default response, Close, took Enter and closed the palette.
 - **Saving appends text.** One pass of std's JSON scanner finds the end of
   the `actions` list (or of the object, to add one), and the entry goes in
   there, indented like its neighbors. The rest of the file stays byte for

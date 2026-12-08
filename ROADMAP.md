@@ -36,16 +36,6 @@ agents from a phone or another computer.
       hooks, above screen reading. Claude Code doesn't send it, so this pays
       off as other agents adopt it.
 
-## Fixes
-
-- [ ] Enter in the action palette (Ctrl+Shift+P) should run the row the
-      arrow keys highlighted. Today the arrows highlight a row, but Enter
-      closes the palette without running anything, so you have to reopen
-      it and click the row (reported 2026-12-08). The cause isn't checked
-      yet; the dialog's default response is Close, which may be what takes
-      Enter. Keep focus in the search field, move the list's selection with
-      Up and Down, and have Enter run the selected row.
-
 ## Later: macOS
 
 A native Mac Roost: a Swift/AppKit shell around libghostty and Roost's shared
