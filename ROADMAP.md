@@ -38,11 +38,13 @@ agents from a phone or another computer.
 
 ## Fixes
 
-- [ ] The action palette (Ctrl+Shift+P) doesn't pick rows with the arrow
-      keys. The arrows leave the Close button focused, so Enter closes the
-      palette instead of running the row you moved to (reported
-      2026-12-08). Up and Down in the search field should move the list's
-      highlight, and Enter should run the highlighted row.
+- [ ] Enter in the action palette (Ctrl+Shift+P) should run the row the
+      arrow keys highlighted. Today the arrows highlight a row, but Enter
+      closes the palette without running anything, so you have to reopen
+      it and click the row (reported 2026-12-08). The cause isn't checked
+      yet; the dialog's default response is Close, which may be what takes
+      Enter. Keep focus in the search field, move the list's selection with
+      Up and Down, and have Enter run the selected row.
 
 ## Later: macOS
 
