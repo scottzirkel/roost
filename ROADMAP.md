@@ -8,25 +8,31 @@ Last updated 2026-12-07.
 ## Now: decide whether panes outlive the window
 
 A reload or crash ends every pane's process. Only the agent's conversation,
-services and, after a reload or quit, Shell panes' text come back. Rex keeps every session in a
-server process, so nothing is lost and a reopened window picks up where it
-left off.
+services and, after a reload or quit, Shell panes' text come back.
 
-The design is in [docs/session-server.md](docs/session-server.md): a small
-server per window owns each pane's process and keeps a copy of its screen
-with libghostty-vt (Ghostty's terminal core as a library). The window's
-terminal runs `roost attach`, which relays bytes untouched, so it needs no
-change to Ghostty, and a new window gets a snapshot of the screen. One
-server per window, not per machine, so a server crash stays inside one
-window. Decide before building the Mac shell, because the Mac app would
-become a client of that server. Keep it local: Moe already reaches agents
-from a phone or another computer.
+The prototype is built. With `session-server = true` in the config (off by
+default), Agent panes run in a small server per window, which keeps a copy
+of each screen with libghostty-vt (Ghostty's terminal core as a library).
+The pane's terminal runs `roost attach`, which relays bytes untouched, so
+nothing in Ghostty changed. A reload or a killed window only detaches the
+agent, and the next window attaches again and gets its screen back. It met
+every go/no-go measure, with real Claude Code: see
+[docs/session-server.md](docs/session-server.md#the-prototype). Decide
+before building the Mac shell, because the Mac app would become a client of
+that server. Keep it local: Moe already reaches agents from a phone or
+another computer.
 
-- [ ] Prototype, for Agent panes only, behind a setting that is off by
-      default. It's a go if the round-trip snapshot test passes, keystrokes
-      take under 1 ms longer, large output is no more than 20% slower, and
-      Claude keeps working through a reload and a killed window. Waiting on
-      the go-ahead.
+- [ ] Go or no-go on the steps below. Waiting on the go-ahead.
+- [ ] Shell and Editor panes in the server, with Ghostty's shell
+      integration applied to the shell, as Ghostty does for its own panes.
+- [ ] Keep Running in the Quit dialog, and a count of the windows waiting
+      to be reopened in `roost status --all` and the bar (decided
+      2026-12-07). Quitting ends the window's sessions until then.
+- [ ] Agent panes in pop-ups. They run outside the server today, since a
+      pop-up isn't saved with the layout.
+- [ ] Drop most of the reload wait: agents now survive a reload.
+- [ ] Move sessions to a new server after an upgrade, by passing each pty
+      over the socket. Needed before the setting is on by default.
 - [ ] Read the program status protocol (OSC 7501) in that server. A
       program reports idle, working, waiting, finished or failed with an
       escape code, so nothing has to read its screen. Ghostty's app drops

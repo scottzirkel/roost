@@ -204,6 +204,31 @@ Unix socket paths are limited to 108 bytes, and scratch directories are often
 longer. Put test sockets in `$XDG_RUNTIME_DIR`, and don't name them
 `roost-*.sock`: Roost sweeps those at startup.
 
+## Testing the session server
+
+The [session server](session-server.md) is off unless the instance's config
+has `session-server = true`. Give the instance its own `XDG_RUNTIME_DIR`
+(mode 0700, with a short path), so its servers, in
+`$XDG_RUNTIME_DIR/roost-sessions/`, never mix with your live windows'. A
+server outlives the window that started it until its last session ends, so
+after a test check for a leftover `roost server <key>` and stop it by pid.
+
+- **Survival:** in an isolated window on Xvfb, run `roost reload --now`
+  and `kill -9` the window, then start a new one with the same
+  `ROOST_PROJECT` and runtime folder. The agent's pid should stay the same.
+  `roost status --json` on the new window's socket shows its hooks arrive.
+  A small script that prints a line every second and calls `roost-notify`
+  stands in for the agent (`ROOST_AGENT`) without spending tokens.
+- **Round-trip:** record a program's raw output by running it in a server
+  started with `ROOST_SESSION_RECORD=<folder>` in its environment (the relay
+  that starts a server passes its own on), which writes
+  `<folder>/<session>.out`. Then `roost session-check <cols>x<rows>
+  <files>` cuts each file at nine points, attaches a fresh terminal from the
+  snapshot at each, and reports any difference. Record at the size you
+  check at.
+- **Speed:** measure on a ReleaseSafe build. Debug builds of the terminal
+  code are many times slower.
+
 ## Probing an agent CLI
 
 Detection rules must match what a tool really shows. To probe one, run it in a
@@ -283,6 +308,12 @@ Open for closing a pane; see the [roadmap](../ROADMAP.md#known-issues).
   at startup. A bare `setenv` never reaches new panes, and can leave that
   view pointing at freed memory. `process_env.set` calls `setenv`, then
   `global.syncEnviron` to renew the view.
+- **Don't use `std.posix.tcgetattr` or `tcsetattr`.** In Zig 0.17 they call
+  glibc's, which fills glibc's 60-byte `termios`, while `std.posix.termios`
+  on Linux is the kernel's 44-byte one. glibc writes past the end of it.
+  Debug builds survived it, and the ReleaseSafe relay crashed. Use
+  `std.os.linux.tcgetattr` and `tcsetattr`, which ask the kernel directly
+  with the kernel's struct (`session_attach.zig`).
 - **Hyprland tiles the window,** so default sizes and maximize calls do
   nothing. With no title bar, the window title is invisible inside the window,
   so in-app context belongs in pane headers.

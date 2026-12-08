@@ -1512,7 +1512,18 @@ fn status(args: []const [:0]const u8, out: *std.Io.Writer, err: *std.Io.Writer) 
 /// The socket of the window this pane is in, from ROOST_SOCK.
 fn paneSocket() ?[]const u8 {
     const sock = posix.getenv("ROOST_SOCK") orelse return null;
-    return if (sock.len > 0) sock else null;
+    if (sock.len == 0) return null;
+    // An Agent pane in the session server gets a link to its window's
+    // socket (`core/session_proto.zig`). The window's own name, which holds
+    // its pid, is where the link points.
+    return resolveLink(sock, &pane_socket_buf);
+}
+
+var pane_socket_buf: [std.fs.max_path_bytes]u8 = undefined;
+
+/// Where `path` leads when it's a link, else `path`.
+fn resolveLink(path: []const u8, buf: []u8) []const u8 {
+    return sys.realpath(std.Io.Dir.cwd(), path, buf) catch path;
 }
 
 fn socketDir() []const u8 {

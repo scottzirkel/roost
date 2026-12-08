@@ -38,6 +38,7 @@ const tree = @import("tree.zig");
 const project = @import("project.zig");
 const Project = project.Project;
 const ipc = @import("ipc.zig");
+const session_client = @import("session_client.zig");
 const git = @import("git.zig");
 const actions = @import("actions.zig");
 const ansi = @import("ansi.zig");
@@ -377,6 +378,9 @@ pub fn run(environ: std.process.Environ) !void {
     // below) match config.
     tree.setFollowMouse(cfg.focus_follows_mouse);
     tree.setShowPaneTitles(cfg.show_pane_titles);
+    // Fixed for the window's life: panes already running in the server
+    // stay there.
+    session_client.init(cfg.session_server);
 
     // 6. Build the role-typed 4-pane workspace. Git pane runs lazygit if it's
     //    on PATH, else the user's shell (so the demo shows no error cards).
@@ -452,6 +456,7 @@ pub fn run(environ: std.process.Environ) !void {
         log.warn("ipc socket unavailable (agent notifications disabled) err={}", .{err});
     }
     defer if (have_server) server.deinit();
+    if (have_server) if (pane_cwd) |p| session_client.claim(p, server.path);
 
     // Resolve the scratchpad file for this project (Workspace dupes it, so we
     // free our copy right after).
@@ -505,6 +510,14 @@ pub fn run(environ: std.process.Environ) !void {
     tree.clearHistory();
     if (history_dir) |d| screen_history.clear(d);
     layout_arena.deinit(); // SerNode no longer needed once the tree is built
+    // A window started after a crash finds each Agent's session by the pane
+    // id saved here, so save the ids now, not at the first change.
+    if (session_client.current() != null) if (pane_cwd) |p| {
+        if (workspace.serialize(alloc)) |bytes| {
+            defer alloc.free(bytes);
+            project.writeLayout(alloc, p, bytes);
+        } else |_| {}
+    };
     workspace.window = window.as(gtk.Window); // for live-focus sync on ops
     window.as(gtk.Window).setChild(workspace.root);
 
@@ -955,6 +968,9 @@ fn onWindowCloseRequest(_: *gtk.Window, app_ctx: *AppContext) callconv(.c) c_int
     stopActiveRuns();
     saveLayout(app_ctx);
     saveHistory(app_ctx);
+    // Quitting ends what runs in the window, as it would without the
+    // session server.
+    session_client.endAll();
     // Services get Ctrl+C and a few seconds to clean up, like in a terminal.
     services.stopAllBlocking();
     exitNow(app_ctx);
@@ -2251,6 +2267,9 @@ fn rebuildWorkspace(app_ctx: *AppContext, new_path: []const u8) void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const saved = loadLayout(alloc, arena.allocator(), new_project.path);
+    // The new project's server, before its panes are built. The old tree
+    // keeps its own server to end its panes in.
+    if (app_ctx.server) |srv| session_client.claim(new_project.path, srv.path);
 
     const scratch_path = app_ctx.config.scratchpadPathFor(alloc, new_project.path);
     defer if (scratch_path) |p| alloc.free(p);
@@ -2282,6 +2301,9 @@ fn rebuildWorkspace(app_ctx: *AppContext, new_path: []const u8) void {
     if (app_ctx.current.path.len > 0) app_ctx.current.deinit();
     app_ctx.current = new_project;
     project.recordRecent(alloc, new_project.path);
+    // As at startup: a window started after a crash finds each Agent's
+    // session by the pane ids saved here.
+    if (session_client.current() != null) saveLayout(app_ctx);
 
     setWindowTitle(alloc, app_ctx.window, new_project);
     // Reload wired actions for the new project (its per-repo file changes) and

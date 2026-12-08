@@ -1,7 +1,9 @@
-# Panes that outlive the window: design spike
+# Panes that outlive the window
 
-Status: proposal, 2026-12-07. Nothing here is built yet. The decision it asks
-for is at the end: whether to build the prototype.
+Status: the prototype is built, for Agent panes only, behind the
+`session-server` setting, which is off by default. It met every go/no-go
+measure (see [The prototype](#the-prototype)). The decision left is whether
+to go on to the next steps in the [Plan](#plan).
 
 ## The problem
 
@@ -62,18 +64,22 @@ attach depends on the snapshot. It works with zero Ghostty edits.
 - **One server per window, not per machine.** Roost runs each window as its
   own process so one crash can't take down the others. A server per machine
   would undo that: one server crash would end every pane in every window.
-  The window saves its server's id in its layout file, so a window started
-  after a crash finds the server again. (The roadmap said per machine; this
-  changes it.)
+  A window started after a crash finds its server again without saving
+  anything (see [Which server is a window's](#which-server-is-a-windows)).
 
 ### Starting a pane
 
-The window builds the pane with `roost attach --new <session> -- <command>`.
-The relay runs inside Ghostty, so it already has Ghostty's environment
-(`TERM`, `TERMINFO`, `ROOST_PANE` and so on). It applies Ghostty's own shell
-integration to the command (`shell_integration.setup` in Ghostty's termio,
-which Ghostty would have run had it started the shell itself), then sends
-the command, environment, folder and size to the server, which starts it.
+The window builds the pane with `roost attach <server> <session> --
+<command>`. The relay runs inside Ghostty, so it already has Ghostty's
+environment (`TERM`, `TERMINFO`, `ROOST_PANE` and so on). It sends the
+command, environment, folder and size to the server, which starts the
+command unless that session is already running.
+
+Shell panes will also need Ghostty's shell integration applied to the
+command (`shell_integration.setup` in Ghostty's termio, which Ghostty would
+have run had it started the shell itself). Agent panes don't: they run
+`/bin/sh -c <agent command>`, and Ghostty integrates only the shells it
+knows (bash, zsh, fish, elvish, nushell), never `sh`.
 
 ### Attaching again
 
@@ -143,6 +149,120 @@ Never both, or the program reads two answers.
   each agent's conversation (resume), and, if saved to disk, each pane's
   screen history (see below).
 
+## The prototype
+
+Built 2026-12-07, for Agent panes, on Linux. Turn it on with
+`session-server = true` in `~/.config/roost/config`. A window reads it once at
+startup.
+
+### The pieces as built
+
+- **`core/session_proto.zig`:** the protocol, server names and file paths.
+  Plain std, with tests.
+- **`session_server.zig`:** `roost server <key>`. One thread around `poll`.
+  The mirror is libghostty-vt's `Terminal` with 10 MiB of scrollback. When the
+  window falls more than 4 MiB behind, the server stops reading the
+  program's output until it catches up, which slows the program the way a
+  slow terminal does. The server exits once its last session ends.
+- **`session_attach.zig`:** `roost attach`, the relay. When no server
+  answers, it starts one, detached in its own session, under a lock so two
+  relays don't both start one. When none can start, it runs the command
+  itself, so the pane still works.
+- **`session_client.zig`:** the window's side. It picks the window's server,
+  builds the relay command, and ends sessions.
+
+### The protocol
+
+Each message is a 5-byte header (a kind byte and a little-endian 32-bit
+length) and up to 1 MiB of payload. The relay's first message, `hello`, is
+JSON and carries the protocol version (1). The server answers with a JSON
+`welcome`, or `refused` with a reason. After that, program output and
+keystrokes go as raw bytes. Sizes are 8 bytes: columns, rows, and the
+pixel width and height. `exit` carries the program's exit code, or 128 plus
+the signal that ended it, as shells report it.
+
+### Which server is a window's
+
+A server's name is 16 hex digits hashed from the window's project folder and
+a slot number. Its files live in `$XDG_RUNTIME_DIR/roost-sessions/`, a 0700
+folder: `<name>.sock`, `.log`, `.lock`, and `.window`, a link to the window's
+own socket.
+
+When a window opens a project, it takes the first slot whose `.window` link
+is missing, points at itself, or points at a window that has died. A
+reload keeps the window's pid, so it gets its own slot back. A window
+started after a crash gets the dead window's slot, and with it the server
+and its sessions. A second window open on the same folder finds slot 0 held
+by a live window and takes slot 1, so it gets its own server. Each session
+is named by its pane's id, which the layout file now keeps for these panes
+(`"pane"` on the leaf), and the layout is saved as soon as the window opens.
+
+The server also records which window each session belongs to. Closing a
+pane or quitting ends only the caller's own sessions, plus those of a
+window that has died. When another window attaches to a running session,
+the session moves to it, and the old pane says so and stays open, so
+closing it ends nothing.
+
+### What replaced the design's gaps
+
+- **`ROOST_SOCK` after a crash:** each session's program gets the server's
+  `.window` link as `ROOST_SOCK`, not the window's socket. The window points
+  the link at itself when it opens, so hooks reach whichever window holds
+  the session. `ROOST_PANE` stays right, because the session keeps its
+  pane's id.
+- **The caller check:** `roost shell` and `roost run` are also accepted from
+  processes below the window's server, found by its socket's peer pid. The
+  server is the window's alone, so that's as strict as the window's own
+  check.
+- **The snapshot:** the formatter's output for the main screen and its
+  scrollback, then the alternate screen when it's active. The cursor's
+  shape and the title are added. When the size hasn't changed, the server
+  sends the program `SIGWINCH` itself, so a full-screen program redraws.
+
+### Results
+
+- **The gate holds:** `git -C vendor/ghostty diff --name-only v1.4.0` lists
+  only `build.zig`.
+- **Round-trip:** `roost session-check` replays recordings of Claude Code,
+  Neovim, lazygit, yazi and bash. It cuts each recording at nine points,
+  attaches a fresh terminal from the snapshot there, and feeds both
+  terminals the rest. Every cut matched in text on both screens, styles,
+  modes, cursor and title. The Claude Code recording is short: its start
+  screen and typing at its prompt, not a streamed answer.
+- **Keystrokes:** about 10 µs longer to echo (median 13 µs against 4 µs
+  direct, p99 under 60 µs), against a limit of 1 ms. Measured on the
+  ReleaseSafe build, with `cat` echoing through a pty.
+- **Large output:** 60 MB of colored text, read by a Python loop, took 5%
+  to 14% longer through the server than direct, against a limit of 20%. In
+  a real window's Agent pane on Xvfb, where Ghostty itself is the
+  bottleneck at 15 to 21 MB/s with software drawing, the same file showed
+  no slower with the server than without (two runs each).
+- **Survival:** in an isolated window on Xvfb, Claude Code (Haiku) kept
+  writing an answer through `roost reload --now`, and another through
+  `kill -9` of the window and a new window opening. The same Claude process
+  ran throughout, its hooks set the new window's state to working and then
+  done, and the new window showed the answer's end. A stand-in agent also
+  ran `roost shell --wait` from the new window, and it ran in that window's
+  Shell pane. Quit ended Claude and the server. Two windows on one folder
+  each got their own server, and each window's hooks reached only that
+  window.
+
+### Known gaps
+
+- **Only Agent panes,** and not in a pop-up: a pop-up isn't saved with the
+  layout, so no later window would find its session.
+- **No Keep Running yet:** quitting always ends the window's sessions.
+- **`roost reload` still waits** for agents to be free, though they now
+  survive it.
+- **Kitty graphics images** aren't in the snapshot.
+- **Ghostty's password lock icon goes dark** in these panes, because the
+  window's pty belongs to the relay, which is always raw.
+- **No upgrade path:** a reload runs the new build's relay against the old
+  build's server, which is fine while protocol 1 holds.
+- **Two windows on one folder share one layout file,** as before, so a window
+  started after a crash may get the other window's pane ids. Its sessions
+  then wait in its server until it quits.
+
 ## What the server gives Roost besides survival
 
 The mirror's libghostty-vt terminal calls back on events, whether or not a
@@ -164,15 +284,12 @@ the same way.
 - **`ROOST_SOCK` after a crash.** Each pane's processes keep the environment
   they started with. A reload keeps the window's pid, so the socket path
   stays right. A crash doesn't: the new window has a new pid, and hooks in a
-  re-attached agent would write to a dead socket. Fix: point `ROOST_SOCK` at
-  a path that doesn't change, such as the server's socket, which passes
-  each message on to the attached window. `ROOST_PANE` must stay the same
-  per session for the same reason.
+  re-attached agent would write to a dead socket. The prototype points
+  `ROOST_SOCK` at a link the window renews (see above).
 - **The caller check** (`core/caller.zig`) accepts `roost shell` and
   `roost run` only from processes below the window's pid. Pane processes
-  would be the server's children. The window would ask the server which
-  session a process belongs to, and accept it only if that session is
-  attached to it.
+  are the server's children, so the prototype accepts those below the
+  window's own server too.
 - **Pane checks keep working.** `hasLiveProcess`, `atPrompt` and
   `promptState` read the window's own Ghostty terminal, which sees every
   byte. Only the prompt-mark gap after a snapshot affects them.
@@ -202,9 +319,9 @@ the same way.
 
 ## Plan
 
-**Prototype** (about 2 to 3 days): `roost server` and `roost attach`, Agent
-panes only, on Linux, behind a setting that is off by default. It's a go
-when all of these hold:
+**Prototype** (built; see [Results](#results)): `roost server` and
+`roost attach`, Agent panes only, on Linux, behind a setting that is off by
+default. It's a go when all of these hold:
 
 - The gate still holds: `git -C vendor/ghostty diff --name-only v1.4.0`
   lists only `build.zig`.
@@ -219,9 +336,9 @@ when all of these hold:
 
 **Then**, if it's a go:
 
-1. Shell and Editor panes; reload and crash both re-attach.
-2. The stable `ROOST_SOCK`, the caller check, program status and state from
-   the mirror; drop most of the reload wait.
+1. Shell and Editor panes, with Ghostty's shell integration; Keep Running
+   in the Quit dialog; pop-up panes.
+2. Program status and state from the mirror; drop most of the reload wait.
 3. Server upgrades by passing ptys over the socket. Then the Mac app, as a
    client.
 

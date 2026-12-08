@@ -48,6 +48,10 @@ pub const Config = struct {
     scratchpad_font_family: ?[]const u8 = null,
     /// Scratchpad editor font size in points. null → inherit the GTK default.
     scratchpad_font_size: ?u8 = null,
+    /// Run Agent panes in the session server, so they keep running through a
+    /// reload or a crash of the window (docs/session-server.md). A prototype,
+    /// off by default. Read at startup.
+    session_server: bool = false,
 
     /// Load the config, applying file overrides on top of the defaults. Never
     /// fails: a missing/unreadable file yields the defaults. The returned Config
@@ -178,6 +182,8 @@ pub const Config = struct {
             self.setScratchFontFamily(val);
         } else if (std.mem.eql(u8, key, "scratchpad-font-size")) {
             self.setScratchFontSize(val);
+        } else if (std.mem.eql(u8, key, "session-server")) {
+            self.session_server = parseBool(val) orelse self.session_server;
         } else {
             log.warn("unknown config key '{s}'", .{key});
         }
@@ -217,6 +223,9 @@ pub const Config = struct {
         } else {
             try buf.appendSlice(self.alloc, "scratchpad-font-size = \n");
         }
+        // Written only when on: it's a prototype, and the line would read as
+        // a setting to try.
+        if (self.session_server) try buf.appendSlice(self.alloc, "session-server = true\n");
 
         // Write atomically (temp + rename) so a torn write — crash, power loss,
         // or ENOSPC mid-write — can't truncate the live config and silently

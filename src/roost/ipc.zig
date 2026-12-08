@@ -62,6 +62,7 @@ const git_head = @import("core/git_head.zig");
 const agent_msg = @import("core/agent_msg.zig");
 const held_text = @import("core/held_text.zig");
 const caller = @import("core/caller.zig");
+const session_client = @import("session_client.zig");
 
 const log = std.log.scoped(.roost_ipc);
 
@@ -364,7 +365,11 @@ pub const Server = struct {
         const Cred = extern struct { pid: i32, uid: u32, gid: u32 };
         var cred: Cred = .{ .pid = 0, .uid = 0, .gid = 0 };
         posix.getsockopt(fd, posix.SOL.SOCKET, posix.SO.PEERCRED, std.mem.asBytes(&cred)) catch return false;
-        return caller.insideWindow(cred.pid, std.os.linux.getpid(), procParent);
+        if (caller.insideWindow(cred.pid, std.os.linux.getpid(), procParent)) return true;
+        // An Agent pane in the session server runs below this window's
+        // server, not below the window.
+        const server_pid = session_client.serverPid() orelse return false;
+        return caller.insideWindow(cred.pid, server_pid, procParent);
     }
 
     /// A process's parent, from `/proc/<pid>/stat`.

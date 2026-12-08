@@ -230,6 +230,9 @@ pub const Saved = struct {
     session: []const u8 = "",
     /// A pane's own folder (see `PaneDir`), or "" for the project's.
     dir: []const u8 = "",
+    /// The id of a pane whose program runs in the session server (`live`),
+    /// to keep it: the program's `ROOST_PANE` and its session's name.
+    pane: ?u32 = null,
 };
 
 /// A saved layout as read from JSON. Recursive via heap pointers. Strings are
@@ -242,6 +245,8 @@ pub const SerNode = union(enum) {
         session: []const u8 = "",
         /// A pane's own folder (see `PaneDir`), or "".
         dir: []const u8 = "",
+        /// See `Saved.pane`.
+        pane: ?u32 = null,
     },
     split: struct {
         orientation: []const u8, // "horizontal" | "vertical"
@@ -292,7 +297,12 @@ fn serFromValue(arena: Allocator, value: std.json.Value) ParseError!*SerNode {
             (if (PaneDir.valid(d)) try arena.dupe(u8, d) else "")
         else
             "";
-        node.* = .{ .leaf = .{ .role = try arena.dupe(u8, role_str), .session = session, .dir = dir } };
+        // A pane id that isn't one is dropped too: the pane gets a new id.
+        const pane: ?u32 = if (obj.get("pane")) |v| switch (v) {
+            .integer => |n| if (n > 0 and n <= std.math.maxInt(u32)) @intCast(n) else null,
+            else => null,
+        } else null;
+        node.* = .{ .leaf = .{ .role = try arena.dupe(u8, role_str), .session = session, .dir = dir, .pane = pane } };
         return node;
     }
     if (std.mem.eql(u8, type_str, "split")) {
@@ -331,12 +341,22 @@ pub fn dropSessions(node: *SerNode) void {
         .leaf => |*l| {
             l.session = "";
             l.dir = "";
+            l.pane = null;
         },
         .split => |*sp| {
             dropSessions(sp.start);
             dropSessions(sp.end);
         },
     }
+}
+
+/// The highest pane id a parsed layout keeps (`Saved.pane`), or 0. New panes
+/// get ids above it, so they never take a kept one.
+pub fn maxSavedPane(node: *const SerNode) u32 {
+    return switch (node.*) {
+        .leaf => |l| l.pane orelse 0,
+        .split => |sp| @max(maxSavedPane(sp.start), maxSavedPane(sp.end)),
+    };
 }
 
 /// A parsed layout's Agent sessions, comma-separated in tree order, with an
@@ -437,6 +457,11 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             /// The pane's own folder, such as a worktree, or empty when it
             /// runs in the project's. Never set on a Scratchpad.
             dir: PaneDir = .{},
+            /// Its program runs in the window's session server, named by
+            /// `id`, so it outlives a reload or a crash of the window
+            /// (docs/session-server.md). The id is saved with the layout, so
+            /// the next window attaches to the same session.
+            live: bool = false,
             /// Where an Editor pane's Neovim listens, so `roost open` can
             /// steer it. Empty for other roles, and when the editor isn't
             /// Neovim.
@@ -512,7 +537,7 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             switch (ser.*) {
                 .leaf => |l| {
                     const role = Role.fromKey(l.role) orelse return error.Invalid;
-                    return factory.leaf(role, .{ .session = l.session, .dir = l.dir });
+                    return factory.leaf(role, .{ .session = l.session, .dir = l.dir, .pane = l.pane });
                 },
                 .split => |s| {
                     const orientation = Orientation.fromKey(s.orientation) orelse return error.Invalid;
@@ -1217,6 +1242,7 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
                         try w.writeAll(",\"dir\":");
                         try std.json.Stringify.value(l.dir.get(), .{}, w);
                     }
+                    if (l.live) try w.print(",\"pane\":{d}", .{l.id});
                     try w.writeAll("}");
                 },
                 .split => |*s| {
@@ -1252,6 +1278,10 @@ const TestFactory = struct {
         n.* = .{ .leaf = .{ .role = role, .id = f.next_id, .view = {} } };
         n.leaf.session.set(saved.session);
         n.leaf.dir.set(saved.dir);
+        if (saved.pane) |id| {
+            n.leaf.id = id;
+            n.leaf.live = true;
+        }
         f.next_id += 1;
         return n;
     }
@@ -1907,4 +1937,33 @@ test "agent status and detected state map both ways" {
         try testing.expectEqual(s, AgentStatus.fromDetect(s.toDetect()).?);
     }
     try testing.expect(AgentStatus.fromDetect(.unknown) == null);
+}
+
+test "a pane in the session server keeps its id through a save" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: TestFactory = .{ .alloc = a };
+    const agent = try f.leaf(.agent, .{ .session = "s-1", .pane = 7 });
+    const shell = try f.leaf(.shell, .{});
+    var t: T = .init(try f.split(.vertical, agent, shell, 0.5));
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try t.writeJson(&aw.writer, struct {
+        fn r(s: *const T.Split) f64 {
+            return s.ratio;
+        }
+    }.r);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"session\":\"s-1\",\"pane\":7}") != null);
+    // A pane that isn't in the server saves no id.
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "\"role\":\"shell\"}") != null);
+
+    const ser = try parse(a, aw.written());
+    try testing.expectEqual(@as(?u32, 7), ser.split.start.leaf.pane);
+    try testing.expectEqual(@as(u32, 7), maxSavedPane(ser));
+    dropSessions(ser);
+    try testing.expectEqual(@as(u32, 0), maxSavedPane(ser));
+
+    // Not an id: dropped.
+    const bad = try parse(a, "{\"type\":\"leaf\",\"role\":\"agent\",\"pane\":-3}");
+    try testing.expectEqual(@as(?u32, null), bad.leaf.pane);
 }

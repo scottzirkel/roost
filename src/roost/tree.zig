@@ -43,6 +43,7 @@ const git_head = @import("core/git_head.zig");
 const screen_history = @import("core/screen_history.zig");
 const files_pane = @import("core/files_pane.zig");
 const handoff = @import("core/handoff.zig");
+const session_client = @import("session_client.zig");
 
 const log = std.log.scoped(.roost_tree);
 
@@ -324,6 +325,15 @@ pub const Tree = struct {
     /// How many leaves were built so far while `building`: the next one's
     /// place in tree order, which names its screen history file.
     built: usize = 0,
+    /// True while a pop-up's pane is made. A pop-up isn't saved with the
+    /// layout, so its Agent never runs in the session server: no later
+    /// window would find it.
+    making_popup: bool = false,
+    /// The session server this tree's Agent panes run in, taken from the
+    /// window's when the first Agent pane is made. Kept here because a
+    /// project switch claims the new project's server while the old tree
+    /// still has panes to end in the old one.
+    server: ?[16]u8 = null,
 
     /// Build the DEFAULT layout (first run / no saved state): see
     /// `Panes.buildDefault`. Focus starts on the Agent pane.
@@ -352,6 +362,9 @@ pub const Tree = struct {
     ) pane_tree.BuildError!Tree {
         var self = newEmpty(alloc, git_cmd, agent_cmd, cwd, scratch);
         errdefer self.freeScratchPath();
+        // Panes that keep their ids (session server) take them back; new
+        // ones are numbered past them.
+        next_pane_id = @max(next_pane_id, pane_tree.maxSavedPane(ser) +| 1);
         const root = try Panes.build(ser, Factory{ .t = &self });
         self.show(root);
         return self;
@@ -448,8 +461,14 @@ pub const Tree = struct {
         const node = try self.alloc.create(Node);
         errdefer self.alloc.destroy(node);
 
-        const id = next_pane_id;
-        next_pane_id +%= 1;
+        // An Agent pane in the session server runs under the id it had, so
+        // a new window attaches to its running session.
+        if (role == .agent and self.server == null) self.server = session_client.current();
+        const live = role == .agent and self.server != null and self.agent_cmd != null and self.cwd != null and !self.making_popup;
+        const id = if (live and saved.pane != null) saved.pane.? else id: {
+            defer next_pane_id +%= 1;
+            break :id next_pane_id;
+        };
         var dir: pane_tree.PaneDir = .{};
         if (role != .scratchpad) dir.set(saved.dir);
         const dir_gone = dir.len > 0 and !isDir(dir.get());
@@ -478,7 +497,7 @@ pub const Tree = struct {
             break :history screen_history.load(self.alloc, from, place, role);
         } else null;
         defer if (history) |h| self.alloc.free(h);
-        var pane = self.spawnPane(role, id, start, nvim_addr.get(), dir.getZ(), history);
+        var pane = self.spawnPane(role, id, start, nvim_addr.get(), dir.getZ(), history, live);
         // Wire the close-request no-op on terminal panes if we have a handler.
         if (pane == .terminal) {
             if (self.close_cb) |cb| {
@@ -501,6 +520,7 @@ pub const Tree = struct {
         } };
         if (start.session.len > 0) node.leaf.session.set(start.session);
         node.leaf.dir = dir;
+        node.leaf.live = live;
         if (dir.len > 0) {
             if (role == .agent) refreshAgentLabel(&node.leaf) else labelWithBranch(&node.leaf, role.title());
         }
@@ -520,8 +540,9 @@ pub const Tree = struct {
     /// `nvim_addr`, when not empty, is where an Editor pane's Neovim listens;
     /// `own_dir`, when not null, is the pane's own folder (a worktree), where
     /// it starts instead of the project's; `history`, when not null, is what
-    /// a Shell pane showed before (`core/screen_history.zig`).
-    fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8, own_dir: ?[:0]const u8, history: ?[]const u8) Pane {
+    /// a Shell pane showed before (`core/screen_history.zig`); `live` runs
+    /// an Agent pane's program in the session server, as session `id`.
+    fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8, own_dir: ?[:0]const u8, history: ?[]const u8, live: bool) Pane {
         const cwd = own_dir orelse self.cwd;
         // Ghostty copies the command, so a stack buffer is enough. Room for
         // the question with a handoff (`resume_cmd.command`).
@@ -538,12 +559,19 @@ pub const Tree = struct {
         return switch (role) {
             // Agent runs the resolved agent command (e.g. `claude`) if we have
             // one; otherwise it falls back to the user's default shell (null).
-            .agent => .{ .terminal = TerminalPane.initGhostty(.{
-                .command = if (self.agent_cmd) |c| .{ .shell = resume_cmd.command(&cmd_buf, c, start) orelse c } else null,
-                .cwd = cwd,
-                .title = role.title(),
-                .pane_id = id,
-            }) },
+            .agent => agent: {
+                const cmd: ?[:0]const u8 = if (self.agent_cmd) |c| resume_cmd.command(&cmd_buf, c, start) orelse c else null;
+                // In the session server, the pane runs the relay, which
+                // starts the command only if the session isn't running.
+                var relay: session_client.Argv = .{};
+                const relay_argv = if (live) session_client.paneArgv(&relay, &self.server.?, id, cmd.?) else null;
+                break :agent .{ .terminal = TerminalPane.initGhostty(.{
+                    .command = if (relay_argv) |argv| .{ .direct = argv } else if (cmd) |c| .{ .shell = c } else null,
+                    .cwd = cwd,
+                    .title = role.title(),
+                    .pane_id = id,
+                }) };
+            },
             // Shell always runs the user's default shell.
             .shell => .{ .terminal = TerminalPane.initGhostty(.{
                 .title = role.title(),
@@ -652,9 +680,18 @@ pub const Tree = struct {
         return null;
     }
 
+    /// A pane in the session server closed: end its program, as closing its
+    /// terminal would have without the server. Not on reload or crash, which
+    /// never tear panes down.
+    fn endSession(self: *Tree, leaf: *Leaf) void {
+        if (!leaf.live) return;
+        if (self.server) |*server| session_client.end(server, leaf.id);
+    }
+
     fn destroyNode(self: *Tree, node: *Node) void {
         switch (node.*) {
             .leaf => |*l| {
+                self.endSession(l);
                 cancelDwell(&l.view);
                 self.held_dropped += l.held.clear(self.alloc);
                 l.view.pane.destroy();
@@ -1855,6 +1892,7 @@ pub const Tree = struct {
     /// `pane.destroy()` re-emits the surface's close-request, which must not
     /// re-enter and double-free this node.
     fn destroyLeaf(self: *Tree, leaf: *Node) void {
+        self.endSession(&leaf.leaf);
         if (self.highlighted == leaf) self.highlighted = null;
         cancelDwell(&leaf.leaf.view);
         self.held_dropped += leaf.leaf.held.clear(self.alloc);
@@ -1881,7 +1919,10 @@ pub const Tree = struct {
             .hide => self.focusNode(self.panes.focused),
             .show => self.showPopupView(role),
             .open => {
-                const node = try self.makeLeafWith(role, .{ .dir = self.focusedDir() });
+                self.making_popup = true;
+                const made = self.makeLeafWith(role, .{ .dir = self.focusedDir() });
+                self.making_popup = false;
+                const node = try made;
                 const box = node.leaf.view.box.as(gtk.Widget);
                 box.addCssClass(popup_css_class);
                 box.setVisible(0);
