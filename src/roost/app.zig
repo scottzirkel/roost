@@ -71,6 +71,9 @@ const log = std.log.scoped(.roost);
 const AppContext = struct {
     alloc: std.mem.Allocator,
     window: *gtk.ApplicationWindow,
+    /// The window's content: the header bar on top and the workspace below.
+    /// Rebuilds swap the workspace with `setContent`.
+    frame: *adw.ToolbarView,
     /// Command the Git pane runs (lazygit or null=shell). Reused on rebuild.
     git_cmd: ?[:0]const u8,
     /// Command the Agent pane runs (claude/$ROOST_AGENT, or null=shell).
@@ -358,10 +361,20 @@ pub fn run(environ: std.process.Environ) !void {
         return;
     }
 
-    // 5. Build our window.
-    const window = gobject.ext.newInstance(gtk.ApplicationWindow, .{
+    // 5. Build our window. A libadwaita window, so Roost's dialogs open inside
+    //    it. In a plain GTK window each dialog opens as a separate small window,
+    //    which a tiling WM floats and may decorate (Omarchy gives every floating
+    //    window a title bar).
+    const adw_window = gobject.ext.newInstance(adw.ApplicationWindow, .{
         .application = gapp.as(gtk.Application),
     });
+    const window = adw_window.as(gtk.ApplicationWindow);
+    // A libadwaita window has no title bar slot: the header bar and the
+    // workspace go in a toolbar view instead. Raised with a border, to look as
+    // the header bar did as a title bar.
+    const frame = adw.ToolbarView.new();
+    frame.setTopBarStyle(.raised_border);
+    adw_window.setContent(frame.as(gtk.Widget));
     window.as(gtk.Window).setTitle("Roost");
     // A generous default size so all four quadrants are usable on first launch
     // (the Git/lazygit pane in particular needs real height, or lazygit prints
@@ -520,7 +533,7 @@ pub fn run(environ: std.process.Environ) !void {
         } else |_| {}
     };
     workspace.window = window.as(gtk.Window); // for live-focus sync on ops
-    window.as(gtk.Window).setChild(workspace.root);
+    frame.setContent(workspace.root);
 
     // Shared context for handlers that need to rebuild the workspace (the
     // project picker). Lives in this frame for the whole run loop. It owns the
@@ -529,6 +542,7 @@ pub fn run(environ: std.process.Environ) !void {
     var app_ctx: AppContext = .{
         .alloc = alloc,
         .window = window,
+        .frame = frame,
         .git_cmd = git_cmd,
         .agent_cmd = agent_cmd,
         .workspace = &workspace,
@@ -618,7 +632,7 @@ pub fn run(environ: std.process.Environ) !void {
     setupShortcuts(window, gtk_app, &app_ctx);
 
     // Header bar (set after shortcuts so its buttons' actions exist). It's the
-    // window titlebar, so it persists across workspace rebuilds. Register our
+    // frame's top bar, so it persists across workspace rebuilds. Register our
     // bundled icons first so the bar's split buttons can resolve them.
     registerBundledIcons(window);
     // Load the wired actions for this project BEFORE the header bar, which builds
@@ -889,7 +903,7 @@ fn installHeaderBar(a: *AppContext) void {
     if (menu_btn.getPopover()) |pop| _ = gtk.Widget.signals.show.connect(pop.as(gtk.Widget), *AppContext, onWindowMenuShow, a, .{});
     bar.packEnd(menu_btn.as(gtk.Widget));
 
-    window.as(gtk.Window).setTitlebar(bar.as(gtk.Widget));
+    a.frame.addTopBar(bar.as(gtk.Widget));
 }
 
 /// Install the app-level CSS for the pane frames + active-pane indicator. Every
@@ -2026,7 +2040,7 @@ fn doResetLayout(a: *AppContext) void {
     });
     new_ws.window = a.window.as(gtk.Window);
     new_ws.connectCloseRequests(onSurfaceCloseRequest, a);
-    a.window.as(gtk.Window).setChild(new_ws.root);
+    a.frame.setContent(new_ws.root);
     a.workspace.deinit();
     a.workspace.* = new_ws;
     a.workspace.focusIndex(0);
@@ -2288,12 +2302,12 @@ fn rebuildWorkspace(app_ctx: *AppContext, new_path: []const u8) void {
     new_ws.window = app_ctx.window.as(gtk.Window); // for live-focus sync on ops
     new_ws.connectCloseRequests(onSurfaceCloseRequest, app_ctx);
 
-    // Swap the window child to the new workspace container. This unparents the
-    // old workspace's widget tree (finalized once we drop its refs below).
-    app_ctx.window.as(gtk.Window).setChild(new_ws.root);
+    // Swap the window's content to the new workspace container. This unparents
+    // the old workspace's widget tree (finalized once we drop its refs below).
+    app_ctx.frame.setContent(new_ws.root);
 
     // Tear down the OLD tree: closes old surfaces (clean Ghostty teardown) and
-    // frees the old node allocations. Must come after the setChild above.
+    // frees the old node allocations. Must come after the setContent above.
     app_ctx.workspace.deinit();
 
     // Replace the live workspace storage in place. Shortcut actions hold a

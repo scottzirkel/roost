@@ -113,14 +113,12 @@ A good isolated instance:
   inherits `ROOST_SOCK` and `ROOST_PANE` from its pane, so a bare
   `roost send` or `roost status` in a test talks to the window you're
   working in. Set both for the test window, or unset them.
-- **Never pops up a dialog.** Roost's dialogs open as their own windows, class
-  `GTK Application`, which the test window's rule doesn't catch. A dialog a
-  test triggers (through `org.gtk.Actions` on the private bus, say) shows on
-  the user's screen and takes their typing. A rule on the dialog's
-  `initial_title` doesn't stop it either: tried on 2026-12-04, the
-  second-agent dialog still opened on the user's workspace. So don't open a
-  dialog from a test. Test what it leads to another way, such as a saved
-  layout that already holds the result.
+- **Never pops up the folder picker.** Roost's own dialogs open inside the
+  window (it's a libadwaita window), so the rule that hides the test window
+  hides them too. The folder picker (Open Folder…) is the exception: GTK
+  opens it as its own window, which the test window's rule doesn't catch, so
+  it would show on the user's screen and take their typing. Don't open it
+  from a test. To see a dialog or press its buttons, use Xvfb (below).
 - **Has its own runtime folder when testing `roost close --all`.** The CLI
   finds windows by their sockets in `$XDG_RUNTIME_DIR`, so in the real one
   it would close the user's windows too. Set `XDG_RUNTIME_DIR` to a short
@@ -148,10 +146,6 @@ A good isolated instance:
   # … run the test …
   hyprctl eval 'roost_test_window:set_enabled(false)'
   ```
-
-  Roost's own dialogs, such as the reload confirmation, open as separate
-  windows with class `GTK Application`, and no rule has kept one hidden; see
-  "Never pops up a dialog" above.
 
 Synthetic key presses (`hl.dsp.send_key_state`) didn't reach a parked window
 in testing, and a hidden window is never drawn. To press keys and see the
@@ -341,6 +335,12 @@ Open for closing a pane; see the [roadmap](../ROADMAP.md#known-issues).
 - **Hyprland tiles the window,** so default sizes and maximize calls do
   nothing. With no title bar, the window title is invisible inside the window,
   so in-app context belongs in pane headers.
+- **Keep the window a libadwaita window** (`adw.ApplicationWindow`). In a plain
+  GTK window, every libadwaita dialog opens as its own small window, which
+  Hyprland floats and Omarchy gives a title bar. A libadwaita window has no
+  title bar slot and refuses `setChild`: the header bar and the workspace go
+  in its toolbar view (`AppContext.frame`), and a rebuild swaps the workspace
+  with `frame.setContent`.
 
 ## Conventions
 
