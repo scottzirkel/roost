@@ -19,7 +19,7 @@ const log = std.log.scoped(.roost_config);
 
 /// The `session-server` setting's default. A saved file holds the line only
 /// when it differs, so it keeps your choice when the default changes.
-const session_server_default = false;
+const session_server_default = true;
 
 pub const Config = struct {
     alloc: Allocator,
@@ -54,7 +54,8 @@ pub const Config = struct {
     scratchpad_font_size: ?u8 = null,
     /// Run Agent, Shell and Editor panes in the session server, so they keep
     /// running through a reload or a crash of the window
-    /// (docs/session-server.md). A prototype, off by default. Read at startup.
+    /// (docs/session-server.md). On by default. Read at startup; turning it
+    /// off takes effect once the window quits (`session_client.claim`).
     session_server: bool = session_server_default,
 
     /// Load the config, applying file overrides on top of the defaults. Never

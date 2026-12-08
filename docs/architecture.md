@@ -368,8 +368,8 @@ What each pane runs is plain data too: the Agent pane's resume command
   does `roost reopen`, which sets `ROOST_RESUME_SAVED` and queues the saved
   layout's sessions the same way. Otherwise a saved session is asked about,
   and no session starts fresh.
-- **Agent, Shell and Editor panes can outlive the window,** with
-  `session-server = true`, a prototype that is off by default. The pane runs
+- **Agent, Shell and Editor panes outlive the window,** unless
+  `session-server = false` turns the session server off. The pane runs
   `roost attach`, a relay, and its program runs in a small server per
   window, so a reload or a crash only detaches it, and the next window
   attaches again and gets its screen back. Shell and Editor pop-ups run
@@ -381,7 +381,7 @@ What each pane runs is plain data too: the Agent pane's resume command
   window asks it to, the new build rehearses taking over in a throwaway
   process, and the server re-execs in place, keeping its programs, ptys
   and connections. How it works, what it measured, and its gaps are in
-  [session-server.md](session-server.md#the-prototype).
+  [session-server.md](session-server.md#as-built).
 - **Shell panes keep their text** (`core/screen_history.zig`). Quit,
   reload and switching project save each Shell pane's main screen and
   scrollback, at most 10,000 rows, with Ghostty's own formatter

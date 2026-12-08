@@ -48,8 +48,8 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   moment, and the same key puts it away, still running, just as you left it.
   Shell, Editor and Files pop up the same way. The layout underneath doesn't
   change; `Ctrl+Shift+Alt+F` docks a pop-up into it, or floats a pane out.
-  A reload or a quit ends a pop-up, except a Shell or Editor pop-up with the
-  session server on (below): that one keeps running and comes back, hidden.
+  A reload or a quit ends a pop-up, except a Shell or Editor pop-up in the
+  session server (below): that one keeps running and comes back, hidden.
 - **Per-project layouts** — your arrangement (including split sizes) is saved and
   restored *per project directory*. Switch projects and the workspace reshapes to
   that project's own layout.
@@ -85,7 +85,7 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   `opencode`, `gemini` — probed, not guessed), and an unrecognised agent still
   gets a live badge from its spinner and prompts. Hooks always win when they're
   reporting — scraping only fills the silence.
-- **Agents that report their own state** — with the session server on (see
+- **Agents that report their own state** — through the session server (see
   [Configuration](#configuration)), an agent that sends the program status
   protocol (OSC 7501, from Ghostty 1.4) sets its badge and popups directly,
   as hooks do: working, needs you (with what it needs), done, or failed.
@@ -342,8 +342,9 @@ to close without asking, for a script or a keybinding.
 
 `roost reopen`, and each way to reopen above, also brings back a window for
 each project whose panes kept running without one: quit with **Keep
-Running**, or a window that crashed, with the session server on. The new
-window picks those panes up where they are.
+Running**, or a window that crashed. The new window picks those panes up
+where they are. This needs the session server, which is on unless you
+turned it off.
 
 Run in a Roost pane, `roost close --all` closes that pane's window too, which
 ends its shell. So `roost close --all && roost reopen` never gets to the
@@ -664,19 +665,19 @@ A service is an action that keeps running, such as a dev server. Add
   in `~/.config/roost/config` and are editable in the **Settings** dialog
   (`Ctrl+,`).
 - **Wired actions** live in `actions.json` files; see [Wired actions](#wired-actions).
-- **Panes that survive a reload or crash** (a prototype, off by default):
-  add `session-server = true` to `~/.config/roost/config`, then open a new
-  window. Agent, Shell and Editor panes, and Shell and Editor pop-ups, then
-  keep running through `Ctrl+Shift+Q` and through a crash, and the next
-  window picks them up where they are: a running build, Neovim with unsaved
-  edits, an agent mid-answer. Pop-ups come back hidden, behind their key. Quit still ends them, but the Quit dialog (`Ctrl+Q`) then
-  also offers **Keep Running** (`Alt+K`): the window closes, and its agent,
-  shell and editor keep running until you open the project again, which
-  picks them up. Until then, `roost status --all` and the bar list the
-  project as running without a window, with whether its agent is working
-  or waiting for you, and `roost reopen` brings it back. To turn it off,
-  set `session-server = false`, then quit each window (`Ctrl+Q`) and open
-  it again: a reload keeps what runs in the server.
+- **Panes that survive a reload or crash:** Agent, Shell and Editor
+  panes, and Shell and Editor pop-ups, run in a small server per window
+  (the session server), so they keep running through `Ctrl+Shift+Q` and
+  through a crash, and the next window picks them up where they are: a
+  running build, Neovim with unsaved edits, an agent mid-answer. Pop-ups
+  come back hidden, behind their key. Quit still ends them, but the Quit
+  dialog (`Ctrl+Q`) also offers **Keep Running** (`Alt+K`): the window
+  closes, and its agent, shell and editor keep running until you open the
+  project again, which picks them up. Until then, `roost status --all` and
+  the bar list the project as running without a window, with whether its
+  agent is working or waiting for you, and `roost reopen` brings it back.
+  To turn it off, set `session-server = false`, then quit each window
+  (`Ctrl+Q`) and open it again: a reload keeps what runs in the server.
   See [docs/session-server.md](docs/session-server.md).
 - **Layouts & recents** live in `~/.config/roost/` (one layout file per project,
   keyed by path).

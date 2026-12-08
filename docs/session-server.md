@@ -1,9 +1,9 @@
 # Panes that outlive the window
 
-Status: the prototype is built, for Agent, Shell and Editor panes, behind
-the `session-server` setting, which is off by default. It met every go/no-go
-measure (see [The prototype](#the-prototype)), and the go-ahead for the next
-steps came on 2026-12-07. Since 2026-12-08 a reload also moves the server
+Status: built, for Agent, Shell and Editor panes, and on by default;
+`session-server = false` turns it off. It met every go/no-go measure (see
+[As built](#as-built)), and the go-ahead for the next steps came on
+2026-12-07. Since 2026-12-08 a reload also moves the server
 onto the new build (see [Moving to a new build](#moving-to-a-new-build)),
 the Quit dialog offers Keep Running (see [Keep Running](#keep-running)),
 Shell and Editor pop-ups run in the server too (see [Pop-ups](#pop-ups)),
@@ -168,11 +168,14 @@ the mirror always does.
   each agent's conversation (resume), and, if saved to disk, each pane's
   screen history (see below).
 
-## The prototype
+## As built
 
-Built 2026-12-07, for Agent, Shell and Editor panes, on Linux. Turn it on
-with `session-server = true` in `~/.config/roost/config`. A window reads it
-once at startup. Git and Files panes run as before, popped up or not.
+Built 2026-12-07, for Agent, Shell and Editor panes, on Linux, and on by
+default after a week of daily use. `session-server = false` in
+`~/.config/roost/config` turns it off. A window reads it when it starts,
+and turning it off takes effect once the window has quit (see
+[Which server is a window's](#which-server-is-a-windows)). Git and Files
+panes run as before, popped up or not.
 
 ### The pieces as built
 
@@ -657,9 +660,8 @@ default. It's a go when all of these hold:
    agent's state is known without a window (done 2026-12-08).
 3. Server upgrades, so a reload also moves the sessions onto the new
    build (done 2026-12-08, by re-exec in place).
-4. On by default, after a week of daily use in real windows (planned
-   2026-12-08; see [ROADMAP](../ROADMAP.md)). Then the Mac app, as a
-   client.
+4. On by default, after a week of daily use in real windows (done). Then
+   the Mac app, as a client (see [ROADMAP](../ROADMAP.md)).
 
 ## Screen history after a restart
 

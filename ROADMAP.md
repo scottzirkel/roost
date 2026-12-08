@@ -5,48 +5,18 @@ things work lives in [docs/architecture.md](docs/architecture.md).
 
 Last updated 2026-12-08.
 
-## Now: panes that outlive the window, on by default
-
-With `session-server = true` in the config (off by default while it's a
-prototype), Agent, Shell and Editor panes run in a small server per window,
-which keeps a copy of each screen with libghostty-vt (Ghostty's terminal
-core as a library). The pane's terminal runs `roost attach`, which relays
-bytes untouched, so nothing in Ghostty changed. A reload or a killed window
-only detaches the pane's program, and the next window attaches again and
-gets its screen back. A reload also moves the server onto the new build,
-keeping its programs, once that build has rehearsed taking over, and
-doesn't wait for them to be free. Keep Running in the Quit dialog leaves
-them running until the project opens again. Shell and Editor pop-ups run
-there too, and come back hidden. The server also reads program status
-(OSC 7501), which Ghostty's app drops, so an agent that reports its own
-state sets its badge the way hooks do. It reads each Agent pane's screen
-too, so `roost status --all` and the bar say whether an agent left running
-without a window is working or waiting for you. It met every go/no-go
-measure, with real Claude Code, and got the go-ahead on 2026-12-07: see
-[docs/session-server.md](docs/session-server.md#the-prototype). The Mac app
-would become a client of that server. Keep it local: Moe already reaches
-agents from a phone or another computer.
-
-Every planned piece is built, but only test windows have run it. Before the
-Mac work builds on it, it should be the default.
-
-- [ ] Use it daily for a week: add `session-server = true` to your own
-      config, reload each window, and note what breaks or feels different.
-      Fix those first.
-- [ ] Turn it on by default (from about 2026-12-15, after that week): flip
-      the default in `config.zig`, keep `session-server = false` as the way
-      out, and stop calling it a prototype in the README, the docs and the
-      setting's comment. Decide then whether any of the known gaps in
-      [docs/session-server.md](docs/session-server.md#known-gaps) has to be
-      closed first.
-
-## Later: macOS
+## Now: macOS
 
 A native Mac Roost: a Swift/AppKit shell around libghostty and Roost's shared
 core. GTK has no macOS path, so the shell has to be native; see
 [macOS](docs/architecture.md#macos). The Linux and Mac installs stay
 independent, with no session sync. Build it on Ghostty 1.4 or newer, which
 Roost now runs on, so `core/` isn't ported to a new Zig twice.
+
+The Mac app becomes a client of the session server, which runs Agent, Shell
+and Editor panes so they outlive the window, on by default; see
+[docs/session-server.md](docs/session-server.md). Keep it local: Moe already
+reaches agents from a phone or another computer.
 
 - [ ] Wrap `core/` in a C library (`roost.h`), the way Ghostty packages its
       terminal as libghostty.

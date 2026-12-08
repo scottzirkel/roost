@@ -119,6 +119,11 @@ A good isolated instance:
   opens it as its own window, which the test window's rule doesn't catch, so
   it would show on the user's screen and take their typing. Don't open it
   from a test. To see a dialog or press its buttons, use Xvfb (below).
+- **Turns the session server off** unless it's testing it:
+  `session-server = false` in `<scratch config>/roost/config`. Otherwise
+  its panes run in a server that outlives a test window stopped by pid,
+  in your real runtime folder unless the instance has its own (see
+  [Testing the session server](#testing-the-session-server)).
 - **Has its own runtime folder when testing `roost close --all`.** The CLI
   finds windows by their sockets in `$XDG_RUNTIME_DIR`, so in the real one
   it would close the user's windows too. Set `XDG_RUNTIME_DIR` to a short
@@ -200,8 +205,8 @@ longer. Put test sockets in `$XDG_RUNTIME_DIR`, and don't name them
 
 ## Testing the session server
 
-The [session server](session-server.md) is off unless the instance's config
-has `session-server = true`. Give the instance its own `XDG_RUNTIME_DIR`
+The [session server](session-server.md) is on unless the instance's config
+has `session-server = false`. Give the instance its own `XDG_RUNTIME_DIR`
 (mode 0700, with a short path), so its servers, in
 `$XDG_RUNTIME_DIR/roost-sessions/`, never mix with your live windows'. A
 server outlives the window that started it until its last session ends, so
@@ -232,9 +237,9 @@ move the copy over it (`cp $BIN $BIN.new && mv $BIN.new $BIN`), or
   rehearses taking over (`roost server --try-resume`), which catches a
   build that can't read the state or crashes rebuilding the screens. It
   doesn't catch one that crashes later, in its loop, and that ends every
-  program in that window, an agent mid-answer included. With `session-server = true`
-  in your own windows, test a change to the server in an isolated instance
-  before `roost reload --all`.
+  program in that window, an agent mid-answer included. Your own windows
+  run the server, so test a change to it in an isolated instance before
+  `roost reload --all`.
 - **Upgrade:** build A, open a window, and start a loop in its Shell pane.
   Build B with a change you can see, such as an extra line in the server's
   log, move it over A's binary as above, and run `roost reload`. The server
