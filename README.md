@@ -464,7 +464,9 @@ one to jump to it. Right-click jumps straight to the window that needs you. The 
 also has **Close all windows** (click twice) and **Reopen N closed windows**;
 after a close-all the widget shows ↺ and the count until you reopen. A
 project whose panes run on without a window (Keep Running, or a crash) is
-counted there too, and listed with ↺: click it to open its window again.
+counted there too, and listed with what its agent is doing: click it to
+open its window again. Its agent counts in the bar's totals, so one that
+needs you while no window shows it still turns the bar urgent.
 
 ```sh
 scripts/install-omarchy-widget.sh                           # add it to the bar
@@ -671,7 +673,8 @@ A service is an action that keeps running, such as a dev server. Add
   also offers **Keep Running** (`Alt+K`): the window closes, and its agent,
   shell and editor keep running until you open the project again, which
   picks them up. Until then, `roost status --all` and the bar list the
-  project as running without a window, and `roost reopen` brings it back.
+  project as running without a window, with whether its agent is working
+  or waiting for you, and `roost reopen` brings it back.
   See [docs/session-server.md](docs/session-server.md).
 - **Layouts & recents** live in `~/.config/roost/` (one layout file per project,
   keyed by path).

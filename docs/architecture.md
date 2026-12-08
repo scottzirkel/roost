@@ -461,11 +461,14 @@ What each pane runs is plain data too: the Agent pane's resume command
   reopened, the list is gone, so the next launch opens the last project as
   before.
 - **`roost status --all --json` adds `"closed": N`** while windows are saved
-  for reopening, and `"kept": [{"project", "name"}]` while panes run on
-  without a window. The bar widget stays visible on either, shows ↺ and the
-  count of both, lists each kept project (a click starts
-  `roost reopen <folder>`), and offers Reopen; its Close all needs a second
-  click.
+  for reopening, and `"kept": [{"project", "name", "state", "task"}]` while
+  panes run on without a window, with what their agent is doing, from the
+  session server (see
+  [A kept agent's state](session-server.md#a-kept-agents-state)). The bar
+  widget stays visible on either, shows ↺ and the count of both, lists each
+  kept project with its agent's state (a click starts
+  `roost reopen <folder>`), counts kept agents in its totals, and offers
+  Reopen; its Close all needs a second click.
 - **Reopened windows go back to their workspaces** on Hyprland (`hypr.zig`).
   Before starting each window, `reopen` turns on a named rule
   (`roost-reopen-<n>`) matching its first title, `Roost — <project>`, plus
@@ -731,6 +734,11 @@ tools:
 
 Rules were written from what each tool shows on screen, not copied from herdr,
 which is Apache-2.0 while Roost is MIT.
+
+The session server reads its Agent panes' screens with the same rules and
+tracker, whether or not a window shows them, so `roost status --all` can say
+what an agent left running without a window is doing (see
+[A kept agent's state](session-server.md#a-kept-agents-state)).
 
 ### Program status (OSC 7501)
 

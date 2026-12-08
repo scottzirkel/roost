@@ -25,6 +25,11 @@
 //! (`core/control.zig`), so a program's own report sets its Agent pane's
 //! badge, as a hook's does.
 //!
+//! It reads each Agent pane's screen too, with the window's rules
+//! (`core/agent_detect.zig`), so `roost status --all` can ask what an agent
+//! is doing while no window shows it, after Keep Running or a crash
+//! (`core/kept_windows.zig`). Hooks can't say: they report to the window.
+//!
 //! When its window runs a newer build, the server upgrades in place: it
 //! re-execs into that build with the same pid, so the programs stay its
 //! children, and keeps its socket, ptys and connections open across the exec.
@@ -46,6 +51,7 @@ const proto = @import("core/session_proto.zig");
 const state = @import("core/session_state.zig");
 const program_status = @import("core/program_status.zig");
 const control = @import("core/control.zig");
+const detect = @import("core/agent_detect.zig");
 const sys = @import("core/sys.zig");
 
 const log = std.log.scoped(.roost_server);
@@ -78,6 +84,13 @@ const max_history = 16 * 1024 * 1024;
 /// build is far slower than ReleaseSafe at rebuilding screens.
 const rehearsal_ms = 30_000;
 
+/// How often an agent's screen is read, at most, while it changes. The
+/// window reads its own panes as often.
+const agent_read_ms = 600;
+
+/// The most of an agent's task, from its title, that `status` gives.
+const max_task = 256;
+
 const Session = struct {
     name: []u8,
     pid: posix.pid_t,
@@ -109,6 +122,15 @@ const Session = struct {
     status_sent: u64 = 0,
     /// `status` changed while the mirror read the program's output.
     status_changed: bool = false,
+    /// An Agent pane's rules for reading its screen, or null for other
+    /// panes (`proto.Hello.agent`).
+    agent: ?*const detect.Manifest = null,
+    /// What its screen showed, last read.
+    seen: detect.Tracker = .{},
+    /// The program printed something since the screen was last read.
+    screen_changed: bool = false,
+    /// When the screen may be read again (`readAgents`).
+    read_at: i64 = 0,
 
     fn fromHandler(h: *Handler) *Session {
         const stream: *terminal.TerminalStream = @fieldParentPtr("handler", h);
@@ -338,6 +360,7 @@ fn run(srv: *Server) void {
         for (srv.sessions.items) |s| if (!s.done and s.to_pty.items.len > 0) flushPty(s);
         killOverdue(srv);
         unshrinkDue(srv);
+        readAgents(srv);
         sweep(srv);
         if (srv.upgrade_to) |exe| {
             srv.upgrade_to = null;
@@ -347,11 +370,12 @@ fn run(srv: *Server) void {
     }
 }
 
-/// Wake for the next forced kill, or every second while waiting to exit.
+/// Wake for the next forced kill, size change or screen to read, or every
+/// second while waiting to exit.
 fn timeout(srv: *Server) i32 {
     var t: i32 = -1;
     const now = sys.milliTimestamp();
-    for (srv.sessions.items) |s| for ([_]?i64{ s.kill_at, s.unshrink_at }) |when| if (when) |at| {
+    for (srv.sessions.items) |s| for ([_]?i64{ s.kill_at, s.unshrink_at, if (s.screen_changed) s.read_at else null }) |when| if (when) |at| {
         const left: i32 = @intCast(std.math.clamp(at - now, 0, 60_000));
         if (t < 0 or left < t) t = left;
     };
@@ -523,6 +547,10 @@ fn handle(srv: *Server, cl: *Client, f: proto.Frame) void {
             cl.send(.sessions, names.items);
             cl.closing = true;
         },
+        .status => {
+            agents(srv, cl);
+            cl.closing = true;
+        },
         else => {},
     }
 }
@@ -562,6 +590,10 @@ fn hello(srv: *Server, cl: *Client, payload: []const u8) void {
     s.client = cl;
     s.window_pid = h.window_pid;
     cl.session = s;
+    // A session from an older build learns it's an agent here.
+    if (h.agent.len > 0) s.agent = detect.manifestFor(h.agent);
+    // A window shows it again: a turn it finished meanwhile is seen.
+    if (!started and s.seen.state == .done) s.seen.state = .idle;
     proto.appendJson(&cl.out, alloc, .welcome, proto.Welcome{ .started = started }) catch return cl.kill();
     log.info("session {s}: attached ({s})", .{ s.name, if (started) "started" else "running" });
     // What a Shell pane showed before its window quit: shown above a new
@@ -668,6 +700,7 @@ fn start(h: proto.Hello, size: proto.Size) !*Session {
         .term = undefined,
         .stream = undefined,
         .size = size,
+        .agent = if (h.agent.len > 0) detect.manifestFor(h.agent) else null,
     };
     errdefer alloc.free(s.name);
     s.term = try newMirror(size);
@@ -795,6 +828,7 @@ fn output(s: *Session, bytes: []const u8) void {
     s.stream.nextSlice(bytes);
     if (s.client) |cl| proto.appendOutput(&cl.out, alloc, bytes) catch cl.kill();
     if (s.status_changed) tellStatus(s, false);
+    if (s.agent != null) s.screen_changed = true;
 }
 
 fn flushPty(s: *Session) void {
@@ -1046,6 +1080,8 @@ fn writeState(srv: *Server) !posix.fd_t {
             .screen = try w.add(alloc, aw.written()),
             .to_pty = try w.add(alloc, s.to_pty.items),
             .status = s.status.items.items,
+            .agent = if (s.agent) |m| m.id else "",
+            .agent_state = s.seen.state,
         };
     }
     var clients: std.ArrayListUnmanaged(state.Client) = .empty;
@@ -1179,7 +1215,10 @@ fn restoreSession(ss: state.Session, screen: []const u8, to_pty: []const u8) !*S
         .kill_at = ss.kill_at,
         .unshrink_at = ss.unshrink_at,
         .record_fd = ss.record_fd,
+        .agent = if (ss.agent.len > 0) detect.manifestFor(ss.agent) else null,
+        .seen = .{ .state = ss.agent_state },
     };
+    s.screen_changed = s.agent != null;
     errdefer alloc.free(s.name);
     s.term = try newMirror(size);
     errdefer s.term.deinit(alloc);
@@ -1237,6 +1276,58 @@ fn onWritePty(h: *Handler, data: []const u8) void {
     const s = Session.fromHandler(h);
     if (s.client != null and !std.mem.startsWith(u8, data, "\x1b]7501;")) return;
     s.to_pty.appendSlice(alloc, data) catch {};
+}
+
+// --- Agents' state ----------------------------------------------------------------
+
+/// Read the screen of each agent whose program printed something, at most
+/// every `agent_read_ms`, as the window reads its Agent panes. The tracker
+/// turns a turn's end into done, so this runs whether or not a window
+/// shows the agent: when the window goes, the state is already known.
+fn readAgents(srv: *Server) void {
+    const now = sys.milliTimestamp();
+    for (srv.sessions.items) |s| {
+        if (!s.screen_changed or s.done or now < s.read_at) continue;
+        s.screen_changed = false;
+        s.read_at = now + agent_read_ms;
+        readAgent(s);
+    }
+}
+
+fn readAgent(s: *Session) void {
+    const m = s.agent orelse return;
+    // The visible screen only, as the window reads it
+    // (`TerminalPane.captureScreen`): the cost follows the pane's height,
+    // not its scrollback.
+    const screen = s.term.screens.active;
+    const br = screen.pages.getBottomRight(.active) orelse return;
+    const sel = terminal.Selection.init(screen.pages.getTopLeft(.active), br, false);
+    const text = screen.selectionString(alloc, .{ .sel = sel, .trim = true }) catch return;
+    defer alloc.free(text);
+    if (s.seen.observe(m, .{ .screen = text, .title = s.term.getTitle() orelse "" }))
+        log.debug("session {s}: agent {s} via {s}", .{ s.name, @tagName(s.seen.state), s.seen.rule orelse "(edge)" });
+}
+
+/// Answer `status`: what each agent session is doing, as JSON.
+fn agents(srv: *Server, cl: *Client) void {
+    var list: std.ArrayListUnmanaged(proto.AgentStatus) = .empty;
+    defer list.deinit(alloc);
+    for (srv.sessions.items) |s| {
+        const m = s.agent orelse continue;
+        if (s.done or s.kill_at != null) continue;
+        // What it printed since the last read counts.
+        if (s.screen_changed) {
+            s.screen_changed = false;
+            readAgent(s);
+        }
+        const task = detect.titleTask(m, s.term.getTitle() orelse "") orelse "";
+        list.append(alloc, .{
+            .session = s.name,
+            .state = proto.agentState(s.seen.state, s.status.summary().state),
+            .task = detect.clipText(task, max_task),
+        }) catch return cl.kill();
+    }
+    proto.appendJson(&cl.out, alloc, .agents, list.items) catch return cl.kill();
 }
 
 // --- Program status ---------------------------------------------------------------

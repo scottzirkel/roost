@@ -9,7 +9,9 @@ import qs.Commons as Commons
 // agent is working on, and a click to jump to one. Left click lists the
 // windows; right click jumps to the one that wants you most. It also lists
 // the projects whose panes run on without a window (Keep Running in Roost's
-// Quit dialog, or a crash), and a click opens one again. The list also
+// Quit dialog, or a crash), with what their agent is doing, and a click
+// opens one again. Their agents count in the bar's totals, so one that
+// needs you while no window shows it still turns the bar urgent. The list also
 // closes every window at once and reopens them
 // (`roost close --all`, `roost reopen`), so the widget stays on the bar while
 // there are windows to bring back.
@@ -28,7 +30,9 @@ BarWidget {
   property var windows: []
   // How many windows `roost close --all` saved for `roost reopen`.
   property int closed: 0
-  // [{ project, name }]: projects whose panes run on without a window.
+  // [{ project, name, state, task }]: projects whose panes run on without
+  // a window, and what their agent is doing. `state` is missing from an
+  // older build, and "unknown" when the server didn't say.
   property var kept: []
   property bool popupOpen: false
   // Close all takes two clicks: the first turns this on and asks again.
@@ -54,7 +58,10 @@ BarWidget {
       var said = [stateWords(w.state), w.task || ""].filter(function(s) { return s !== "" }).join(": ")
       lines.push(title(w) + (w.branch ? " · " + w.branch : "") + (said ? " — " + said : ""))
     }
-    for (var k = 0; k < kept.length; k++) lines.push(kept[k].name + " — running without a window")
+    for (var k = 0; k < kept.length; k++) {
+      var kSaid = [stateWords(kept[k].state), kept[k].task || ""].filter(function(s) { return s !== "" }).join(": ")
+      lines.push(kept[k].name + " — " + (kSaid ? kSaid + ", " : "") + "running without a window")
+    }
     if (closed > 0) lines.push(closed + " closed " + (closed === 1 ? "window" : "windows") + " to reopen")
     return lines.join("\n")
   }
@@ -62,6 +69,7 @@ BarWidget {
   function count(state) {
     var n = 0
     for (var i = 0; i < windows.length; i++) if (windows[i].state === state) n++
+    for (var k = 0; k < kept.length; k++) if (kept[k].state === state) n++
     return n
   }
 
@@ -101,13 +109,28 @@ BarWidget {
     return w.branch || words
   }
 
+  // What a kept project's row says under its name.
+  function keptDetail(k) {
+    var said = [stateWords(k.state), k.task || ""].filter(function(s) { return s !== "" }).join(": ")
+    if (!said) return "Running without a window · click to open"
+    return said.charAt(0).toUpperCase() + said.slice(1) + " · no window, click to open"
+  }
+
   // The window that wants you most: one that needs you, then one that's done.
+  // A project running without a window counts too, and opening it is how to
+  // get to it.
   function mostUrgent() {
     var order = ["needs-input", "done"]
     for (var s = 0; s < order.length; s++) {
       for (var i = 0; i < windows.length; i++) if (windows[i].state === order[s]) return windows[i]
+      for (var k = 0; k < kept.length; k++) if (kept[k].state === order[s]) return kept[k]
     }
     return null
+  }
+
+  function goTo(w) {
+    if (w && !w.pid && w.project) openKept(w)
+    else focusWindow(w)
   }
 
   function focusWindow(w) {
@@ -160,7 +183,7 @@ BarWidget {
     active: root.waiting > 0
     tooltipText: root.popupOpen ? "" : root.tooltip
     onPressed: function(mouseButton) {
-      if (mouseButton === Qt.RightButton) root.focusWindow(root.mostUrgent())
+      if (mouseButton === Qt.RightButton) root.goTo(root.mostUrgent())
       else root.popupOpen = !root.popupOpen
     }
   }
@@ -324,8 +347,8 @@ BarWidget {
 
             Text {
               textFormat: Text.PlainText
-              text: "↺"
-              color: keptRow.fg
+              text: root.glyph(keptRow.modelData.state) || "↺"
+              color: keptRow.modelData.state === "needs-input" && root.bar ? root.bar.urgent : keptRow.fg
               font.family: root.bar ? root.bar.fontFamily : Style.font.family
               font.pixelSize: Style.font.body
               width: Style.space(18)
@@ -351,7 +374,7 @@ BarWidget {
 
               Text {
                 textFormat: Text.PlainText
-                text: "Running without a window · click to open"
+                text: root.keptDetail(keptRow.modelData)
                 color: Qt.darker(keptRow.fg, 1.5)
                 font.family: root.bar ? root.bar.fontFamily : Style.font.family
                 font.pixelSize: Style.font.caption

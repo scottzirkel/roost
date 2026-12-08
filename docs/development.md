@@ -253,6 +253,12 @@ move the copy over it (`cp $BIN $BIN.new && mv $BIN.new $BIN`), or
   private bus can log the popups. A fake agent that reads the support
   query's reply must read `/dev/tty`: inside a `tail -F | while read` loop,
   its stdin is the pipe.
+- **A kept agent's state:** a fake agent named `claude` that sets its
+  title (`\e]0;◐ <task>\a` working, `\e]0;✳ <task>\a` at rest) and prints
+  a `❯ 1. Yes` menu for lines appended to a file stands in for Claude Code.
+  Kill the window with `kill -9`, then run `roost status --all` with the
+  instance's `XDG_RUNTIME_DIR`: the project's line says what the agent is
+  doing. A debug build's server log says which rule read each state.
 - **Round-trip:** record a program's raw output by running it in a server
   started with `ROOST_SESSION_RECORD=<folder>` in its environment (the relay
   that starts a server passes its own on), which writes

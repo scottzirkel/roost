@@ -19,6 +19,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const detect = @import("agent_detect.zig");
+const program_status = @import("program_status.zig");
+const control = @import("control.zig");
+
 /// Bump when a message changes meaning. The server refuses a hello with
 /// another version.
 pub const version: u16 = 1;
@@ -57,6 +61,10 @@ pub const Kind = enum(u8) {
     /// it opens, to bring back the pop-ups whose programs still run. A
     /// server from before this message doesn't answer.
     list = 7,
+    /// What each agent is doing: the server answers `agents`. Sent by
+    /// `roost status --all` to a server whose window is gone, after Keep
+    /// Running or a crash. A server from before this message doesn't answer.
+    status = 8,
 
     // Server to relay.
     /// JSON `Welcome`: attached. Output follows.
@@ -69,6 +77,8 @@ pub const Kind = enum(u8) {
     refused = 19,
     /// The answer to `list`: each running session's name, one per line.
     sessions = 20,
+    /// The answer to `status`: JSON, an array of `AgentStatus`.
+    agents = 21,
     _,
 };
 
@@ -123,6 +133,11 @@ pub const Hello = struct {
     /// `NAME=value` entries for the program.
     env: []const []const u8 = &.{},
     cwd: []const u8 = "",
+    /// For an Agent pane, its agent's ruleset (`agent_detect.Manifest.id`),
+    /// so the server reads its screen and can say what it's doing without a
+    /// window. Empty for other panes. A server from before this field
+    /// ignores it.
+    agent: []const u8 = "",
 
     pub fn size(self: Hello) Size {
         return .{ .cols = self.cols, .rows = self.rows, .width_px = self.width_px, .height_px = self.height_px };
@@ -135,6 +150,35 @@ pub const Welcome = struct {
     /// True when the hello started the session, false when it was running.
     started: bool,
 };
+
+/// One agent session in the answer to `status`.
+pub const AgentStatus = struct {
+    session: []const u8,
+    state: control.State = .unknown,
+    /// What the agent says it's working on, from its terminal title
+    /// (`agent_detect.titleTask`), or "".
+    task: []const u8 = "",
+};
+
+/// An agent session's state, as a window's `status` would give it. What the
+/// program says with program status (OSC 7501), `reported`, wins: it ranks
+/// with hooks in the window, and screen reading only fills the gaps. Else
+/// what the server read on its screen, `seen`.
+pub fn agentState(seen: detect.State, reported: ?program_status.State) control.State {
+    if (reported) |r| return switch (r) {
+        .blocked => .needs_input,
+        .working => .working,
+        .done, .@"error" => .done,
+        .idle => .idle,
+    };
+    return switch (seen) {
+        .blocked => .needs_input,
+        .done => .done,
+        .working => .working,
+        .idle => .idle,
+        .unknown => .unknown,
+    };
+}
 
 pub fn writeHeader(out: *[header_len]u8, kind: Kind, len: usize) void {
     out[0] = @intFromEnum(kind);
@@ -460,6 +504,7 @@ test "hello round-trips through JSON" {
         .argv = &.{ "/bin/sh", "-c", "claude \"x\"" },
         .env = &.{"A=b=c"},
         .cwd = "/p",
+        .agent = "claude",
     });
     var d: Decoder = .{};
     defer d.deinit(a);
@@ -472,6 +517,45 @@ test "hello round-trips through JSON" {
     try testing.expectEqualStrings("A=b=c", h.value.env[0]);
     try testing.expectEqual(@as(u16, 120), h.value.size().cols);
     try testing.expectEqual(version, h.value.version);
+    try testing.expectEqualStrings("claude", h.value.agent);
+
+    // A relay from before `agent`: not an agent, as far as the server knows.
+    const old = try std.json.parseFromSlice(Hello, a, "{\"session\":\"3\",\"cols\":80,\"rows\":24}", .{ .ignore_unknown_fields = true });
+    defer old.deinit();
+    try testing.expectEqualStrings("", old.value.agent);
+}
+
+test "an agent's state: its own report wins, else its screen" {
+    try testing.expectEqual(control.State.working, agentState(.working, null));
+    try testing.expectEqual(control.State.needs_input, agentState(.blocked, null));
+    try testing.expectEqual(control.State.done, agentState(.done, null));
+    try testing.expectEqual(control.State.idle, agentState(.idle, null));
+    try testing.expectEqual(control.State.unknown, agentState(.unknown, null));
+    try testing.expectEqual(control.State.needs_input, agentState(.idle, .blocked));
+    try testing.expectEqual(control.State.done, agentState(.working, .@"error"));
+    try testing.expectEqual(control.State.idle, agentState(.working, .idle));
+}
+
+test "agents answer round-trips through JSON" {
+    const a = testing.allocator;
+    var wire: std.ArrayListUnmanaged(u8) = .empty;
+    defer wire.deinit(a);
+    const sent = [_]AgentStatus{
+        .{ .session = "3", .state = .needs_input, .task = "Fix login" },
+        .{ .session = "9", .state = .idle },
+    };
+    try appendJson(&wire, a, .agents, &sent);
+    var d: Decoder = .{};
+    defer d.deinit(a);
+    try d.feed(a, wire.items);
+    const f = (try d.next()).?;
+    try testing.expectEqual(Kind.agents, f.kind);
+    try testing.expectEqualStrings("[{\"session\":\"3\",\"state\":\"needs-input\",\"task\":\"Fix login\"},{\"session\":\"9\",\"state\":\"idle\",\"task\":\"\"}]", f.payload);
+    const got = try std.json.parseFromSlice([]AgentStatus, a, f.payload, .{ .ignore_unknown_fields = true });
+    defer got.deinit();
+    try testing.expectEqual(@as(usize, 2), got.value.len);
+    try testing.expectEqual(control.State.needs_input, got.value[0].state);
+    try testing.expectEqualStrings("Fix login", got.value[0].task);
 }
 
 test "a size with no cells is not one" {

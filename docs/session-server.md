@@ -7,9 +7,12 @@ steps came on 2026-12-07. Since 2026-12-08 a reload also moves the server
 onto the new build (see [Moving to a new build](#moving-to-a-new-build)),
 the Quit dialog offers Keep Running (see [Keep Running](#keep-running)),
 Shell and Editor pop-ups run in the server too (see [Pop-ups](#pop-ups)),
-and the server reads program status (OSC 7501; see
-[architecture](architecture.md#program-status-osc-7501)). What's left is in
-the [Plan](#plan).
+the server reads program status (OSC 7501; see
+[architecture](architecture.md#program-status-osc-7501)), and it reads
+Agent panes' screens, so `roost status --all` says what an agent left
+running without a window is doing (see
+[A kept agent's state](#a-kept-agents-state)). What's left is in the
+[Plan](#plan).
 
 ## The problem
 
@@ -189,7 +192,8 @@ once at startup. Git and Files panes run as before, popped up or not.
 - **`session_attach.zig`:** `roost attach`, the relay. When no server
   answers, it starts one, detached in its own session, under a lock so two
   relays don't both start one. When none can start, it runs the command
-  itself, so the pane still works.
+  itself, so the pane still works. An Agent pane's relay gets
+  `--agent <rules>`, which it passes on in its `hello`.
 - **`session_client.zig`:** the window's side. It picks the window's server,
   builds the relay command, asks which sessions run, ends sessions, and
   leaves Shell panes' history for the server.
@@ -210,7 +214,12 @@ carries the path of the build it runs (see
 [Moving to a new build](#moving-to-a-new-build)). `list`, from the window,
 asks which sessions run, and the server answers `sessions`: each name on a
 line of its own, leaving out sessions that are ending (see
-[Pop-ups](#pop-ups)).
+[Pop-ups](#pop-ups)). `status`, from `roost status --all`, asks what each
+agent is doing, and the server answers `agents`, a JSON array of each Agent
+pane's session, state and task (see
+[A kept agent's state](#a-kept-agents-state)). A `hello` for an Agent pane
+names its agent's rules for reading the screen (`agent`), and the server
+ignores a field it doesn't know, so an older server reads it as before.
 
 ### Which server is a window's
 
@@ -303,14 +312,18 @@ server stay too, and the next window brings them back (see
 
 The sessions are then listed until a window picks them up:
 
-- **`roost status --all`** prints `↺ <project> — running without a window`,
-  and its JSON gets `"kept": [{"project", "name"}]`
+- **`roost status --all`** prints `↺ <project> — working: <task>, running
+  without a window`, and its JSON gets
+  `"kept": [{"project", "name", "state", "task"}]`
   (`core/kept_windows.zig`). A server is listed when its socket answers and
   its `.window` link names a window that has died. The check connects
   without blocking, so a bar asking every second never hangs on a busy
-  server.
+  server. The state and task are the server's answer to `status` (see
+  [A kept agent's state](#a-kept-agents-state)).
 - **The bar** counts them with the closed windows under ↺, and lists each
-  one. A click runs `roost reopen <folder>`.
+  one with what its agent is doing. A click runs `roost reopen <folder>`.
+  Their agents count in the bar's totals, so one that needs you turns the
+  bar urgent, and a right click opens it.
 - **`roost reopen`** opens a window for each, even when the project has
   another window open, since the new window takes the slot where they wait.
   With a folder, it opens only that one.
@@ -319,6 +332,36 @@ The sessions are then listed until a window picks them up:
 
 Opening the project any other way, such as `cd && roost`, picks them up as
 well.
+
+### A kept agent's state
+
+An agent left running without a window reports to nobody: its hooks go to
+the window's link, which leads nowhere until a window takes the slot. So
+the server tracks each Agent pane's state itself (since 2026-12-08), and
+`roost status --all` asks it.
+
+- **Which panes are agents.** The window gives an Agent pane's relay
+  `--agent <rules>`, the id of the agent's rules for reading the screen
+  (`agent_detect.Manifest`, picked from the agent's command as the window
+  picks it). The relay passes it in its `hello`, and the server keeps it
+  with the session, through an upgrade too. A session that an older build
+  started learns it when a window attaches it again.
+- **Its screen, read as the window reads it.** When an agent's program has
+  printed something, the server reads its visible screen and title at most
+  every 600 ms, with the same rules and the same tracker as the window
+  (`core/agent_detect.zig`), so a turn that ends reads done. It reads
+  whether or not a window is attached, so when the window goes, the state is
+  already known. When a window attaches again, a done turn counts as seen and
+  goes back to idle, as the window's own badge starts over.
+- **Program status wins.** When the program reports with OSC 7501, its
+  records decide the state, as they rank with hooks in the window
+  (`session_proto.agentState`).
+- **`status` answers** with each agent session's state, in the window's
+  words (needs you, done, working, idle), and its task from the title
+  (`agent_detect.titleTask`). `roost status --all` asks each server that
+  `core/kept_windows.zig` lists, waiting at most 300 ms, and shows the most
+  urgent state across its agents, with that agent's task. A server from
+  before `status` doesn't answer, and its project is listed without a state.
 
 ### Pop-ups
 
@@ -482,6 +525,16 @@ run. Re-exec in place has neither problem.
   two windows on one folder, Keep Running in the second (slot 1) and Quit
   in the first (slot 0), the reopened window took slot 1, where the
   sessions waited.
+- **A kept agent's state:** in a window on Xvfb (2026-12-08, debug build),
+  with a stand-in agent named `claude` that changed its title and screen
+  on command. After `kill -9` of the window, `roost status --all` said the
+  agent was working, with its task, then done when its title showed the
+  turn's end, needs you for a permission menu, and done again once the menu
+  went. An OSC 7501 `blocked` report read as needs you, and clearing it
+  went back to the screen's state. An upgrade in place kept the done state,
+  and the server went on reading the screen. A new window that attached and
+  was then killed left the agent idle, since the window had shown the
+  finished turn.
 
 ### Known gaps
 
@@ -491,13 +544,13 @@ run. Re-exec in place has neither problem.
 - **Keep Running keeps only the server's panes.** Actions and services stop
   as on any quit, since they're the window's own children. Git and Files
   panes end too.
-- **A kept agent's state is unknown until a window shows it again:** its
-  hooks report to the window's link, which leads nowhere meanwhile, so
-  `roost status --all` can't say whether it's working or waiting for you.
-  The server keeps what an agent says with program status (OSC 7501) and
-  the next window hears it, but nothing asks the server meanwhile, and
-  Claude Code doesn't send it. Reading the agent's screen in the server
-  would fix that (see the [Plan](#plan)).
+- **A kept agent's state comes from its screen,** unless it reports with
+  program status, which Claude Code doesn't: its hooks report to the
+  window. So a Claude Code release that changes its screen misleads the
+  server as it misleads the window's screen reading (see
+  [probing an agent CLI](development.md#probing-an-agent-cli)). And a
+  session started by a build from before 2026-12-08 isn't known as an agent
+  until a window attaches it again.
 - **A server started by a window from before 2026-12-08** has no
   `.project` file, so `roost status --all` doesn't list it after a crash.
 - **An upgrade loses what a snapshot loses:** Kitty graphics images and
@@ -592,8 +645,8 @@ default. It's a go when all of these hold:
    2026-12-07); Keep Running in the Quit dialog (done 2026-12-08); pop-up
    panes (done 2026-12-08).
 2. Program status (done 2026-12-08); drop the reload wait for agents too
-   (done 2026-12-08). Still open: an agent's state from the mirror's
-   screen, so a kept agent's state is known without a window.
+   (done 2026-12-08); an agent's state from the mirror's screen, so a kept
+   agent's state is known without a window (done 2026-12-08).
 3. Server upgrades, so a reload also moves the sessions onto the new
    build (done 2026-12-08, by re-exec in place). Then the Mac app, as a
    client.

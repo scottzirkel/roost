@@ -1700,8 +1700,8 @@ fn keptWindows(a: std.mem.Allocator, runtime_dir: []const u8) []const kept_windo
 
 /// The windows as one line of JSON, plus `closed`, how many windows
 /// `roost close --all` saved for `roost reopen`, and `kept`, the projects
-/// whose panes run on without a window, when there are any. The bar widget
-/// uses them to offer a reopen.
+/// whose panes run on without a window, when there are any, each with what
+/// its agent is doing. The bar widget uses them to offer a reopen.
 fn writeJson(out: *std.Io.Writer, windows: []const control.Status, closed: usize, kept: []const kept_windows.Kept) std.Io.Writer.Error!void {
     var jw: std.json.Stringify = .{ .writer = out };
     try jw.beginObject();
@@ -1714,7 +1714,7 @@ fn writeJson(out: *std.Io.Writer, windows: []const control.Status, closed: usize
     if (kept.len > 0) {
         try jw.objectField("kept");
         try jw.beginArray();
-        for (kept) |k| try jw.write(.{ .project = k.project, .name = std.fs.path.basename(k.project) });
+        for (kept) |k| try jw.write(.{ .project = k.project, .name = std.fs.path.basename(k.project), .state = k.state, .task = k.task });
         try jw.endArray();
     }
     try jw.endObject();
@@ -1733,7 +1733,15 @@ fn closedCount(a: std.mem.Allocator, kept: []const kept_windows.Kept) usize {
 fn writeTexts(out: *std.Io.Writer, windows: []const control.Status, kept: []const kept_windows.Kept) std.Io.Writer.Error!void {
     if (windows.len == 0 and kept.len == 0) return out.writeAll("No Roost windows are running.\n");
     for (windows) |w| try writeText(out, w);
-    for (kept) |k| try out.print("↺ {s} — running without a window\n", .{std.fs.path.basename(k.project)});
+    for (kept) |k| {
+        try out.print("↺ {s} — ", .{std.fs.path.basename(k.project)});
+        const words = stateWords(k.state);
+        if (words.len > 0 and k.task.len > 0)
+            try out.print("{s}: {s}, ", .{ words, k.task })
+        else if (words.len > 0)
+            try out.print("{s}, ", .{words});
+        try out.writeAll("running without a window\n");
+    }
     if (kept.len > 0) try out.writeAll("Open the project again, or run roost reopen, to get its panes back.\n");
 }
 
@@ -1751,18 +1759,23 @@ fn writeText(out: *std.Io.Writer, w: control.Status) std.Io.Writer.Error!void {
     };
     try out.print("{s} {s}", .{ glyph, w.name });
     if (w.branch.len > 0) try out.print(" · {s}", .{w.branch});
-    const words: []const u8 = switch (w.state) {
+    const words = stateWords(w.state);
+    if (words.len > 0 and w.task.len > 0)
+        try out.print(" — {s}: {s}", .{ words, w.task })
+    else if (words.len > 0 or w.task.len > 0)
+        try out.print(" — {s}{s}", .{ words, w.task });
+    try out.writeByte('\n');
+}
+
+/// An agent state in words, or "" when it's unknown.
+fn stateWords(state: control.State) []const u8 {
+    return switch (state) {
         .needs_input => "needs you",
         .done => "done",
         .working => "working",
         .idle => "idle",
         .unknown => "",
     };
-    if (words.len > 0 and w.task.len > 0)
-        try out.print(" — {s}: {s}", .{ words, w.task })
-    else if (words.len > 0 or w.task.len > 0)
-        try out.print(" — {s}{s}", .{ words, w.task });
-    try out.writeByte('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -1812,13 +1825,20 @@ test "text: glyphs, branches, tasks, and a window that didn't say" {
     try writeTexts(&empty, &.{}, &.{});
     try testing.expectEqualStrings("No Roost windows are running.\n", empty.buffered());
 
-    // Panes that run on without their window.
-    const kept = [_]kept_windows.Kept{.{ .project = "/home/me/app", .key = "aaaaaaaaaaaaaaaa".* }};
+    // Panes that run on without their window, with what their agent does
+    // when the server says.
+    const kept = [_]kept_windows.Kept{
+        .{ .project = "/home/me/app", .key = "aaaaaaaaaaaaaaaa".* },
+        .{ .project = "/home/me/site", .key = "bbbbbbbbbbbbbbbb".*, .state = .needs_input, .task = "Fix login" },
+        .{ .project = "/home/me/web", .key = "cccccccccccccccc".*, .state = .working },
+    };
     var k: std.Io.Writer = .fixed(&buf);
     try writeTexts(&k, &.{.{ .pid = 2, .name = "notes", .state = .idle }}, &kept);
     try testing.expectEqualStrings(
         \\  notes — idle
         \\↺ app — running without a window
+        \\↺ site — needs you: Fix login, running without a window
+        \\↺ web — working, running without a window
         \\Open the project again, or run roost reopen, to get its panes back.
         \\
     , k.buffered());
@@ -1909,10 +1929,10 @@ test "collect: windows that answer, an older one, and dead sockets" {
     var w2: std.Io.Writer = .fixed(&buf);
     try writeJson(&w2, &.{}, 3, &.{});
     try testing.expectEqualStrings("{\"windows\":[],\"closed\":3}\n", w2.buffered());
-    const kept = [_]kept_windows.Kept{.{ .project = "/home/me/app", .key = "aaaaaaaaaaaaaaaa".* }};
+    const kept = [_]kept_windows.Kept{.{ .project = "/home/me/app", .key = "aaaaaaaaaaaaaaaa".*, .state = .working, .task = "Fix login" }};
     var w3: std.Io.Writer = .fixed(&buf);
     try writeJson(&w3, &.{}, 0, &kept);
-    try testing.expectEqualStrings("{\"windows\":[],\"kept\":[{\"project\":\"/home/me/app\",\"name\":\"app\"}]}\n", w3.buffered());
+    try testing.expectEqualStrings("{\"windows\":[],\"kept\":[{\"project\":\"/home/me/app\",\"name\":\"app\",\"state\":\"working\",\"task\":\"Fix login\"}]}\n", w3.buffered());
 }
 
 /// Run `roost scratch` with `args` against a fake window that wants `want`

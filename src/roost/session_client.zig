@@ -62,18 +62,21 @@ pub const Argv = struct {
     items: [max_items][:0]const u8 = undefined,
     key: [17]u8 = undefined,
     id: [16]u8 = undefined,
+    agent: [64]u8 = undefined,
 
     const max_items = 48;
 };
 
 /// The command a pane in the session server runs instead of `program`:
-/// `roost attach <server> <pane id> [--env NAME=value]... -- <program>`.
-/// The relay starts `program`, with `env` set, only when the session isn't
-/// running yet. Null when the binary's path is unknown or it doesn't fit.
-/// Borrows from `buf`, `env` and `program`.
-pub fn paneArgv(buf: *Argv, server: *const [16]u8, id: u32, env: []const [:0]const u8, program: []const [:0]const u8) ?[]const [:0]const u8 {
+/// `roost attach <server> <pane id> [--agent <id>] [--env NAME=value]... --
+/// <program>`. The relay starts `program`, with `env` set, only when the
+/// session isn't running yet. `agent`, for an Agent pane, names its agent's
+/// rules for reading the screen, so the server can say what it's doing
+/// without a window. Null when the binary's path is unknown or it doesn't
+/// fit. Borrows from `buf`, `env` and `program`.
+pub fn paneArgv(buf: *Argv, server: *const [16]u8, id: u32, agent: []const u8, env: []const [:0]const u8, program: []const [:0]const u8) ?[]const [:0]const u8 {
     const path = exe orelse return null;
-    if (5 + 2 * env.len + program.len > Argv.max_items) return null;
+    if (7 + 2 * env.len + program.len > Argv.max_items) return null;
     @memcpy(buf.key[0..16], server);
     buf.key[16] = 0;
     const id_str = std.fmt.bufPrintSentinel(&buf.id, "{d}", .{id}, 0) catch return null;
@@ -81,6 +84,11 @@ pub fn paneArgv(buf: *Argv, server: *const [16]u8, id: u32, env: []const [:0]con
     for ([_][:0]const u8{ path, "attach", buf.key[0..16 :0], id_str }) |a| {
         buf.items[n] = a;
         n += 1;
+    }
+    if (agent.len > 0) {
+        buf.items[n] = "--agent";
+        buf.items[n + 1] = std.fmt.bufPrintSentinel(&buf.agent, "{s}", .{agent}, 0) catch return null;
+        n += 2;
     }
     for (env) |e| {
         buf.items[n] = "--env";

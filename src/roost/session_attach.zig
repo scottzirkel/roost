@@ -1,8 +1,10 @@
-//! `roost attach <key> <session> [--env NAME=value]... [-- <program> [<arg>...]]`:
+//! `roost attach <key> <session> [--agent <id>] [--env NAME=value]... [-- <program> [<arg>...]]`:
 //! the relay a pane runs when the session server is on
 //! (docs/session-server.md). `--env` sets a variable for the program: the
 //! window passes what Ghostty's shell integration would have set for a
-//! shell it started itself.
+//! shell it started itself. `--agent` marks an Agent pane, with its agent's
+//! rules for reading the screen (`agent_detect.Manifest.id`), so the server
+//! can say what the agent is doing while no window shows it.
 //!
 //! It connects to the window's server (`roost server <key>`), starting one
 //! when none answers, and attaches to the session, which starts the program
@@ -36,8 +38,8 @@ extern "c" fn putenv(entry: [*:0]u8) c_int;
 const start_wait_ms = 3000;
 
 pub fn main(args: []const [:0]const u8) u8 {
-    // args: "attach" <key> <session> [--env NAME=value]... [-- argv...]
-    const usage = "usage: roost attach <key> <session> [--env NAME=value]... [-- <program> [<arg>...]]\n";
+    // args: "attach" <key> <session> [--agent <id>] [--env NAME=value]... [-- argv...]
+    const usage = "usage: roost attach <key> <session> [--agent <id>] [--env NAME=value]... [-- <program> [<arg>...]]\n";
     if (args.len < 3 or !proto.validKey(args[1]) or !proto.validSession(args[2])) {
         std.debug.print(usage, .{});
         return 2;
@@ -46,6 +48,7 @@ pub fn main(args: []const [:0]const u8) u8 {
     const session = args[2];
     var argv: []const [:0]const u8 = &.{};
     var extra_env: std.ArrayListUnmanaged([]const u8) = .empty;
+    var agent: []const u8 = "";
     var ai: usize = 3;
     while (ai < args.len) : (ai += 1) {
         if (std.mem.eql(u8, args[ai], "--")) {
@@ -54,6 +57,11 @@ pub fn main(args: []const [:0]const u8) u8 {
         }
         if (std.mem.eql(u8, args[ai], "--env") and ai + 1 < args.len and std.mem.indexOfScalar(u8, args[ai + 1], '=') != null) {
             extra_env.append(alloc, args[ai + 1]) catch return 1;
+            ai += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[ai], "--agent") and ai + 1 < args.len) {
+            agent = args[ai + 1];
             ai += 1;
             continue;
         }
@@ -97,6 +105,7 @@ pub fn main(args: []const [:0]const u8) u8 {
         .argv = argv_plain,
         .env = session_env,
         .cwd = cwd,
+        .agent = agent,
     }) catch return 1;
     if (!writeAll(fd, out.items)) return runDirectly(argv, extra_env.items, "it closed the connection");
 

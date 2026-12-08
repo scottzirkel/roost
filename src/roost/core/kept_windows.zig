@@ -15,12 +15,19 @@
 //! sessions and removes its link, so its server isn't listed while it ends
 //! them.
 //!
+//! Each one also says what its agent is doing: the server reads its Agent
+//! panes' screens and keeps what they report with program status, and
+//! answers `status` (`session_proto.Kind.status`). Without that, an agent
+//! left running would be invisible until you reopened its project: hooks
+//! report to the window, which is gone.
+//!
 //! Plain std, so a Mac Roost can share it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const proto = @import("session_proto.zig");
+const control = @import("control.zig");
 const sys = @import("sys.zig");
 const posix = @import("posix.zig");
 
@@ -30,6 +37,12 @@ pub const Kept = struct {
     project: []const u8,
     /// The server's name.
     key: [16]u8,
+    /// What its agent is doing: the most urgent across its Agent panes, as
+    /// a window's `status` gives it. Unknown when the server didn't say, as
+    /// one from before `status` doesn't.
+    state: control.State = .unknown,
+    /// What that agent says it's working on, or "".
+    task: []const u8 = "",
 };
 
 /// How to tell what runs, so tests can stand in for the system.
@@ -38,10 +51,18 @@ pub const Probe = struct {
     alive: *const fn (i32) bool,
     /// Whether a server answers at the socket `path`.
     answers: *const fn ([:0]const u8) bool,
+    /// What the agents in the server at `path` are doing, or null when it
+    /// doesn't say. Allocations live in the arena.
+    agents: *const fn (Allocator, [:0]const u8) ?[]const proto.AgentStatus,
 };
 
-/// The real system: signal 0 for a process, a connect for a server.
-pub const system: Probe = .{ .alive = sysAlive, .answers = sysAnswers };
+/// The real system: signal 0 for a process, a connect for a server, and a
+/// `status` message for its agents.
+pub const system: Probe = .{ .alive = sysAlive, .answers = sysAnswers, .agents = sysAgents };
+
+/// How long a server gets to answer `status`. Short: the bar asks every
+/// second, and a server from before `status` never answers.
+const status_timeout_ms = 300;
 
 fn sysAlive(pid: i32) bool {
     posix.kill(pid, @enumFromInt(0)) catch |e| return e != error.ProcessNotFound;
@@ -58,9 +79,65 @@ fn sysAnswers(path: [:0]const u8) bool {
     return true;
 }
 
+fn sysAgents(arena: Allocator, path: [:0]const u8) ?[]const proto.AgentStatus {
+    const addr = posix.UnixAddress.init(path) catch return null;
+    const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0) catch return null;
+    defer posix.close(fd);
+    // A Unix socket's connect waits at most the send timeout too.
+    const timeout: posix.timeval = .{ .sec = 0, .usec = status_timeout_ms * 1000 };
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch return null;
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&timeout)) catch return null;
+    posix.connect(fd, addr.any(), addr.len()) catch return null;
+    var h: [proto.header_len]u8 = undefined;
+    proto.writeHeader(&h, .status, 0);
+    _ = posix.send(fd, &h, posix.MSG.NOSIGNAL) catch return null;
+
+    var dec: proto.Decoder = .{};
+    var buf: [4096]u8 = undefined;
+    const deadline = sys.milliTimestamp() + status_timeout_ms;
+    while (sys.milliTimestamp() < deadline) {
+        const n = posix.read(fd, &buf) catch return null;
+        if (n == 0) return null;
+        dec.feed(arena, buf[0..n]) catch return null;
+        const f = (dec.next() catch return null) orelse continue;
+        if (f.kind != .agents) return null;
+        return std.json.parseFromSliceLeaky([]proto.AgentStatus, arena, f.payload, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        }) catch null;
+    }
+    return null;
+}
+
+/// The state that most wants you across `agents`, and the task of the first
+/// agent in that state that names one, so the two describe the same agent.
+/// The order is a window's (`agent_detect.State.attention`).
+pub fn rollup(agents: []const proto.AgentStatus) struct { state: control.State, task: []const u8 } {
+    var state: control.State = .unknown;
+    var task: []const u8 = "";
+    for (agents) |a| {
+        if (urgency(a.state) > urgency(state)) {
+            state = a.state;
+            task = a.task;
+        } else if (a.state == state and task.len == 0) task = a.task;
+    }
+    return .{ .state = state, .task = task };
+}
+
+fn urgency(s: control.State) u8 {
+    return switch (s) {
+        .needs_input => 4,
+        .done => 3,
+        .working => 2,
+        .idle => 1,
+        .unknown => 0,
+    };
+}
+
 /// Every window whose sessions wait in a server under `runtime_dir`, sorted
-/// by project folder. A project shows once, even when two of its windows
-/// are gone. Allocations live in `arena`.
+/// by project folder, with what its agent is doing. A project shows once,
+/// even when two of its windows are gone, with the more urgent of their
+/// states. Allocations live in `arena`.
 pub fn list(arena: Allocator, runtime_dir: []const u8, probe: Probe) ![]Kept {
     var out: std.ArrayListUnmanaged(Kept) = .empty;
     var dir_buf: [256]u8 = undefined;
@@ -73,10 +150,12 @@ pub fn list(arena: Allocator, runtime_dir: []const u8, probe: Probe) ![]Kept {
         const key = entry.name[0 .. entry.name.len - ".sock".len];
         if (!proto.validKey(key)) continue;
         const k = (try waiting(arena, dir, runtime_dir, key, probe)) orelse continue;
-        const dup = for (out.items) |o| {
-            if (std.mem.eql(u8, o.project, k.project)) break true;
-        } else false;
-        if (!dup) try out.append(arena, k);
+        const dup = for (out.items) |*o| {
+            if (std.mem.eql(u8, o.project, k.project)) break o;
+        } else null;
+        if (dup) |o| {
+            if (urgency(k.state) > urgency(o.state)) o.* = k;
+        } else try out.append(arena, k);
     }
     std.mem.sort(Kept, out.items, {}, before);
     return out.items;
@@ -104,6 +183,11 @@ fn waiting(arena: Allocator, dir: std.Io.Dir, runtime_dir: []const u8, key: []co
     if (project.len == 0 or project[0] != '/') return null;
     var k: Kept = .{ .project = project, .key = undefined };
     @memcpy(&k.key, key[0..16]);
+    if (probe.agents(arena, sock)) |agents| {
+        const r = rollup(agents);
+        k.state = r.state;
+        k.task = r.task;
+    }
     return k;
 }
 
@@ -135,7 +219,20 @@ fn testAnswers(path: [:0]const u8) bool {
     return std.mem.indexOf(u8, path, "dddddddddddddddd") == null;
 }
 
-const test_probe: Probe = .{ .alive = testAlive, .answers = testAnswers };
+fn testAgents(_: Allocator, path: [:0]const u8) ?[]const proto.AgentStatus {
+    // "aaaa…" has an agent waiting for you and one working; "1111…", app's
+    // second gone window, one that's done; "bbbb…" is from before `status`.
+    if (std.mem.indexOf(u8, path, "aaaaaaaaaaaaaaaa") != null) return &.{
+        .{ .session = "2", .state = .working, .task = "Write tests" },
+        .{ .session = "5", .state = .needs_input, .task = "Fix login" },
+    };
+    if (std.mem.indexOf(u8, path, "1111111111111111") != null) return &.{
+        .{ .session = "2", .state = .done },
+    };
+    return null;
+}
+
+const test_probe: Probe = .{ .alive = testAlive, .answers = testAnswers, .agents = testAgents };
 
 fn addServer(dir: std.Io.Dir, key: []const u8, window: ?[]const u8, project: ?[]const u8) !void {
     var buf: [64]u8 = undefined;
@@ -176,6 +273,28 @@ test "lists the servers whose window is gone, by project" {
     try testing.expectEqualStrings("/home/me/app", kept[0].project);
     try testing.expectEqualStrings("/home/me/web", kept[1].project);
     try testing.expectEqualStrings("aaaaaaaaaaaaaaaa", &kept[1].key);
+    // What their agents do: the most urgent, with its own task.
+    try testing.expectEqual(control.State.needs_input, kept[1].state);
+    try testing.expectEqualStrings("Fix login", kept[1].task);
+    // Of app's two gone windows, the one whose agent is done; the other's
+    // server didn't say.
+    try testing.expectEqual(control.State.done, kept[0].state);
+    try testing.expectEqualStrings("1111111111111111", &kept[0].key);
+}
+
+test "rollup: the most urgent state, with its own task" {
+    const none = rollup(&.{});
+    try testing.expectEqual(control.State.unknown, none.state);
+    try testing.expectEqualStrings("", none.task);
+
+    const r = rollup(&.{
+        .{ .session = "1", .state = .idle, .task = "Old" },
+        .{ .session = "2", .state = .done },
+        .{ .session = "3", .state = .working, .task = "Busy" },
+        .{ .session = "4", .state = .done, .task = "Finished" },
+    });
+    try testing.expectEqual(control.State.done, r.state);
+    try testing.expectEqualStrings("Finished", r.task);
 }
 
 test "no sessions folder: nothing waits" {
@@ -196,8 +315,67 @@ test "without: closed projects that aren't kept" {
     try testing.expectEqualStrings("/home/me/web", rest[0]);
 }
 
+/// A pretend server: takes one connection on `fd`, reads a `status`
+/// message, and answers `reply` as `agents`, or says nothing when it's
+/// null, as a server from before `status` does.
+fn fakeServer(fd: posix.socket_t, reply: ?[]const u8) void {
+    const conn = posix.accept(fd, null, null, posix.SOCK.CLOEXEC) catch return;
+    defer posix.close(conn);
+    var h: [proto.header_len]u8 = undefined;
+    var got: usize = 0;
+    while (got < h.len) {
+        const n = posix.read(conn, h[got..]) catch return;
+        if (n == 0) return;
+        got += n;
+    }
+    if (h[0] != @intFromEnum(proto.Kind.status)) return;
+    const r = reply orelse {
+        // Hold the connection open past the client's wait.
+        sys.sleep(2 * status_timeout_ms * std.time.ns_per_ms);
+        return;
+    };
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    proto.append(&out, testing.allocator, .agents, r) catch return;
+    _ = posix.write(conn, out.items) catch {};
+}
+
+test "the system probe asks a server what its agents do" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(sys.io(), ".", a);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/s.sock", .{dir}, 0);
+    if (path.len >= 108) return error.SkipZigTest;
+    const addr = try posix.UnixAddress.init(path);
+    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(fd);
+    try posix.bind(fd, addr.any(), addr.len());
+    try posix.listen(fd, 1);
+
+    {
+        const t = try std.Thread.spawn(.{}, fakeServer, .{ fd, @as(?[]const u8, "[{\"session\":\"2\",\"state\":\"working\",\"task\":\"Fix login\",\"later\":1}]") });
+        defer t.join();
+        const agents = system.agents(a, path).?;
+        try testing.expectEqual(@as(usize, 1), agents.len);
+        try testing.expectEqual(control.State.working, agents[0].state);
+        try testing.expectEqualStrings("Fix login", agents[0].task);
+    }
+    {
+        // A server from before `status`: no answer, and no long wait.
+        const t = try std.Thread.spawn(.{}, fakeServer, .{ fd, @as(?[]const u8, null) });
+        defer t.join();
+        const started = sys.milliTimestamp();
+        try testing.expect(system.agents(a, path) == null);
+        try testing.expect(sys.milliTimestamp() - started < 2 * status_timeout_ms);
+    }
+}
+
 test "the system probe" {
     // init runs, though we may not signal it.
     try testing.expect(system.alive(1));
     try testing.expect(!system.answers("/nonexistent/roost-sessions/0000000000000000.sock"));
+    try testing.expect(system.agents(testing.allocator, "/nonexistent/roost-sessions/0000000000000000.sock") == null);
 }

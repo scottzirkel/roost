@@ -19,18 +19,13 @@ doesn't wait for them to be free. Keep Running in the Quit dialog leaves
 them running until the project opens again. Shell and Editor pop-ups run
 there too, and come back hidden. The server also reads program status
 (OSC 7501), which Ghostty's app drops, so an agent that reports its own
-state sets its badge the way hooks do. It met every go/no-go measure, with real
-Claude Code, and got the go-ahead on 2026-12-07: see
+state sets its badge the way hooks do. It reads each Agent pane's screen
+too, so `roost status --all` and the bar say whether an agent left running
+without a window is working or waiting for you. It met every go/no-go
+measure, with real Claude Code, and got the go-ahead on 2026-12-07: see
 [docs/session-server.md](docs/session-server.md#the-prototype). The Mac app
 would become a client of that server. Keep it local: Moe already reaches
 agents from a phone or another computer.
-
-- [ ] Know a kept agent's state. Panes left running with Keep Running, or
-      after a crash, report to no window, so `roost status --all` and the
-      bar can't say whether that agent works or waits for you. Read Agent
-      panes' screens in the server too (`core/agent_detect.zig` is plain
-      std), keep what program status says, and have `status --all` ask the
-      servers of projects with no window.
 
 ## Later: macOS
 

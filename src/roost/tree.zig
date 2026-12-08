@@ -582,7 +582,10 @@ pub const Tree = struct {
                 // In the session server, the pane runs the relay, which
                 // starts the command only if the session isn't running.
                 var relay: session_client.Argv = .{};
-                const relay_argv = if (live.*) session_client.paneArgv(&relay, &self.server.?, id, &.{}, &.{ "/bin/sh", "-c", cmd.? }) else null;
+                // The server reads the agent's screen with the same rules
+                // as the window, so it can say what it's doing without one.
+                const rules = detect.manifestFor(self.agent_cmd orelse "").id;
+                const relay_argv = if (live.*) session_client.paneArgv(&relay, &self.server.?, id, rules, &.{}, &.{ "/bin/sh", "-c", cmd.? }) else null;
                 live.* = relay_argv != null;
                 break :agent .{ .terminal = TerminalPane.initGhostty(.{
                     .command = if (relay_argv) |argv| .{ .direct = argv } else if (cmd) |c| .{ .shell = c } else null,
@@ -597,7 +600,7 @@ pub const Tree = struct {
                 var launch = if (live.*) terminal_pane.shellLaunch(self.alloc) else null;
                 defer if (launch) |*l| l.deinit();
                 var relay: session_client.Argv = .{};
-                const relay_argv = if (launch) |l| session_client.paneArgv(&relay, &self.server.?, id, l.env, l.argv) else null;
+                const relay_argv = if (launch) |l| session_client.paneArgv(&relay, &self.server.?, id, "", l.env, l.argv) else null;
                 live.* = relay_argv != null;
                 // In the server, the history goes to the session instead:
                 // shown when it starts, and part of its screen from then on.
@@ -621,7 +624,7 @@ pub const Tree = struct {
                 // Neovim also listens, for `roost open`.
                 const cmd = nvim.paneCommand(&cmd_buf, nvim_addr);
                 var relay: session_client.Argv = .{};
-                const relay_argv = if (live.*) session_client.paneArgv(&relay, &self.server.?, id, &.{}, &.{ "/bin/sh", "-c", cmd }) else null;
+                const relay_argv = if (live.*) session_client.paneArgv(&relay, &self.server.?, id, "", &.{}, &.{ "/bin/sh", "-c", cmd }) else null;
                 live.* = relay_argv != null;
                 break :editor .{ .terminal = TerminalPane.initGhostty(.{
                     .command = if (relay_argv) |argv| .{ .direct = argv } else .{ .shell = cmd },
