@@ -49,6 +49,10 @@ const idle_start_ms = 10_000;
 /// of it.
 const mirror_scrollback = 10 * 1024 * 1024;
 
+/// The most of a history file a new session shows. The window saves at most
+/// 10,000 rows (`core/screen_history.zig`), far less than this.
+const max_history = 16 * 1024 * 1024;
+
 const Session = struct {
     name: []u8,
     pid: posix.pid_t,
@@ -65,6 +69,9 @@ const Session = struct {
     to_pty: std.ArrayListUnmanaged(u8) = .empty,
     /// When an end request's hangup turns into SIGKILL.
     kill_at: ?i64 = null,
+    /// When the pty, made a row shorter so the shell redraws its prompt,
+    /// gets its real size back (`redrawPrompt`).
+    unshrink_at: ?i64 = null,
     /// Set when the program has ended and the session can go.
     done: bool = false,
     /// Where its raw output is copied, for test recordings
@@ -163,12 +170,17 @@ const Server = struct {
 
 /// `roost server <key>`. Started by the first `roost attach` that finds no
 /// server, detached from it.
+/// This server's name, for the files it shares with the window
+/// (`session_proto.sessionPath`).
+var server_key: [16]u8 = undefined;
+
 pub fn main(args: []const [:0]const u8) u8 {
     if (args.len != 2 or !proto.validKey(args[1])) {
         std.debug.print("usage: roost server <key>\n", .{});
         return 2;
     }
     const key = args[1];
+    @memcpy(&server_key, key[0..16]);
     const runtime = sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
     var path_buf: [256]u8 = undefined;
     const sock = proto.path(&path_buf, runtime, key, "sock") orelse return 1;
@@ -266,6 +278,7 @@ fn run(srv: *Server) void {
         for (srv.clients.items) |cl| if (!cl.dead and cl.pending() > 0) flushClient(cl);
         for (srv.sessions.items) |s| if (!s.done and s.to_pty.items.len > 0) flushPty(s);
         killOverdue(srv);
+        unshrinkDue(srv);
         sweep(srv);
     }
 }
@@ -274,7 +287,7 @@ fn run(srv: *Server) void {
 fn timeout(srv: *Server) i32 {
     var t: i32 = -1;
     const now = sys.milliTimestamp();
-    for (srv.sessions.items) |s| if (s.kill_at) |at| {
+    for (srv.sessions.items) |s| for ([_]?i64{ s.kill_at, s.unshrink_at }) |when| if (when) |at| {
         const left: i32 = @intCast(std.math.clamp(at - now, 0, 60_000));
         if (t < 0 or left < t) t = left;
     };
@@ -288,6 +301,14 @@ fn killOverdue(srv: *Server) void {
         log.info("session {s}: still running after a hangup; killing it", .{s.name});
         _ = c.kill(-s.pid, .KILL);
         s.kill_at = null;
+    };
+}
+
+fn unshrinkDue(srv: *Server) void {
+    const now = sys.milliTimestamp();
+    for (srv.sessions.items) |s| if (s.unshrink_at) |at| if (now >= at) {
+        s.unshrink_at = null;
+        setPtySize(s, s.size);
     };
 }
 
@@ -466,7 +487,18 @@ fn hello(srv: *Server, cl: *Client, payload: []const u8) void {
     cl.session = s;
     proto.appendJson(&cl.out, alloc, .welcome, proto.Welcome{ .started = started }) catch return cl.kill();
     log.info("session {s}: attached ({s})", .{ s.name, if (started) "started" else "running" });
-    if (started) return;
+    // What a Shell pane showed before its window quit: shown above a new
+    // session's output, and part of its mirror, so a later window gets it
+    // too. A running session shows its own.
+    const history = takeHistory(s.name);
+    defer if (history) |b| alloc.free(b);
+    if (started) {
+        if (history) |b| {
+            s.stream.nextSlice(b);
+            proto.appendOutput(&cl.out, alloc, b) catch return cl.kill();
+        }
+        return;
+    }
 
     // The pane's size first, so the snapshot is laid out for it.
     const same_size = s.size.eql(size);
@@ -476,14 +508,52 @@ fn hello(srv: *Server, cl: *Client, payload: []const u8) void {
     snapshot(&s.term, &s.stream, &aw.writer) catch return cl.kill();
     proto.appendOutput(&cl.out, alloc, aw.written()) catch return cl.kill();
     log.info("session {s}: replayed {d} bytes", .{ s.name, aw.written().len });
-    // A full-screen program redraws on a size change. With the same size,
-    // the kernel sends no SIGWINCH, so send one, in case the snapshot missed
-    // something. Not on the main screen: a program there, such as Claude
-    // Code, may print its whole output again.
-    if (same_size and s.term.screens.active_key == .alternate and s.master >= 0) {
+    // Programs redraw on a size change. With the same size, the kernel
+    // sends no SIGWINCH, so nudge them.
+    if (!same_size or s.master < 0) return;
+    if (s.term.screens.active_key == .alternate) {
+        // A full-screen program: in case the snapshot missed something. Not
+        // on the main screen, where a program such as Claude Code may print
+        // its whole output again.
         var pgrp: posix.pid_t = 0;
         if (linux.ioctl(s.master, linux.T.IOCGPGRP, @intFromPtr(&pgrp)) == 0 and pgrp > 0) _ = c.kill(-pgrp, .WINCH);
+    } else if (s.term.cursorIsAtPrompt()) redrawPrompt(s);
+}
+
+/// Have the shell draw its prompt again. The snapshot has the prompt's text
+/// but not its marks (OSC 133), which the window needs to tell the shell is
+/// at its prompt, for `roost shell` and the reload wait. zsh and bash redraw
+/// the prompt, marks included, only when the size really changes: a
+/// SIGWINCH alone does nothing. So the pty gets a row shorter, and its size
+/// back a moment later (`unshrinkDue`). The pause lets the shell see the
+/// shorter size first: two changes at once read as none.
+fn redrawPrompt(s: *Session) void {
+    if (s.size.rows < 2 or s.unshrink_at != null) return;
+    var shorter = s.size;
+    shorter.rows -= 1;
+    setPtySize(s, shorter);
+    s.unshrink_at = sys.milliTimestamp() + 150;
+}
+
+/// The history file the window left for session `name`, removed once read.
+fn takeHistory(name: []const u8) ?[]u8 {
+    var buf: [256]u8 = undefined;
+    const p = proto.sessionPath(&buf, sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp", &server_key, name, "history") orelse return null;
+    defer _ = c.unlink(p);
+    const fd = c.open(p, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0));
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var chunk: [64 * 1024]u8 = undefined;
+    while (out.items.len < max_history) {
+        const n = c.read(fd, &chunk, chunk.len);
+        if (n <= 0) break;
+        out.appendSlice(alloc, chunk[0..@intCast(n)]) catch {
+            out.deinit(alloc);
+            return null;
+        };
     }
+    return out.toOwnedSlice(alloc) catch null;
 }
 
 /// End a session as closing its terminal would: hang up, then kill it if it
@@ -576,6 +646,12 @@ fn winsize(size: proto.Size) ptypkg.winsize {
     return .{ .ws_row = size.rows, .ws_col = size.cols, .ws_xpixel = size.width_px, .ws_ypixel = size.height_px };
 }
 
+fn setPtySize(s: *Session, size: proto.Size) void {
+    if (s.master < 0) return;
+    var pty: Pty = .{ .master = s.master, .slave = -1 };
+    pty.setSize(winsize(size)) catch {};
+}
+
 /// The forked child: make the pty its terminal and run the program. Only
 /// calls that are safe after `fork`.
 fn child(pty: Pty, program: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, cwd: ?[*:0]const u8) noreturn {
@@ -652,10 +728,8 @@ fn flushPty(s: *Session) void {
 fn resize(s: *Session, size: proto.Size) void {
     if (s.size.eql(size)) return;
     s.size = size;
-    if (s.master >= 0) {
-        var pty: Pty = .{ .master = s.master, .slave = -1 };
-        pty.setSize(winsize(size)) catch {};
-    }
+    s.unshrink_at = null;
+    setPtySize(s, size);
     s.stream.handler.resize(.{
         .cols = size.cols,
         .rows = size.rows,

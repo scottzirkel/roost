@@ -48,9 +48,9 @@ pub const Config = struct {
     scratchpad_font_family: ?[]const u8 = null,
     /// Scratchpad editor font size in points. null → inherit the GTK default.
     scratchpad_font_size: ?u8 = null,
-    /// Run Agent panes in the session server, so they keep running through a
-    /// reload or a crash of the window (docs/session-server.md). A prototype,
-    /// off by default. Read at startup.
+    /// Run Agent, Shell and Editor panes in the session server, so they keep
+    /// running through a reload or a crash of the window
+    /// (docs/session-server.md). A prototype, off by default. Read at startup.
     session_server: bool = false,
 
     /// Load the config, applying file overrides on top of the defaults. Never

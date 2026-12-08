@@ -275,15 +275,36 @@ pub fn path(buf: []u8, runtime_dir: []const u8, key: []const u8, ext: []const u8
     return std.fmt.bufPrintSentinel(buf, "{s}/roost-sessions/{s}.{s}", .{ runtime_dir, key, ext }, 0) catch null;
 }
 
+/// A file of session `session` in the server `key`:
+/// `<dir>/<key>-<session>.<ext>`.
+///   - `history`: what a Shell pane showed before its window quit. The
+///     window leaves it, and the server shows it above the program's output
+///     when it starts that session, or removes it when the session already
+///     runs (and so shows its own).
+///   - `nvim`: where an Editor pane's Neovim listens. It must not change
+///     while the session runs, so a new window can still reach it.
+pub fn sessionPath(buf: []u8, runtime_dir: []const u8, key: []const u8, session: []const u8, ext: []const u8) ?[:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s}/roost-sessions/{s}-{s}.{s}", .{ runtime_dir, key, session, ext }, 0) catch null;
+}
+
 /// `env` with `ROOST_SOCK` pointed at `sock`, for a session's program. Other
 /// entries are kept as they are. Slices borrow from `env` and `entry_buf`.
 pub fn withSocket(alloc: Allocator, env: []const []const u8, sock: []const u8, entry_buf: []u8) Allocator.Error![]const []const u8 {
     const entry = std.fmt.bufPrint(entry_buf, "ROOST_SOCK={s}", .{sock}) catch return alloc.dupe([]const u8, env);
+    return withEntry(alloc, env, entry);
+}
+
+/// `env` with `entry`, a `NAME=value` string, in place of the first entry
+/// for the same name (dropping any later ones), or added at the end. Other
+/// entries are kept as they are. Slices borrow from `env` and `entry`.
+pub fn withEntry(alloc: Allocator, env: []const []const u8, entry: []const u8) Allocator.Error![]const []const u8 {
+    const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return alloc.dupe([]const u8, env);
+    const prefix = entry[0 .. eq + 1];
     var out: std.ArrayListUnmanaged([]const u8) = .empty;
     errdefer out.deinit(alloc);
     var found = false;
     for (env) |e| {
-        if (std.mem.startsWith(u8, e, "ROOST_SOCK=")) {
+        if (std.mem.startsWith(u8, e, prefix)) {
             if (!found) try out.append(alloc, entry);
             found = true;
             continue;
@@ -441,6 +462,7 @@ test "paths" {
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings("/run/user/1/roost-sessions/0123456789abcdef.sock", path(&buf, "/run/user/1", "0123456789abcdef", "sock").?);
     try testing.expectEqualStrings("/run/user/1/roost-sessions", dir(&buf, "/run/user/1").?);
+    try testing.expectEqualStrings("/run/user/1/roost-sessions/0123456789abcdef-3.history", sessionPath(&buf, "/run/user/1", "0123456789abcdef", "3", "history").?);
 }
 
 test "withSocket replaces ROOST_SOCK, or adds it" {
@@ -456,6 +478,15 @@ test "withSocket replaces ROOST_SOCK, or adds it" {
     const added = try withSocket(a, &.{"A=1"}, "/new", &buf2);
     defer a.free(added);
     try testing.expectEqualStrings("ROOST_SOCK=/new", added[1]);
+}
+
+test "withEntry matches the whole name" {
+    const a = testing.allocator;
+    const out = try withEntry(a, &.{ "ZDOTDIR_X=1", "ZDOTDIR=/home/me", "B=2" }, "ZDOTDIR=/ghostty/zsh");
+    defer a.free(out);
+    try testing.expectEqual(@as(usize, 3), out.len);
+    try testing.expectEqualStrings("ZDOTDIR_X=1", out[0]);
+    try testing.expectEqualStrings("ZDOTDIR=/ghostty/zsh", out[1]);
 }
 
 test "exit codes: normal and by signal" {

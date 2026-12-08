@@ -439,6 +439,10 @@ pub const Workspace = struct {
         return self.t.editorLink();
     }
 
+    pub fn editorInServer(self: *Workspace) bool {
+        return self.t.editorInServer();
+    }
+
     /// Snapshot the Agent pane's terminal text into the scratchpad. Returns a
     /// status the caller can surface (ok / no agent / no scratchpad / empty).
     pub fn captureAgentToScratchpad(self: *Workspace) tree.Tree.CaptureResult {

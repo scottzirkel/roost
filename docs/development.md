@@ -212,13 +212,18 @@ has `session-server = true`. Give the instance its own `XDG_RUNTIME_DIR`
 `$XDG_RUNTIME_DIR/roost-sessions/`, never mix with your live windows'. A
 server outlives the window that started it until its last session ends, so
 after a test check for a leftover `roost server <key>` and stop it by pid.
+A reload keeps the old server and its code, so to try a change to the
+server in a window, quit and reopen it.
 
 - **Survival:** in an isolated window on Xvfb, run `roost reload --now`
   and `kill -9` the window, then start a new one with the same
   `ROOST_PROJECT` and runtime folder. The agent's pid should stay the same.
   `roost status --json` on the new window's socket shows its hooks arrive.
   A small script that prints a line every second and calls `roost-notify`
-  stands in for the agent (`ROOST_AGENT`) without spending tokens.
+  stands in for the agent (`ROOST_AGENT`) without spending tokens. One that
+  runs `roost shell` and `roost open` from lines the test appends to a file
+  drives the Shell and Editor panes without typing into the window, and
+  passes the check that only the window's own panes may send those.
 - **Round-trip:** record a program's raw output by running it in a server
   started with `ROOST_SESSION_RECORD=<folder>` in its environment (the relay
   that starts a server passes its own on), which writes

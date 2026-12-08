@@ -22,6 +22,8 @@ const Config = @import("../apprt/gtk/class/config.zig").Config;
 const CoreSurface = @import("../Surface.zig");
 const apprt = @import("../apprt.zig");
 const terminal = @import("../terminal/main.zig");
+const global = @import("../global.zig");
+const shell_integration = @import("../termio/shell_integration.zig");
 
 const gtk = @import("gtk");
 const gobject = @import("gobject");
@@ -258,6 +260,78 @@ pub const TerminalPane = union(enum) {
         }
     }
 };
+
+/// How to start your shell in the session server (docs/session-server.md):
+/// the command, and the environment changes Ghostty's shell integration
+/// would have made had Ghostty started the shell itself
+/// (`Subprocess.init` in termio/Exec.zig). Ghostty can't make them there:
+/// the pane's own command is the relay, which it doesn't recognize as a
+/// shell. Variables Ghostty sets for every pane, such as
+/// `GHOSTTY_SHELL_FEATURES` and `TERM`, reach the shell through the relay.
+pub const ShellLaunch = struct {
+    arena: std.heap.ArenaAllocator,
+    argv: []const [:0]const u8,
+    /// `NAME=value` entries to set for the shell.
+    env: []const [:0]const u8,
+
+    pub fn deinit(self: *ShellLaunch) void {
+        self.arena.deinit();
+    }
+};
+
+/// Null when the config or the environment can't be read; the pane then
+/// runs as a plain pane.
+pub fn shellLaunch(gpa: std.mem.Allocator) ?ShellLaunch {
+    var launch: ShellLaunch = .{ .arena = .init(gpa), .argv = &.{}, .env = &.{} };
+    buildShellLaunch(&launch) catch |err| {
+        log.warn("could not work out the shell's start: {}", .{err});
+        launch.deinit();
+        return null;
+    };
+    return launch;
+}
+
+fn buildShellLaunch(launch: *ShellLaunch) !void {
+    const arena = launch.arena.allocator();
+    const app = Application.default();
+    const base = app.getConfig();
+    defer base.unref();
+    const cfg = base.get();
+    // Ghostty's config fills `command` with your login shell when unset.
+    const command: configpkg.Command = if (cfg.command) |c| try c.clone(arena) else .{ .shell = "sh" };
+
+    const before = try global.environ().createMap(arena);
+    var env = try global.environ().createMap(arena);
+    const final: configpkg.Command = integrate: {
+        const force: ?shell_integration.Shell = switch (cfg.@"shell-integration") {
+            .none => break :integrate command,
+            .detect => null,
+            .bash => .bash,
+            .elvish => .elvish,
+            .fish => .fish,
+            .nushell => .nushell,
+            .zsh => .zsh,
+        };
+        const dir = global.resourcesDir().host() orelse break :integrate command;
+        const integration = (try shell_integration.setup(arena, dir, command, &env, force)) orelse break :integrate command;
+        log.info("shell integration for the session server: {}", .{integration.shell});
+        break :integrate integration.command;
+    };
+    // As Ghostty runs it on Linux (`execCommand` in termio/Exec.zig).
+    launch.argv = switch (final) {
+        .direct => |d| d,
+        .shell => |line| try arena.dupe([:0]const u8, &.{ "/bin/sh", "-c", line }),
+    };
+
+    var changed: std.ArrayListUnmanaged([:0]const u8) = .empty;
+    var it = env.iterator();
+    while (it.next()) |e| {
+        const old = before.get(e.key_ptr.*);
+        if (old != null and std.mem.eql(u8, old.?, e.value_ptr.*)) continue;
+        try changed.append(arena, try std.fmt.allocPrintSentinel(arena, "{s}={s}", .{ e.key_ptr.*, e.value_ptr.* }, 0));
+    }
+    launch.env = changed.items;
+}
 
 /// Ghostty-backed implementation. This is the ONLY file in roost that touches
 /// `Surface` / `CoreSurface`.

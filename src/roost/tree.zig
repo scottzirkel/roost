@@ -226,8 +226,15 @@ fn gtkOrientation(o: Orientation) gtk.Orientation {
 
 /// A new Neovim address for Editor pane `id`, or an empty one when the editor
 /// isn't Neovim or the path won't fit.
-fn nvimAddrFor(id: u32) NvimAddr {
+fn nvimAddrFor(id: u32, server: ?*const [16]u8) NvimAddr {
     var buf: [108]u8 = undefined;
+    // In the session server, an address fixed for the session, so the next
+    // window still reaches the Neovim it keeps running.
+    if (server) |k| {
+        if (!nvim.isNeovim(editorCommand())) return .{};
+        var long: [256]u8 = undefined;
+        return .of(session_client.nvimAddress(&long, k, id) orelse return .{});
+    }
     const pid = std.os.linux.getpid();
     const addr = nvim.paneAddress(&buf, editorCommand(), sys.getenv("XDG_RUNTIME_DIR"), pid, id, sys.randomU32()) orelse return .{};
     return .of(addr);
@@ -461,10 +468,15 @@ pub const Tree = struct {
         const node = try self.alloc.create(Node);
         errdefer self.alloc.destroy(node);
 
-        // An Agent pane in the session server runs under the id it had, so
-        // a new window attaches to its running session.
-        if (role == .agent and self.server == null) self.server = session_client.current();
-        const live = role == .agent and self.server != null and self.agent_cmd != null and self.cwd != null and !self.making_popup;
+        // Agent, Shell and Editor panes run in the session server, under the
+        // id they had, so a new window attaches to their running sessions.
+        const in_server = switch (role) {
+            .agent => self.agent_cmd != null,
+            .shell, .editor => true,
+            .git, .files, .scratchpad => false,
+        };
+        if (in_server and self.server == null) self.server = session_client.current();
+        var live = in_server and self.server != null and self.cwd != null and !self.making_popup;
         const id = if (live and saved.pane != null) saved.pane.? else id: {
             defer next_pane_id +%= 1;
             break :id next_pane_id;
@@ -487,7 +499,7 @@ pub const Tree = struct {
                 start = if (self.next_from_handoff) .{ .mode = .handoff, .handoff = h } else start.offering(h);
             }
         }
-        const nvim_addr: NvimAddr = if (role == .editor) nvimAddrFor(id) else .{};
+        const nvim_addr: NvimAddr = if (role == .editor) nvimAddrFor(id, if (live) &self.server.? else null) else .{};
         // Building a layout visits leaves in tree order, the order they were
         // saved in, so the count is this pane's place.
         const history: ?[]u8 = if (self.building) history: {
@@ -497,7 +509,8 @@ pub const Tree = struct {
             break :history screen_history.load(self.alloc, from, place, role);
         } else null;
         defer if (history) |h| self.alloc.free(h);
-        var pane = self.spawnPane(role, id, start, nvim_addr.get(), dir.getZ(), history, live);
+        // Clears `live` when the pane couldn't go in the server after all.
+        var pane = self.spawnPane(role, id, start, nvim_addr.get(), dir.getZ(), history, &live);
         // Wire the close-request no-op on terminal panes if we have a handler.
         if (pane == .terminal) {
             if (self.close_cb) |cb| {
@@ -521,6 +534,9 @@ pub const Tree = struct {
         if (start.session.len > 0) node.leaf.session.set(start.session);
         node.leaf.dir = dir;
         node.leaf.live = live;
+        // Save the layout soon, so a window started after a crash knows this
+        // pane's session. A layout being built is saved once it's done.
+        if (live and !self.building) self.panes.sessions_changed = true;
         if (dir.len > 0) {
             if (role == .agent) refreshAgentLabel(&node.leaf) else labelWithBranch(&node.leaf, role.title());
         }
@@ -541,8 +557,10 @@ pub const Tree = struct {
     /// `own_dir`, when not null, is the pane's own folder (a worktree), where
     /// it starts instead of the project's; `history`, when not null, is what
     /// a Shell pane showed before (`core/screen_history.zig`); `live` runs
-    /// an Agent pane's program in the session server, as session `id`.
-    fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8, own_dir: ?[:0]const u8, history: ?[]const u8, live: bool) Pane {
+    /// the pane's program in the session server, as session `id`, and is
+    /// cleared when its relay command can't be made, so the pane runs as a
+    /// plain one.
+    fn spawnPane(self: *Tree, role: Role, id: u32, start: resume_cmd.Start, nvim_addr: []const u8, own_dir: ?[:0]const u8, history: ?[]const u8, live: *bool) Pane {
         const cwd = own_dir orelse self.cwd;
         // Ghostty copies the command, so a stack buffer is enough. Room for
         // the question with a handoff (`resume_cmd.command`).
@@ -564,7 +582,8 @@ pub const Tree = struct {
                 // In the session server, the pane runs the relay, which
                 // starts the command only if the session isn't running.
                 var relay: session_client.Argv = .{};
-                const relay_argv = if (live) session_client.paneArgv(&relay, &self.server.?, id, cmd.?) else null;
+                const relay_argv = if (live.*) session_client.paneArgv(&relay, &self.server.?, id, &.{}, &.{ "/bin/sh", "-c", cmd.? }) else null;
+                live.* = relay_argv != null;
                 break :agent .{ .terminal = TerminalPane.initGhostty(.{
                     .command = if (relay_argv) |argv| .{ .direct = argv } else if (cmd) |c| .{ .shell = c } else null,
                     .cwd = cwd,
@@ -572,27 +591,45 @@ pub const Tree = struct {
                     .pane_id = id,
                 }) };
             },
-            // Shell always runs the user's default shell.
-            .shell => .{ .terminal = TerminalPane.initGhostty(.{
-                .title = role.title(),
-                .cwd = cwd,
-                .pane_id = id,
-                .history = history,
-            }) },
+            // Shell always runs the user's default shell. In the session
+            // server, the window applies Ghostty's shell integration for it.
+            .shell => shell: {
+                var launch = if (live.*) terminal_pane.shellLaunch(self.alloc) else null;
+                defer if (launch) |*l| l.deinit();
+                var relay: session_client.Argv = .{};
+                const relay_argv = if (launch) |l| session_client.paneArgv(&relay, &self.server.?, id, l.env, l.argv) else null;
+                live.* = relay_argv != null;
+                // In the server, the history goes to the session instead:
+                // shown when it starts, and part of its screen from then on.
+                if (live.*) if (history) |h| session_client.leaveHistory(&self.server.?, id, h);
+                break :shell .{ .terminal = TerminalPane.initGhostty(.{
+                    .command = if (relay_argv) |argv| .{ .direct = argv } else null,
+                    .title = role.title(),
+                    .cwd = cwd,
+                    .pane_id = id,
+                    .history = if (live.*) null else history,
+                }) };
+            },
             .git => .{ .terminal = TerminalPane.initGhostty(.{
                 .command = if (self.git_cmd) |c| .{ .shell = c } else null,
                 .cwd = cwd,
                 .title = role.title(),
                 .pane_id = id,
             }) },
-            .editor => .{ .terminal = TerminalPane.initGhostty(.{
+            .editor => editor: {
                 // $EDITOR via shell expansion, falling back to nvim then vi.
                 // Neovim also listens, for `roost open`.
-                .command = .{ .shell = nvim.paneCommand(&cmd_buf, nvim_addr) },
-                .cwd = cwd,
-                .title = role.title(),
-                .pane_id = id,
-            }) },
+                const cmd = nvim.paneCommand(&cmd_buf, nvim_addr);
+                var relay: session_client.Argv = .{};
+                const relay_argv = if (live.*) session_client.paneArgv(&relay, &self.server.?, id, &.{}, &.{ "/bin/sh", "-c", cmd }) else null;
+                live.* = relay_argv != null;
+                break :editor .{ .terminal = TerminalPane.initGhostty(.{
+                    .command = if (relay_argv) |argv| .{ .direct = argv } else .{ .shell = cmd },
+                    .cwd = cwd,
+                    .title = role.title(),
+                    .pane_id = id,
+                }) };
+            },
             .files => .{ .terminal = TerminalPane.initGhostty(.{
                 .command = if (files_command) |c| .{ .shell = c } else null,
                 .cwd = cwd,
@@ -686,6 +723,7 @@ pub const Tree = struct {
     fn endSession(self: *Tree, leaf: *Leaf) void {
         if (!leaf.live) return;
         if (self.server) |*server| session_client.end(server, leaf.id);
+        self.panes.sessions_changed = true;
     }
 
     fn destroyNode(self: *Tree, node: *Node) void {
@@ -1126,7 +1164,8 @@ pub const Tree = struct {
 
     /// What in the panes a reload would cut off now: an agent's turn, its
     /// question, your draft or its waiting output, or a command in a Shell
-    /// pane. The caller adds actions and the Editor.
+    /// pane outside the session server. The caller adds actions and the
+    /// Editor.
     pub fn reloadBusy(self: *Tree) reload_wait.Busy {
         var busy: reload_wait.Busy = .{};
         // A Shell pop-up counts too, hidden or not: a reload ends it.
@@ -1153,7 +1192,8 @@ pub const Tree = struct {
                     if (leaf.held.drafting) busy.typing = true;
                     if (leaf.held.len > 0) busy.held = true;
                 },
-                .shell => if (!term.atPrompt()) {
+                // One in the session server keeps running through a reload.
+                .shell => if (!leaf.live and !term.atPrompt()) {
                     busy.shell = true;
                 },
                 else => {},
@@ -1369,6 +1409,13 @@ pub const Tree = struct {
         /// copy it before the tree changes.
         addr: []const u8,
     };
+
+    /// Whether the Editor pane `editorLink` names runs in the session
+    /// server, so a reload keeps its Neovim and its unsaved changes.
+    pub fn editorInServer(self: *Tree) bool {
+        const node = self.panes.firstOfRole(.editor) orelse self.panes.popups.get(.editor) orelse return false;
+        return node.leaf.live;
+    }
 
     pub fn editorLink(self: *Tree) EditorLink {
         const node = self.panes.firstOfRole(.editor) orelse self.panes.popups.get(.editor) orelse return .none;

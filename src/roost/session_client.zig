@@ -51,24 +51,75 @@ fn runtimeDir() []const u8 {
     return sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
 }
 
-/// Room for an Agent pane's relay command.
+/// Room for a pane's relay command.
 pub const Argv = struct {
-    items: [8][:0]const u8 = undefined,
+    items: [max_items][:0]const u8 = undefined,
     key: [17]u8 = undefined,
     id: [16]u8 = undefined,
+
+    const max_items = 48;
 };
 
-/// The command an Agent pane runs instead of `/bin/sh -c <command>`:
-/// `roost attach <server> <pane id> -- /bin/sh -c <command>`. The relay
-/// starts the command only when the session isn't running yet. Null when
-/// the binary's path is unknown. Borrows from `buf` and `command`.
-pub fn paneArgv(buf: *Argv, server: *const [16]u8, id: u32, command: [:0]const u8) ?[]const [:0]const u8 {
+/// The command a pane in the session server runs instead of `program`:
+/// `roost attach <server> <pane id> [--env NAME=value]... -- <program>`.
+/// The relay starts `program`, with `env` set, only when the session isn't
+/// running yet. Null when the binary's path is unknown or it doesn't fit.
+/// Borrows from `buf`, `env` and `program`.
+pub fn paneArgv(buf: *Argv, server: *const [16]u8, id: u32, env: []const [:0]const u8, program: []const [:0]const u8) ?[]const [:0]const u8 {
     const path = exe orelse return null;
+    if (5 + 2 * env.len + program.len > Argv.max_items) return null;
     @memcpy(buf.key[0..16], server);
     buf.key[16] = 0;
     const id_str = std.fmt.bufPrintSentinel(&buf.id, "{d}", .{id}, 0) catch return null;
-    buf.items = .{ path, "attach", buf.key[0..16 :0], id_str, "--", "/bin/sh", "-c", command };
-    return &buf.items;
+    var n: usize = 0;
+    for ([_][:0]const u8{ path, "attach", buf.key[0..16 :0], id_str }) |a| {
+        buf.items[n] = a;
+        n += 1;
+    }
+    for (env) |e| {
+        buf.items[n] = "--env";
+        buf.items[n + 1] = e;
+        n += 2;
+    }
+    buf.items[n] = "--";
+    n += 1;
+    for (program) |a| {
+        buf.items[n] = a;
+        n += 1;
+    }
+    return buf.items[0..n];
+}
+
+/// Leave what a Shell pane showed before its window quit for session `id`.
+/// The server shows it when it starts that session, and drops it when the
+/// session is already running, since its own copy of the screen has it.
+pub fn leaveHistory(server: *const [16]u8, id: u32, text: []const u8) void {
+    var name_buf: [16]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "{d}", .{id}) catch return;
+    var buf: [256]u8 = undefined;
+    const path = proto.sessionPath(&buf, runtimeDir(), server, name, "history") orelse return;
+    // Scrollback can hold secrets: private to you, as the window's own
+    // history files are.
+    const fd = c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o600));
+    if (fd < 0) return;
+    defer _ = c.close(fd);
+    var rest = text;
+    while (rest.len > 0) {
+        const n = c.write(fd, rest.ptr, rest.len);
+        if (n <= 0) return;
+        rest = rest[@intCast(n)..];
+    }
+}
+
+/// Where the Editor pane with session `id` has Neovim listen: fixed for the
+/// session, so a window started after a crash still reaches it. Borrows
+/// from `buf`.
+pub fn nvimAddress(buf: []u8, server: *const [16]u8, id: u32) ?[]const u8 {
+    var name_buf: [16]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "{d}", .{id}) catch return null;
+    const path = proto.sessionPath(buf, runtimeDir(), server, name, "nvim") orelse return null;
+    // A Unix socket's path must fit in 108 bytes.
+    return if (path.len < 108) path else null;
 }
 
 /// Connect to the server `server`, or null when none runs.

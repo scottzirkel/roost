@@ -1,5 +1,8 @@
-//! `roost attach <key> <session> [-- <program> [<arg>...]]`: the relay an
-//! Agent pane runs when the session server is on (docs/session-server.md).
+//! `roost attach <key> <session> [--env NAME=value]... [-- <program> [<arg>...]]`:
+//! the relay a pane runs when the session server is on
+//! (docs/session-server.md). `--env` sets a variable for the program: the
+//! window passes what Ghostty's shell integration would have set for a
+//! shell it started itself.
 //!
 //! It connects to the window's server (`roost server <key>`), starting one
 //! when none answers, and attaches to the session, which starts the program
@@ -27,27 +30,44 @@ const alloc = std.heap.c_allocator;
 
 extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn putenv(entry: [*:0]u8) c_int;
 
 /// How long to wait for a server this relay started to listen.
 const start_wait_ms = 3000;
 
 pub fn main(args: []const [:0]const u8) u8 {
-    // args: "attach" <key> <session> [-- argv...]
+    // args: "attach" <key> <session> [--env NAME=value]... [-- argv...]
+    const usage = "usage: roost attach <key> <session> [--env NAME=value]... [-- <program> [<arg>...]]\n";
     if (args.len < 3 or !proto.validKey(args[1]) or !proto.validSession(args[2])) {
-        std.debug.print("usage: roost attach <key> <session> [-- <program> [<arg>...]]\n", .{});
+        std.debug.print(usage, .{});
         return 2;
     }
     const key = args[1];
     const session = args[2];
-    const argv: []const [:0]const u8 = if (args.len > 4 and std.mem.eql(u8, args[3], "--")) args[4..] else &.{};
+    var argv: []const [:0]const u8 = &.{};
+    var extra_env: std.ArrayListUnmanaged([]const u8) = .empty;
+    var ai: usize = 3;
+    while (ai < args.len) : (ai += 1) {
+        if (std.mem.eql(u8, args[ai], "--")) {
+            argv = args[ai + 1 ..];
+            break;
+        }
+        if (std.mem.eql(u8, args[ai], "--env") and ai + 1 < args.len and std.mem.indexOfScalar(u8, args[ai + 1], '=') != null) {
+            extra_env.append(alloc, args[ai + 1]) catch return 1;
+            ai += 1;
+            continue;
+        }
+        std.debug.print(usage, .{});
+        return 2;
+    }
 
     const runtime = sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
     var sock_buf: [256]u8 = undefined;
     var link_buf: [256]u8 = undefined;
-    const sock = proto.path(&sock_buf, runtime, key, "sock") orelse return runDirectly(argv, "the socket path is too long");
-    const link = proto.path(&link_buf, runtime, key, "window") orelse return runDirectly(argv, "the socket path is too long");
+    const sock = proto.path(&sock_buf, runtime, key, "sock") orelse return runDirectly(argv, extra_env.items, "the socket path is too long");
+    const link = proto.path(&link_buf, runtime, key, "window") orelse return runDirectly(argv, extra_env.items, "the socket path is too long");
 
-    const fd = connectOrStart(runtime, key, sock) orelse return runDirectly(argv, "it isn't running and couldn't be started");
+    const fd = connectOrStart(runtime, key, sock) orelse return runDirectly(argv, extra_env.items, "it isn't running and couldn't be started");
     defer _ = c.close(fd);
     ignore(.PIPE);
 
@@ -59,7 +79,8 @@ pub fn main(args: []const [:0]const u8) u8 {
     // Hooks keep reaching the window after a crash through the link, which
     // the window points at its own socket.
     var entry_buf: [300]u8 = undefined;
-    const session_env = proto.withSocket(alloc, env.items, link, &entry_buf) catch return 1;
+    var session_env = proto.withSocket(alloc, env.items, link, &entry_buf) catch return 1;
+    for (extra_env.items) |e| session_env = proto.withEntry(alloc, session_env, e) catch return 1;
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd: []const u8 = if (c.getcwd(&cwd_buf, cwd_buf.len)) |p| std.mem.span(@as([*:0]u8, @ptrCast(p))) else "";
     const argv_plain = alloc.alloc([]const u8, argv.len) catch return 1;
@@ -77,14 +98,14 @@ pub fn main(args: []const [:0]const u8) u8 {
         .env = session_env,
         .cwd = cwd,
     }) catch return 1;
-    if (!writeAll(fd, out.items)) return runDirectly(argv, "it closed the connection");
+    if (!writeAll(fd, out.items)) return runDirectly(argv, extra_env.items, "it closed the connection");
 
     // Until the welcome, nothing goes to the screen.
     var dec: proto.Decoder = .{};
     var buf: [64 * 1024]u8 = undefined;
     welcome: while (true) {
         const n = c.read(fd, &buf, buf.len);
-        if (n <= 0) return runDirectly(argv, "it closed the connection");
+        if (n <= 0) return runDirectly(argv, extra_env.items, "it closed the connection");
         dec.feed(alloc, buf[0..@intCast(n)]) catch return 1;
         while (dec.next() catch return 1) |f| switch (f.kind) {
             .welcome => break :welcome,
@@ -332,9 +353,12 @@ fn startServer(key: []const u8, log_path: [:0]const u8) bool {
 
 /// Without a server: run the program in this pane, as Roost does with the
 /// session server off.
-fn runDirectly(argv: []const [:0]const u8, why: []const u8) u8 {
+fn runDirectly(argv: []const [:0]const u8, env: []const []const u8, why: []const u8) u8 {
     std.debug.print("\x1b[2m[roost: the session server isn't reachable ({s}); running here instead]\x1b[0m\r\n", .{why});
     if (argv.len == 0) return 1;
+    // The `--env` entries are argument strings, which live as long as the
+    // process, as `putenv` needs.
+    for (env) |e| _ = putenv(@constCast(@ptrCast(e.ptr)));
     const z = alloc.allocSentinel(?[*:0]const u8, argv.len, null) catch return 1;
     for (argv, 0..) |a, i| z[i] = a.ptr;
     _ = execvp(argv[0].ptr, z.ptr);

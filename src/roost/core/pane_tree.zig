@@ -508,8 +508,9 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
         /// a pop-up shows it has the keyboard (`active`), and this is the
         /// pane that gets it back.
         focused: *Node,
-        /// Set when an Agent pane's session changes, so the platform saves the
-        /// layout and a crash can't lose it. Cleared by `takeSessionsChanged`.
+        /// Set when an Agent pane's session changes, or a pane in the session
+        /// server comes or goes, so the platform saves the layout and a crash
+        /// can't lose it. Cleared by `takeSessionsChanged`.
         sessions_changed: bool = false,
         /// Panes that pop up over the layout instead of sitting in it, at
         /// most one per role (`Role.popsUp`). They hang outside `root`, so

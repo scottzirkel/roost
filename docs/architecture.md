@@ -279,7 +279,8 @@ What each pane runs is plain data too: the Agent pane's resume command
   Neovim in the Editor pane without unsaved changes. That last one asks
   Neovim asynchronously (`editor_remote.checkUnsaved`) and again every 5 s
   while there are some; a Neovim that doesn't answer doesn't hold the
-  reload up, since its swap files keep its edits. A window whose
+  reload up, since its swap files keep its edits. Shell and Editor panes in
+  the session server don't count: they survive the reload. A window whose
   `/proc/self/exe` doesn't end in " (deleted)" is already on the latest
   build and says so instead. `--all` asks every window, the caller's own
   last, as `close --all` does.
@@ -328,11 +329,13 @@ What each pane runs is plain data too: the Agent pane's resume command
   does `roost reopen`, which sets `ROOST_RESUME_SAVED` and queues the saved
   layout's sessions the same way. Otherwise a saved session is asked about,
   and no session starts fresh.
-- **Agent panes can outlive the window,** with `session-server = true`, a
-  prototype that is off by default. The pane runs `roost attach`, a relay,
-  and the agent runs in a small server per window, so a reload or a crash
-  only detaches it, and the next window attaches again and gets its screen
-  back. How it works, what it measured, and its gaps are in
+- **Agent, Shell and Editor panes can outlive the window,** with
+  `session-server = true`, a prototype that is off by default. The pane runs
+  `roost attach`, a relay, and its program runs in a small server per
+  window, so a reload or a crash only detaches it, and the next window
+  attaches again and gets its screen back. The window applies Ghostty's
+  shell integration to a Shell pane's shell itself, since Ghostty sees only
+  the relay. How it works, what it measured, and its gaps are in
   [session-server.md](session-server.md#the-prototype).
 - **Shell panes keep their text** (`core/screen_history.zig`). Quit,
   reload and switching project save each Shell pane's main screen and
@@ -348,7 +351,10 @@ What each pane runs is plain data too: the Agent pane's resume command
   terminal, on the first resize, and before the program has had time to
   print. Then the folder is removed, so history shows once, and a crash,
   which saves nothing, can't bring back older history. The folder is 0700
-  and the files 0600, since scrollback can hold secrets. Only Shell panes:
+  and the files 0600, since scrollback can hold secrets. A Shell pane in
+  the session server hands its text to the server instead, which shows it
+  only when it starts the shell afresh
+  ([session-server.md](session-server.md#what-replaced-the-designs-gaps)). Only Shell panes:
   the Agent's conversation comes back by resuming it, and the Git, Editor
   and Files panes run full-screen programs, whose main screen holds only
   leftovers such as lazygit's "Not in a git repository" question.

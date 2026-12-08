@@ -634,11 +634,13 @@ A service is an action that keeps running, such as a dev server. Add
   in `~/.config/roost/config` and are editable in the **Settings** dialog
   (`Ctrl+,`).
 - **Wired actions** live in `actions.json` files; see [Wired actions](#wired-actions).
-- **Agents that survive a reload or crash** (a prototype, off by default):
+- **Panes that survive a reload or crash** (a prototype, off by default):
   add `session-server = true` to `~/.config/roost/config`, then open a new
-  window. Agent panes then keep running through `Ctrl+Shift+Q` and through a
-  crash, and the next window picks them up where they are. Quitting still
-  ends them. See [docs/session-server.md](docs/session-server.md).
+  window. Agent, Shell and Editor panes then keep running through
+  `Ctrl+Shift+Q` and through a crash, and the next window picks them up
+  where they are: a running build, Neovim with unsaved edits, an agent
+  mid-answer. Quitting still ends them. See
+  [docs/session-server.md](docs/session-server.md).
 - **Layouts & recents** live in `~/.config/roost/` (one layout file per project,
   keyed by path).
 - **App id** is `dev.scottzirkel.Roost` (set so Roost never collides with a real

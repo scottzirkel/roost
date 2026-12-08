@@ -1,9 +1,9 @@
 # Panes that outlive the window
 
-Status: the prototype is built, for Agent panes only, behind the
-`session-server` setting, which is off by default. It met every go/no-go
-measure (see [The prototype](#the-prototype)). The decision left is whether
-to go on to the next steps in the [Plan](#plan).
+Status: the prototype is built, for Agent, Shell and Editor panes, behind
+the `session-server` setting, which is off by default. It met every go/no-go
+measure (see [The prototype](#the-prototype)), and the go-ahead for the next
+steps came on 2026-12-07. What's left is in the [Plan](#plan).
 
 ## The problem
 
@@ -69,17 +69,25 @@ attach depends on the snapshot. It works with zero Ghostty edits.
 
 ### Starting a pane
 
-The window builds the pane with `roost attach <server> <session> --
-<command>`. The relay runs inside Ghostty, so it already has Ghostty's
-environment (`TERM`, `TERMINFO`, `ROOST_PANE` and so on). It sends the
-command, environment, folder and size to the server, which starts the
-command unless that session is already running.
+The window builds the pane with `roost attach <server> <session>
+[--env NAME=value]... -- <command>`. The relay runs inside Ghostty, so it
+already has Ghostty's environment (`TERM`, `TERMINFO`, `ROOST_PANE`,
+`GHOSTTY_SHELL_FEATURES` and so on). It sends the command, environment,
+folder and size to the server, which starts the command unless that session
+is already running.
 
-Shell panes will also need Ghostty's shell integration applied to the
-command (`shell_integration.setup` in Ghostty's termio, which Ghostty would
-have run had it started the shell itself). Agent panes don't: they run
-`/bin/sh -c <agent command>`, and Ghostty integrates only the shells it
-knows (bash, zsh, fish, elvish, nushell), never `sh`.
+A Shell pane's shell needs Ghostty's shell integration: the prompt marks
+(OSC 133) behind `roost shell` and the reload wait, the cursor shape, the
+title and more. Ghostty applies it only to a shell it starts itself, and the
+pane's command is now the relay, which it doesn't recognize. So the window
+applies it, with Ghostty's own `shell_integration.setup`, to the shell from
+Ghostty's config (`shellLaunch` in `terminal_pane.zig`). The result is the
+shell's command line plus the variables integration sets, such as zsh's
+`ZDOTDIR` or bash's `ENV`, which go to the relay as `--env`. The window does
+it, not the relay, because that code needs Ghostty's global state, which
+only the window sets up: setting it up loads shader and regex libraries and
+logs to stderr, which in the relay is the pane itself. Agent and Editor
+panes run `/bin/sh -c <command>`, which Ghostty never integrates.
 
 ### Attaching again
 
@@ -151,9 +159,10 @@ Never both, or the program reads two answers.
 
 ## The prototype
 
-Built 2026-12-07, for Agent panes, on Linux. Turn it on with
-`session-server = true` in `~/.config/roost/config`. A window reads it once at
-startup.
+Built 2026-12-07, for Agent, Shell and Editor panes, on Linux. Turn it on
+with `session-server = true` in `~/.config/roost/config`. A window reads it
+once at startup. Git and Files panes, and pop-ups of any role, run as
+before.
 
 ### The pieces as built
 
@@ -169,7 +178,11 @@ startup.
   relays don't both start one. When none can start, it runs the command
   itself, so the pane still works.
 - **`session_client.zig`:** the window's side. It picks the window's server,
-  builds the relay command, and ends sessions.
+  builds the relay command, ends sessions, and leaves Shell panes' history
+  for the server.
+- **`shellLaunch` in `terminal_pane.zig`:** the shell's command and
+  environment, with Ghostty's shell integration applied (see
+  [Starting a pane](#starting-a-pane)).
 
 ### The protocol
 
@@ -217,7 +230,34 @@ closing it ends nothing.
 - **The snapshot:** the formatter's output for the main screen and its
   scrollback, then the alternate screen when it's active. The cursor's
   shape and the title are added. When the size hasn't changed, the server
-  sends the program `SIGWINCH` itself, so a full-screen program redraws.
+  sends a full-screen program `SIGWINCH` itself, so it redraws.
+- **Prompt marks:** the formatter writes no OSC 133 marks, so after a
+  snapshot the window couldn't tell its shell sits at a prompt, and
+  `roost shell` would wait. A shell redraws its prompt, marks included, when
+  its size changes, but not on a bare `SIGWINCH` (zsh and bash both checked).
+  So when a new window attaches at the same size and the server's copy says
+  the shell is at a prompt, the server makes the pty one row shorter, and
+  gives the row back 150 ms later. The pause matters: two changes before the
+  shell looks read as none. Older prompts higher up keep no marks, which
+  only affects jumping between prompts there.
+- **Shell pane history:** a quit saves each Shell pane's text, as without the
+  server. When the project opens again, the window leaves a Shell pane's
+  text in `<server>-<pane>.history` next to the server's socket, instead of
+  writing it into the pane. If the server starts that session, it shows the
+  text above the shell's first prompt and keeps it in its copy of the
+  screen, so a later reload still shows it. If the session is already
+  running, as after a reload, the server deletes the file, since its own
+  copy has the text. Without this, a reload would show the history twice.
+- **Neovim's address:** an Editor pane's Neovim listens at
+  `<server>-<pane>.nvim` next to the server's socket, not at an address with
+  the window's pid in it, so `roost open` still reaches it from a window
+  started after a crash. Neovim takes over a stale socket file there by
+  itself.
+- **The reload wait:** a Shell pane in the server no longer holds a reload
+  up while a command runs, and neither does the Editor's unsaved work,
+  since both keep running.
+- **New panes:** adding or closing a pane in the server saves the layout
+  within 600 ms, so a window started after a crash knows its sessions.
 
 ### Results
 
@@ -246,19 +286,35 @@ closing it ends nothing.
   Shell pane. Quit ended Claude and the server. Two windows on one folder
   each got their own server, and each window's hooks reached only that
   window.
+- **Shell and Editor panes:** in the same kind of window, with zsh and
+  again with bash, the shell got Ghostty's integration
+  (`GHOSTTY_SHELL_FEATURES`, and `roost shell --wait` reported `false`'s
+  exit code). A loop running in the Shell pane went on through
+  `roost reload`, which no longer waited for it. The same shell and Neovim
+  processes ran through a reload and a `kill -9`, and right after each, at
+  an idle prompt, `roost shell --wait` ran at once, so the prompt marks came
+  back. `roost open` moved the surviving Neovim from the new window. After
+  a quit and reopen, the Shell pane showed its earlier text, once, and still
+  did after a reload.
 
 ### Known gaps
 
-- **Only Agent panes,** and not in a pop-up: a pop-up isn't saved with the
-  layout, so no later window would find its session.
+- **Not Git or Files panes,** nor pop-ups: a pop-up isn't saved with the
+  layout, so no later window would find its session. A pane floated out of
+  the layout into a pop-up stays in the server, so after a crash its
+  session waits there until the window quits.
 - **No Keep Running yet:** quitting always ends the window's sessions.
 - **`roost reload` still waits** for agents to be free, though they now
   survive it.
+- **A reload keeps the server's old code.** A reload re-execs only the
+  window; the server runs the build it started with until its last session
+  ends. So a change to the server takes effect after a quit, not a reload.
+  The new window talks to the old server fine while protocol 1 holds.
+- **Ghostty logs "shell could not be detected"** for each pane in the
+  server: it tries its shell integration on the relay. Harmless.
 - **Kitty graphics images** aren't in the snapshot.
 - **Ghostty's password lock icon goes dark** in these panes, because the
   window's pty belongs to the relay, which is always raw.
-- **No upgrade path:** a reload runs the new build's relay against the old
-  build's server, which is fine while protocol 1 holds.
 - **Two windows on one folder share one layout file,** as before, so a window
   started after a crash may get the other window's pane ids. Its sessions
   then wait in its server until it quits.
@@ -336,10 +392,12 @@ default. It's a go when all of these hold:
 
 **Then**, if it's a go:
 
-1. Shell and Editor panes, with Ghostty's shell integration; Keep Running
-   in the Quit dialog; pop-up panes.
-2. Program status and state from the mirror; drop most of the reload wait.
-3. Server upgrades by passing ptys over the socket. Then the Mac app, as a
+1. Shell and Editor panes, with Ghostty's shell integration (done
+   2026-12-07); Keep Running in the Quit dialog; pop-up panes.
+2. Program status and state from the mirror; drop the reload wait for
+   agents too.
+3. Server upgrades by passing ptys over the socket, so a reload also moves
+   the sessions onto the new build's server. Then the Mac app, as a
    client.
 
 ## Screen history after a restart

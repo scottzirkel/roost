@@ -1201,7 +1201,7 @@ fn controlReload(a: *AppContext, r: control.Request.Reload, reply: *ipc.Server.P
     var buf: [512]u8 = undefined;
     const text: []const u8 = if (!busy.idle())
         busy.describe(&buf)
-    else if (a.workspace.editorLink() == .addr)
+    else if (a.workspace.editorLink() == .addr and !a.workspace.editorInServer())
         "Reloading now, unless the Editor has unsaved changes."
     else
         "Reloading now.";
@@ -1264,6 +1264,8 @@ fn tickPendingReload(a: *AppContext) void {
     refreshReloadButton(a, busy);
     busy.editor = false;
     if (!busy.idle()) return;
+    // Neovim in the session server keeps running, unsaved changes and all.
+    if (a.workspace.editorInServer()) return reloadWhenFree(a);
     switch (a.workspace.editorLink()) {
         .addr => |addr| {
             if (a.editor_check_out or sys.milliTimestamp() < a.editor_check_due) return;
