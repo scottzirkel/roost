@@ -5,7 +5,8 @@ the `session-server` setting, which is off by default. It met every go/no-go
 measure (see [The prototype](#the-prototype)), and the go-ahead for the next
 steps came on 2026-12-07. Since 2026-12-08 a reload also moves the server
 onto the new build (see [Moving to a new build](#moving-to-a-new-build)),
-and the Quit dialog offers Keep Running (see [Keep Running](#keep-running)).
+the Quit dialog offers Keep Running (see [Keep Running](#keep-running)), and
+Shell and Editor pop-ups run in the server too (see [Pop-ups](#pop-ups)).
 What's left is in the [Plan](#plan).
 
 ## The problem
@@ -164,8 +165,7 @@ Never both, or the program reads two answers.
 
 Built 2026-12-07, for Agent, Shell and Editor panes, on Linux. Turn it on
 with `session-server = true` in `~/.config/roost/config`. A window reads it
-once at startup. Git and Files panes, and pop-ups of any role, run as
-before.
+once at startup. Git and Files panes run as before, popped up or not.
 
 ### The pieces as built
 
@@ -187,8 +187,8 @@ before.
   relays don't both start one. When none can start, it runs the command
   itself, so the pane still works.
 - **`session_client.zig`:** the window's side. It picks the window's server,
-  builds the relay command, ends sessions, and leaves Shell panes' history
-  for the server.
+  builds the relay command, asks which sessions run, ends sessions, and
+  leaves Shell panes' history for the server.
 - **`shellLaunch` in `terminal_pane.zig`:** the shell's command and
   environment, with Ghostty's shell integration applied (see
   [Starting a pane](#starting-a-pane)).
@@ -203,7 +203,10 @@ keystrokes go as raw bytes. Sizes are 8 bytes: columns, rows, and the
 pixel width and height. `exit` carries the program's exit code, or 128 plus
 the signal that ended it, as shells report it. `upgrade`, from the window,
 carries the path of the build it runs (see
-[Moving to a new build](#moving-to-a-new-build)).
+[Moving to a new build](#moving-to-a-new-build)). `list`, from the window,
+asks which sessions run, and the server answers `sessions`: each name on a
+line of its own, leaving out sessions that are ending (see
+[Pop-ups](#pop-ups)).
 
 ### Which server is a window's
 
@@ -288,8 +291,8 @@ Keep Running quits the way a crash does, on purpose: the window saves its
 layout and Shell text, stops its actions and services as on any quit, and
 exits without sending `end_all`. Its `.window` link stays, pointing at a
 window that's gone, which is how its sessions are found. Pop-ups in the
-server are ended first, since the layout doesn't keep them and no window
-would show them again.
+server stay too, and the next window brings them back (see
+[Pop-ups](#pop-ups)). The dialog counts them with the layout's panes.
 
 The sessions are then listed until a window picks them up:
 
@@ -309,6 +312,29 @@ The sessions are then listed until a window picks them up:
 
 Opening the project any other way, such as `cd && roost`, picks them up as
 well.
+
+### Pop-ups
+
+Shell and Editor pop-ups run in the server, like the layout's panes, since
+2026-12-08. A pane floated out of the layout keeps its session, and a
+pop-up docked into it keeps its own.
+
+- **Saved apart from the tree.** The layout file gains `"popups"` on its
+  root object: each pop-up in the server, with its role, folder and pane
+  id (`writeJson` in `core/pane_tree.zig`). An older build ignores the
+  field. The user's default layout drops them, as it drops sessions.
+- **Brought back only while they run.** A quit ends a pop-up's program but
+  leaves it in the saved layout, so the file alone can't say whether one
+  still runs. As it opens, the window sends its server `list`, and builds
+  only the saved pop-ups whose sessions are named in the answer
+  (`restorePopups` in `tree.zig`). So a pop-up comes back after a reload, a
+  crash or Keep Running, and stays gone after a quit, after its program
+  exits, or after a restart. With no answer within a second, none comes
+  back, and their sessions wait in the server until the window quits.
+- **Hidden.** A pop-up comes back behind its key, not showing. Ghostty
+  creates a pane's terminal on its first resize, so a hidden pop-up's
+  relay starts, and attaches, when it first shows. Until then its program
+  runs on in the server, detached, as after a crash.
 
 ### Moving to a new build
 
@@ -409,6 +435,17 @@ run. Re-exec in place has neither problem.
   Shell pane, an upgrade took 180 ms, including the check of the new build.
   An upgrade to `/bin/false` was refused and the server kept running, and a
   missing path was ignored. Quit still ended every program and the server.
+- **Pop-ups:** in a window on Xvfb (2026-12-08, debug build). A Shell
+  pop-up running a counting loop, and an Editor pop-up with unsaved text,
+  came back hidden through `roost reload --now`, through `kill -9` of the
+  window and a new one opening, and through Keep Running and reopening.
+  Each time the same shell and Neovim processes ran on, the loop kept
+  counting, and showing a pop-up showed its screen from before.
+  `roost open` reached the Editor pop-up's Neovim after the crash. The
+  Quit dialog named the editor when it was only a hidden pop-up. After a
+  plain Quit and reopening, neither came back, and the saved layout dropped
+  them. A Shell pane floated into a pop-up came back as a pop-up after a
+  reload, with the same shell, and docked back into the layout.
 - **Keep Running:** in a window on Xvfb (2026-12-08, debug build), with a
   stand-in agent counting in the Agent pane and `sleep 300` in the Shell
   pane. Ctrl+Q showed Keep Running, said a command was running and named
@@ -424,10 +461,9 @@ run. Re-exec in place has neither problem.
 
 ### Known gaps
 
-- **Not Git or Files panes,** nor pop-ups: a pop-up isn't saved with the
-  layout, so no later window would find its session. A pane floated out of
-  the layout into a pop-up stays in the server, so after a crash its
-  session waits there until the window quits.
+- **Not Git or Files panes,** popped up or not.
+- **A hidden pop-up brought back isn't attached** until it first shows, so
+  until then the Quit dialog can't say whether it's running a command.
 - **Keep Running keeps only the server's panes.** Actions and services stop
   as on any quit, since they're the window's own children. Git and Files
   panes end too.
@@ -527,7 +563,7 @@ default. It's a go when all of these hold:
 
 1. Shell and Editor panes, with Ghostty's shell integration (done
    2026-12-07); Keep Running in the Quit dialog (done 2026-12-08); pop-up
-   panes.
+   panes (done 2026-12-08).
 2. Program status and state from the mirror; drop the reload wait for
    agents too.
 3. Server upgrades, so a reload also moves the sessions onto the new

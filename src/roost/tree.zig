@@ -44,6 +44,7 @@ const screen_history = @import("core/screen_history.zig");
 const files_pane = @import("core/files_pane.zig");
 const handoff = @import("core/handoff.zig");
 const session_client = @import("session_client.zig");
+const session_proto = @import("core/session_proto.zig");
 
 const log = std.log.scoped(.roost_tree);
 
@@ -51,7 +52,7 @@ pub const Role = pane_tree.Role;
 pub const AgentStatus = pane_tree.AgentStatus;
 pub const Direction = pane_tree.Direction;
 pub const Orientation = pane_tree.Orientation;
-pub const SerNode = pane_tree.SerNode;
+pub const SerLayout = pane_tree.SerLayout;
 pub const dropSessions = pane_tree.dropSessions;
 pub const savedSessions = pane_tree.savedSessions;
 const NvimAddr = pane_tree.NvimAddr;
@@ -254,7 +255,7 @@ pub fn editorCommand() []const u8 {
 
 /// Parse a saved layout, or null when it's unreadable (the caller falls back
 /// to the default layout).
-pub fn parseSer(arena: Allocator, bytes: []const u8) ?*SerNode {
+pub fn parseSer(arena: Allocator, bytes: []const u8) ?*SerLayout {
     return pane_tree.parse(arena, bytes) catch |err| {
         log.warn("layout unreadable err={}", .{err});
         return null;
@@ -332,10 +333,6 @@ pub const Tree = struct {
     /// How many leaves were built so far while `building`: the next one's
     /// place in tree order, which names its screen history file.
     built: usize = 0,
-    /// True while a pop-up's pane is made. A pop-up isn't saved with the
-    /// layout, so its Agent never runs in the session server: no later
-    /// window would find it.
-    making_popup: bool = false,
     /// The session server this tree's Agent panes run in, taken from the
     /// window's when the first Agent pane is made. Kept here because a
     /// project switch claims the new project's server while the old tree
@@ -356,12 +353,13 @@ pub const Tree = struct {
         return self;
     }
 
-    /// Build a tree from a parsed `SerNode`. Spawns each leaf's role in `cwd`.
-    /// Returns error.Invalid for a structurally broken description (the caller
-    /// falls back to the default).
+    /// Build a tree from a parsed layout. Spawns each leaf's role in `cwd`,
+    /// and brings back the pop-ups whose programs still run in the session
+    /// server. Returns error.Invalid for a structurally broken description
+    /// (the caller falls back to the default).
     pub fn initFromSer(
         alloc: Allocator,
-        ser: *const SerNode,
+        ser: *const SerLayout,
         git_cmd: ?[:0]const u8,
         agent_cmd: ?[:0]const u8,
         cwd: ?[:0]const u8,
@@ -372,8 +370,9 @@ pub const Tree = struct {
         // Panes that keep their ids (session server) take them back; new
         // ones are numbered past them.
         next_pane_id = @max(next_pane_id, pane_tree.maxSavedPane(ser) +| 1);
-        const root = try Panes.build(ser, Factory{ .t = &self });
+        const root = try Panes.build(ser.root, Factory{ .t = &self });
         self.show(root);
+        self.restorePopups(ser.popups);
         return self;
     }
 
@@ -476,7 +475,7 @@ pub const Tree = struct {
             .git, .files, .scratchpad => false,
         };
         if (in_server and self.server == null) self.server = session_client.current();
-        var live = in_server and self.server != null and self.cwd != null and !self.making_popup;
+        var live = in_server and self.server != null and self.cwd != null;
         const id = if (live and saved.pane != null) saved.pane.? else id: {
             defer next_pane_id +%= 1;
             break :id next_pane_id;
@@ -1172,10 +1171,11 @@ pub const Tree = struct {
     /// Editor.
     pub fn reloadBusy(self: *Tree) reload_wait.Busy {
         var busy: reload_wait.Busy = .{};
-        // A Shell pop-up counts too, hidden or not: a reload ends it.
+        // A Shell pop-up counts too, hidden or not, unless it's in the
+        // session server: a reload ends it.
         for (self.panes.popups.values) |p| {
             const n = p orelse continue;
-            if (n.leaf.role == .shell and !n.leaf.view.pane.terminal.atPrompt()) busy.shell = true;
+            if (n.leaf.role == .shell and !n.leaf.live and !n.leaf.view.pane.terminal.atPrompt()) busy.shell = true;
         }
         var it = self.panes.leaves();
         while (it.next()) |n| {
@@ -1207,8 +1207,8 @@ pub const Tree = struct {
     }
 
     /// What Keep Running in the Quit dialog would leave running: how many
-    /// of the layout's panes run in the session server, and what in them is
-    /// busy.
+    /// panes run in the session server, pop-ups included, and what in them
+    /// is busy.
     pub const Keepable = struct {
         panes: usize = 0,
         /// Which roles those panes have.
@@ -1224,39 +1224,33 @@ pub const Tree = struct {
     pub fn keepable(self: *Tree) Keepable {
         var k: Keepable = .{};
         var it = self.panes.leaves();
-        while (it.next()) |n| {
-            const leaf = &n.leaf;
-            if (!leaf.live) continue;
-            const term = switch (leaf.view.pane) {
-                .terminal => |*t| t,
-                .scratchpad => continue,
-            };
-            if (!term.hasLiveProcess()) continue;
-            k.panes += 1;
-            switch (leaf.role) {
-                .agent => {
-                    k.agent = true;
-                    if (leaf.agent.state == .working or leaf.agent.state == .blocked) k.agent_working = true;
-                },
-                .shell => {
-                    k.shell = true;
-                    if (!term.atPrompt()) k.command = true;
-                },
-                .editor => k.editor = true,
-                else => {},
-            }
-        }
+        while (it.next()) |n| countKeepable(&k, &n.leaf);
+        for (self.panes.popups.values) |p| if (p) |n| countKeepable(&k, &n.leaf);
         return k;
     }
 
-    /// End the sessions of pop-ups in the session server, as the window
-    /// quits with Keep Running: the layout doesn't keep pop-ups, so no later
-    /// window would show them.
-    pub fn endPopupSessions(self: *Tree) void {
-        const server = &(self.server orelse return);
-        for (self.panes.popups.values) |p| {
-            const n = p orelse continue;
-            if (n.leaf.live) session_client.end(server, n.leaf.id);
+    fn countKeepable(k: *Keepable, leaf: *Leaf) void {
+        if (!leaf.live) return;
+        const term = switch (leaf.view.pane) {
+            .terminal => |*t| t,
+            .scratchpad => return,
+        };
+        // A pop-up brought back hidden starts its terminal when it first
+        // shows, but its program runs in the server all the same. What it's
+        // doing is unknown until then.
+        if (!term.hasLiveProcess() and term.promptState() != .starting) return;
+        k.panes += 1;
+        switch (leaf.role) {
+            .agent => {
+                k.agent = true;
+                if (leaf.agent.state == .working or leaf.agent.state == .blocked) k.agent_working = true;
+            },
+            .shell => {
+                k.shell = true;
+                if (!term.atPrompt()) k.command = true;
+            },
+            .editor => k.editor = true,
+            else => {},
         }
     }
 
@@ -2043,19 +2037,53 @@ pub const Tree = struct {
             .hide => self.focusNode(self.panes.focused),
             .show => self.showPopupView(role),
             .open => {
-                self.making_popup = true;
-                const made = self.makeLeafWith(role, .{ .dir = self.focusedDir() });
-                self.making_popup = false;
-                const node = try made;
-                const box = node.leaf.view.box.as(gtk.Widget);
-                box.addCssClass(popup_css_class);
-                box.setVisible(0);
-                self.overlay.addOverlay(box);
+                const node = try self.makeLeafWith(role, .{ .dir = self.focusedDir() });
+                self.mountPopup(node);
                 self.hidePopupView();
                 self.panes.addPopup(node);
                 self.showPopupView(role);
                 log.info("{s} pop-up {d} opened", .{ role.key(), node.leaf.id });
             },
+        }
+    }
+
+    /// Put `node`'s box over the layout, hidden, as a pop-up's.
+    fn mountPopup(self: *Tree, node: *Node) void {
+        const box = node.leaf.view.box.as(gtk.Widget);
+        box.addCssClass(popup_css_class);
+        box.setVisible(0);
+        self.overlay.addOverlay(box);
+    }
+
+    /// Bring back a saved layout's pop-ups (`SerLayout.popups`) whose
+    /// programs still run in the session server: after a reload, a crash
+    /// or Keep Running. They come back hidden. One whose program ended, or
+    /// that a quit ended, stays gone, as does every one when the server
+    /// doesn't answer.
+    fn restorePopups(self: *Tree, saved: []const pane_tree.SerLeaf) void {
+        if (saved.len == 0) return;
+        const server = session_client.current() orelse return;
+        var buf: [4096]u8 = undefined;
+        const running = session_client.running(&server, &buf) orelse {
+            log.info("no session server answered; saved pop-ups stay closed", .{});
+            return;
+        };
+        for (saved) |p| {
+            const role = Role.fromKey(p.role) orelse continue;
+            const id = p.pane orelse continue;
+            var name_buf: [16]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buf, "{d}", .{id}) catch continue;
+            if (!session_proto.listed(running, name) or self.panes.popups.get(role) != null) continue;
+            const node = self.makeLeafWith(role, p.saved()) catch continue;
+            if (!node.leaf.live) {
+                // It started fresh outside the server instead: not the one
+                // that was running.
+                self.destroyFloating(node);
+                continue;
+            }
+            self.mountPopup(node);
+            self.panes.keepPopup(node);
+            log.info("{s} pop-up {d} back, hidden", .{ role.key(), id });
         }
     }
 
@@ -2152,9 +2180,7 @@ pub const Tree = struct {
             box.removeCssClass(active_css_class);
             self.highlighted = null;
         }
-        box.addCssClass(popup_css_class);
-        box.setVisible(0);
-        self.overlay.addOverlay(box);
+        self.mountPopup(leaf);
         self.showPopupView(leaf.leaf.role);
         log.info("{s} pane {d} floated", .{ leaf.leaf.role.key(), leaf.leaf.id });
     }

@@ -167,6 +167,45 @@ pub fn endAll() void {
     if (current()) |*k| request(k, .end_all, "");
 }
 
+/// The sessions running in `server`, one name per line
+/// (`session_proto.listed`), read into `buf`. Null when no server runs, or
+/// when it doesn't answer within a second: a server from before `list`
+/// never does.
+pub fn running(server: *const [16]u8, buf: []u8) ?[]const u8 {
+    const fd = connect(server) orelse return null;
+    defer _ = c.close(fd);
+    var h: [proto.header_len]u8 = undefined;
+    proto.writeHeader(&h, .list, 0);
+    if (c.send(fd, &h, h.len, c.MSG.NOSIGNAL) != h.len) return null;
+    const deadline = sys.milliTimestamp() + 1000;
+    if (!readFull(fd, &h, deadline)) return null;
+    if (h[0] != @intFromEnum(proto.Kind.sessions)) return null;
+    const len = std.mem.readInt(u32, h[1..5], .little);
+    if (len > buf.len) return null;
+    if (!readFull(fd, buf[0..len], deadline)) return null;
+    return buf[0..len];
+}
+
+/// Fill `out` from `fd` by `deadline` (`sys.milliTimestamp`), or false.
+fn readFull(fd: posix.fd_t, out: []u8, deadline: i64) bool {
+    var got: usize = 0;
+    while (got < out.len) {
+        const left = deadline - sys.milliTimestamp();
+        if (left <= 0) return false;
+        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        const ready = posix.poll(&fds, @intCast(left)) catch return false;
+        if (ready == 0) return false;
+        const n = c.recv(fd, out[got..].ptr, out.len - got, 0);
+        if (n == 0) return false;
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            return false;
+        }
+        got += @intCast(n);
+    }
+    return true;
+}
+
 /// The server's pid, from the socket, or null when none runs. The window
 /// takes `roost shell` and `roost run` from the processes below it too,
 /// since they are this window's panes (`core/caller.zig`).

@@ -57,7 +57,7 @@ pub const Workspace = struct {
         git_cmd: ?[:0]const u8,
         agent_cmd: ?[:0]const u8,
         cwd: ?[:0]const u8,
-        saved: ?*const tree.SerNode,
+        saved: ?*const tree.SerLayout,
         scratch: tree.ScratchCfg,
     ) Workspace {
         const t: Tree = buildTree(alloc, git_cmd, agent_cmd, cwd, saved, scratch);
@@ -69,7 +69,7 @@ pub const Workspace = struct {
         git_cmd: ?[:0]const u8,
         agent_cmd: ?[:0]const u8,
         cwd: ?[:0]const u8,
-        saved: ?*const tree.SerNode,
+        saved: ?*const tree.SerLayout,
         scratch: tree.ScratchCfg,
     ) Tree {
         if (saved) |ser| {
@@ -458,11 +458,6 @@ pub const Workspace = struct {
     /// See `Tree.keepable`.
     pub fn keepable(self: *Workspace) tree.Tree.Keepable {
         return self.t.keepable();
-    }
-
-    /// See `Tree.endPopupSessions`.
-    pub fn endPopupSessions(self: *Workspace) void {
-        self.t.endPopupSessions();
     }
 
     /// Snapshot the Agent pane's terminal text into the scratchpad. Returns a

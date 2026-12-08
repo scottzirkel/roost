@@ -485,6 +485,18 @@ fn handle(srv: *Server, cl: *Client, f: proto.Frame) void {
             if (!others) srv.quitting = true;
         },
         .upgrade => requestUpgrade(srv, f.payload),
+        .list => {
+            // Not the ones ending: a window must not show a pane for them.
+            var names: std.ArrayListUnmanaged(u8) = .empty;
+            defer names.deinit(alloc);
+            for (srv.sessions.items) |s| {
+                if (s.done or s.kill_at != null) continue;
+                names.appendSlice(alloc, s.name) catch return cl.kill();
+                names.append(alloc, '\n') catch return cl.kill();
+            }
+            cl.send(.sessions, names.items);
+            cl.closing = true;
+        },
         else => {},
     }
 }

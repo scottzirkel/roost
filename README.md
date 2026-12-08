@@ -48,7 +48,8 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   moment, and the same key puts it away, still running, just as you left it.
   Shell, Editor and Files pop up the same way. The layout underneath doesn't
   change; `Ctrl+Shift+Alt+F` docks a pop-up into it, or floats a pane out.
-  Pop-ups aren't saved with the layout, so a reload or a quit ends them.
+  A reload or a quit ends a pop-up, except a Shell or Editor pop-up with the
+  session server on (below): that one keeps running and comes back, hidden.
 - **Per-project layouts** — your arrangement (including split sizes) is saved and
   restored *per project directory*. Switch projects and the workspace reshapes to
   that project's own layout.
@@ -658,10 +659,10 @@ A service is an action that keeps running, such as a dev server. Add
 - **Wired actions** live in `actions.json` files; see [Wired actions](#wired-actions).
 - **Panes that survive a reload or crash** (a prototype, off by default):
   add `session-server = true` to `~/.config/roost/config`, then open a new
-  window. Agent, Shell and Editor panes then keep running through
-  `Ctrl+Shift+Q` and through a crash, and the next window picks them up
-  where they are: a running build, Neovim with unsaved edits, an agent
-  mid-answer. Quit still ends them, but the Quit dialog (`Ctrl+Q`) then
+  window. Agent, Shell and Editor panes, and Shell and Editor pop-ups, then
+  keep running through `Ctrl+Shift+Q` and through a crash, and the next
+  window picks them up where they are: a running build, Neovim with unsaved
+  edits, an agent mid-answer. Pop-ups come back hidden, behind their key. Quit still ends them, but the Quit dialog (`Ctrl+Q`) then
   also offers **Keep Running** (`Alt+K`): the window closes, and its agent,
   shell and editor keep running until you open the project again, which
   picks them up. Until then, `roost status --all` and the bar list the

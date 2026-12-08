@@ -90,7 +90,7 @@ touching layout or app code.
 | `src/main_roost.zig` | Entry point: runs a `roost` command, the session server or its relay, or starts the window. |
 | `src/roost/session_server.zig` | `roost server`: owns Agent, Shell and Editor panes' programs when the session server is on, keeps a libghostty-vt copy of each screen, replays it to a new window, and upgrades itself in place to its window's build. Also `roost session-check`, the snapshot round-trip test. |
 | `src/roost/session_attach.zig` | `roost attach`: the relay a pane runs instead of its program when the session server is on. |
-| `src/roost/session_client.zig` | The window's side of the session server: which server is the window's, the relay command, asking the server to upgrade, and ending sessions. |
+| `src/roost/session_client.zig` | The window's side of the session server: which server is the window's, the relay command, asking the server to upgrade or which sessions run, and ending sessions. |
 | `src/roost/cli.zig` | The `roost` commands (`status`, `scratch`, `handoff`, `pr`, `output`, `run`, `open`, `shell`, `send`, `close`, `reopen`, `reload`): find the window's socket, ask, and print. |
 | `src/roost/app.zig` | Startup, the window, the main loop, actions, dialogs, settings, and the wired-actions runner. |
 | `src/roost/tree.zig` | The GTK side of the pane tree: a paned per split, a header box per pane, the widget moves for split, close and swap, and agent polling. |
@@ -223,8 +223,9 @@ What each pane runs is plain data too: the Agent pane's resume command
   the layout, at most one per role (`Role.popsUp`). Agent panes stay in the
   layout, where their badges, hooks and saved sessions are, and the
   Scratchpad is one file. Walking the leaves skips pop-ups, so pane numbers,
-  `roost output`, `roost shell` and the saved layout never see one; `byId`
-  finds them, so a hook or `roost run` from one still works. `focused`
+  `roost output` and `roost shell` never see one; `byId` finds them, so a
+  hook or `roost run` from one still works. The saved layout keeps only the
+  pop-ups in the session server, apart from the tree (see below). `focused`
   stays a pane in the layout: while a pop-up shows it has the keyboard
   (`active`), and `focused` is the pane that gets it back.
 - **A hidden pop-up keeps running.** Its key toggles it (`planPopup`): hide
@@ -369,7 +370,10 @@ What each pane runs is plain data too: the Agent pane's resume command
   `session-server = true`, a prototype that is off by default. The pane runs
   `roost attach`, a relay, and its program runs in a small server per
   window, so a reload or a crash only detaches it, and the next window
-  attaches again and gets its screen back. The window applies Ghostty's
+  attaches again and gets its screen back. Shell and Editor pop-ups run
+  there too: the layout saves them as `"popups"` on its root object, and the
+  next window asks the server which sessions still run (`list`) and brings
+  back those pop-ups, hidden. The window applies Ghostty's
   shell integration to a Shell pane's shell itself, since Ghostty sees only
   the relay. A reload moves the server onto the new build as well: the
   window asks it to, and it re-execs in place, keeping its programs, ptys

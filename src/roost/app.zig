@@ -445,7 +445,7 @@ pub fn run(environ: std.process.Environ) !void {
     setWindowTitle(alloc, window, project_dir);
 
     // Load any saved layout. Parsed into an arena that must outlive
-    // Workspace.init (which reads the SerNode tree); we free it right after.
+    // Workspace.init (which reads the parsed layout); we free it right after.
     // Order: this project's own saved layout → the user's default layout (if any)
     // → null (the built-in 2x2). A missing/malformed file falls through.
     var layout_arena = std.heap.ArenaAllocator.init(alloc);
@@ -528,7 +528,7 @@ pub fn run(environ: std.process.Environ) !void {
     // Shown once: the panes hold their copies now.
     tree.clearHistory();
     if (history_dir) |d| screen_history.clear(d);
-    layout_arena.deinit(); // SerNode no longer needed once the tree is built
+    layout_arena.deinit(); // the parsed layout is no longer needed once the tree is built
     // A window started after a crash finds each Agent's session by the pane
     // id saved here, so save the ids now, not at the first change.
     if (session_client.current() != null) if (pane_cwd) |p| {
@@ -989,11 +989,9 @@ fn onWindowCloseRequest(_: *gtk.Window, app_ctx: *AppContext) callconv(.c) c_int
     saveLayout(app_ctx);
     saveHistory(app_ctx);
     if (app_ctx.keep_sessions) {
-        // Keep Running: the server keeps the layout's panes for the next
-        // window on this project, as after a crash. Pop-ups go, since no
-        // window would show them again.
+        // Keep Running: the server keeps the panes for the next window on
+        // this project, pop-ups included, as after a crash.
         log.info("quitting with Keep Running: the panes in the session server keep running", .{});
-        app_ctx.workspace.endPopupSessions();
     } else {
         // Quitting ends what runs in the window, as it would without the
         // session server, and frees its slot.
@@ -1527,7 +1525,7 @@ fn reExecSelf(a: *AppContext) !void {
 /// Agent panes' sessions, else the user's default layout without any, else
 /// null (the built-in 2x2). A missing or malformed file falls through. The
 /// result lives in `arena`.
-fn loadLayout(alloc: std.mem.Allocator, arena: std.mem.Allocator, path: []const u8) ?*tree.SerNode {
+fn loadLayout(alloc: std.mem.Allocator, arena: std.mem.Allocator, path: []const u8) ?*tree.SerLayout {
     if (project.readLayout(alloc, path)) |bytes| {
         defer alloc.free(bytes);
         if (tree.parseSer(arena, bytes)) |ser| return ser;
@@ -2089,7 +2087,7 @@ fn doResetLayout(a: *AppContext) void {
     // Use the user's saved default layout if set; else null → built-in 2x2.
     var arena = std.heap.ArenaAllocator.init(a.alloc);
     defer arena.deinit();
-    const saved: ?*const tree.SerNode = blk: {
+    const saved: ?*const tree.SerLayout = blk: {
         const bytes = project.readDefaultLayout(a.alloc) orelse break :blk null;
         defer a.alloc.free(bytes);
         const ser = tree.parseSer(arena.allocator(), bytes) orelse break :blk null;

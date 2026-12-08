@@ -53,6 +53,10 @@ pub const Kind = enum(u8) {
     /// A server from before this message ignores it, as it does any kind it
     /// doesn't know, and keeps its build until its sessions end.
     upgrade = 6,
+    /// Which sessions run: the server answers `sessions`. A window asks as
+    /// it opens, to bring back the pop-ups whose programs still run. A
+    /// server from before this message doesn't answer.
+    list = 7,
 
     // Server to relay.
     /// JSON `Welcome`: attached. Output follows.
@@ -63,6 +67,8 @@ pub const Kind = enum(u8) {
     exit = 18,
     /// Text: why the server won't attach, or why it let go.
     refused = 19,
+    /// The answer to `list`: each running session's name, one per line.
+    sessions = 20,
     _,
 };
 
@@ -203,6 +209,13 @@ pub const Decoder = struct {
         return .{ .kind = @enumFromInt(rest[0]), .payload = rest[header_len..][0..len] };
     }
 };
+
+/// Whether `list`, a `sessions` answer, names session `name`.
+pub fn listed(list: []const u8, name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, list, '\n');
+    while (it.next()) |line| if (line.len > 0 and std.mem.eql(u8, line, name)) return true;
+    return false;
+}
 
 /// A session name: a pane id, or another short word. Names go into file
 /// paths and logs, so only letters, digits, `-` and `_`.
@@ -479,6 +492,15 @@ test "session names and server keys" {
     try testing.expect(!std.mem.eql(u8, &k, &serverKey("/home/me/other", 0)));
     try testing.expect(!std.mem.eql(u8, &k, &serverKey("/home/me/project", 1)));
     try testing.expect(!validKey("../../etc/passwd"));
+}
+
+test "a sessions answer names whole sessions" {
+    try testing.expect(listed("3\n12\n", "12"));
+    try testing.expect(listed("3\n12", "3"));
+    try testing.expect(!listed("3\n12\n", "1"));
+    try testing.expect(!listed("3\n123\n", "12"));
+    try testing.expect(!listed("", "3"));
+    try testing.expect(!listed("\n\n", ""));
 }
 
 fn testAlive(pid: i32) bool {

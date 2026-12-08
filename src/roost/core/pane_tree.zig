@@ -235,19 +235,38 @@ pub const Saved = struct {
     pane: ?u32 = null,
 };
 
-/// A saved layout as read from JSON. Recursive via heap pointers. Strings are
-/// kept as read; `PaneTree.build` checks the role and orientation names.
+/// A saved layout as read from JSON: the tree, and the pop-ups whose
+/// programs run in the session server.
+pub const SerLayout = struct {
+    root: *SerNode,
+    /// Pop-ups in the session server, each with its `pane`, at most one per
+    /// role, each a role that pops up. A window brings back the ones whose
+    /// programs still run. Saved as `"popups"` on the root object, which an
+    /// older build ignores.
+    popups: []const SerLeaf = &.{},
+};
+
+/// A saved pane: a leaf of the layout, or a pop-up.
+pub const SerLeaf = struct {
+    role: []const u8,
+    /// An Agent pane's last session (see `Session`), or "". Offered for
+    /// resuming when the project opens (see `core/resume.zig`).
+    session: []const u8 = "",
+    /// A pane's own folder (see `PaneDir`), or "".
+    dir: []const u8 = "",
+    /// See `Saved.pane`.
+    pane: ?u32 = null,
+
+    pub fn saved(self: SerLeaf) Saved {
+        return .{ .session = self.session, .dir = self.dir, .pane = self.pane };
+    }
+};
+
+/// A saved layout's tree as read from JSON. Recursive via heap pointers.
+/// Strings are kept as read; `PaneTree.build` checks the role and
+/// orientation names.
 pub const SerNode = union(enum) {
-    leaf: struct {
-        role: []const u8,
-        /// An Agent pane's last session (see `Session`), or "". Offered for
-        /// resuming when the project opens (see `core/resume.zig`).
-        session: []const u8 = "",
-        /// A pane's own folder (see `PaneDir`), or "".
-        dir: []const u8 = "",
-        /// See `Saved.pane`.
-        pane: ?u32 = null,
-    },
+    leaf: SerLeaf,
     split: struct {
         orientation: []const u8, // "horizontal" | "vertical"
         ratio: f64, // start child's share, 0..1
@@ -258,10 +277,10 @@ pub const SerNode = union(enum) {
 
 pub const ParseError = error{Invalid} || Allocator.Error;
 
-/// Parse layout JSON into a `SerNode` allocated in `arena`, which the caller
-/// owns. Walks a generic JSON value, so a malformed file is only an error,
-/// never a crash, and the caller falls back to the default layout.
-pub fn parse(arena: Allocator, bytes: []const u8) ParseError!*SerNode {
+/// Parse layout JSON into a `SerLayout` allocated in `arena`, which the
+/// caller owns. Walks a generic JSON value, so a malformed file is only an
+/// error, never a crash, and the caller falls back to the default layout.
+pub fn parse(arena: Allocator, bytes: []const u8) ParseError!*SerLayout {
     const value = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -271,7 +290,38 @@ pub fn parse(arena: Allocator, bytes: []const u8) ParseError!*SerNode {
         error.OutOfMemory => error.OutOfMemory,
         else => error.Invalid,
     };
-    return serFromValue(arena, value);
+    const root = try serFromValue(arena, value);
+    const layout = try arena.create(SerLayout);
+    layout.* = .{ .root = root, .popups = try popupsFromValue(arena, value.object.get("popups")) };
+    return layout;
+}
+
+/// The saved pop-ups worth bringing back. One that's broken, isn't in the
+/// session server, or repeats a role is dropped: the layout is still good.
+fn popupsFromValue(arena: Allocator, value: ?std.json.Value) Allocator.Error![]const SerLeaf {
+    const items = switch (value orelse return &.{}) {
+        .array => |a| a.items,
+        else => return &.{},
+    };
+    var out: std.ArrayListUnmanaged(SerLeaf) = .empty;
+    var seen: std.EnumSet(Role) = .empty;
+    for (items) |item| {
+        const obj = switch (item) {
+            .object => |o| o,
+            else => continue,
+        };
+        const type_str = stringField(obj, "type") orelse continue;
+        if (!std.mem.eql(u8, type_str, "leaf")) continue;
+        const leaf = leafFromObject(arena, obj) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Invalid => continue,
+        };
+        const role = Role.fromKey(leaf.role).?;
+        if (!role.popsUp() or leaf.pane == null or seen.contains(role)) continue;
+        seen.insert(role);
+        try out.append(arena, leaf);
+    }
+    return out.items;
 }
 
 fn serFromValue(arena: Allocator, value: std.json.Value) ParseError!*SerNode {
@@ -283,26 +333,7 @@ fn serFromValue(arena: Allocator, value: std.json.Value) ParseError!*SerNode {
 
     const node = try arena.create(SerNode);
     if (std.mem.eql(u8, type_str, "leaf")) {
-        const role_str = stringField(obj, "role") orelse return error.Invalid;
-        // Check the role now so a bad one fails the parse (-> default).
-        _ = Role.fromKey(role_str) orelse return error.Invalid;
-        // A session that isn't one is dropped, not an error: the layout is
-        // still good.
-        const session: []const u8 = if (stringField(obj, "session")) |s|
-            (if (hook_msg.validSession(s)) try arena.dupe(u8, s) else "")
-        else
-            "";
-        // So is a folder that can't be one: the pane runs in the project's.
-        const dir: []const u8 = if (stringField(obj, "dir")) |d|
-            (if (PaneDir.valid(d)) try arena.dupe(u8, d) else "")
-        else
-            "";
-        // A pane id that isn't one is dropped too: the pane gets a new id.
-        const pane: ?u32 = if (obj.get("pane")) |v| switch (v) {
-            .integer => |n| if (n > 0 and n <= std.math.maxInt(u32)) @intCast(n) else null,
-            else => null,
-        } else null;
-        node.* = .{ .leaf = .{ .role = try arena.dupe(u8, role_str), .session = session, .dir = dir, .pane = pane } };
+        node.* = .{ .leaf = try leafFromObject(arena, obj) };
         return node;
     }
     if (std.mem.eql(u8, type_str, "split")) {
@@ -326,6 +357,29 @@ fn serFromValue(arena: Allocator, value: std.json.Value) ParseError!*SerNode {
     return error.Invalid;
 }
 
+fn leafFromObject(arena: Allocator, obj: std.json.ObjectMap) ParseError!SerLeaf {
+    const role_str = stringField(obj, "role") orelse return error.Invalid;
+    // Check the role now so a bad one fails the parse (-> default).
+    _ = Role.fromKey(role_str) orelse return error.Invalid;
+    // A session that isn't one is dropped, not an error: the layout is
+    // still good.
+    const session: []const u8 = if (stringField(obj, "session")) |s|
+        (if (hook_msg.validSession(s)) try arena.dupe(u8, s) else "")
+    else
+        "";
+    // So is a folder that can't be one: the pane runs in the project's.
+    const dir: []const u8 = if (stringField(obj, "dir")) |d|
+        (if (PaneDir.valid(d)) try arena.dupe(u8, d) else "")
+    else
+        "";
+    // A pane id that isn't one is dropped too: the pane gets a new id.
+    const pane: ?u32 = if (obj.get("pane")) |v| switch (v) {
+        .integer => |n| if (n > 0 and n <= std.math.maxInt(u32)) @intCast(n) else null,
+        else => null,
+    } else null;
+    return .{ .role = try arena.dupe(u8, role_str), .session = session, .dir = dir, .pane = pane };
+}
+
 fn stringField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
     return switch (obj.get(name) orelse return null) {
         .string => |s| s,
@@ -333,10 +387,15 @@ fn stringField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
     };
 }
 
-/// Forget a parsed layout's sessions and pane folders, for a layout that
-/// isn't the project's own (the user's default layout): they belong to
-/// another project.
-pub fn dropSessions(node: *SerNode) void {
+/// Forget a parsed layout's sessions, pane folders and pop-ups, for a
+/// layout that isn't the project's own (the user's default layout): they
+/// belong to another project.
+pub fn dropSessions(layout: *SerLayout) void {
+    dropNodeSessions(layout.root);
+    layout.popups = &.{};
+}
+
+fn dropNodeSessions(node: *SerNode) void {
     switch (node.*) {
         .leaf => |*l| {
             l.session = "";
@@ -344,28 +403,35 @@ pub fn dropSessions(node: *SerNode) void {
             l.pane = null;
         },
         .split => |*sp| {
-            dropSessions(sp.start);
-            dropSessions(sp.end);
+            dropNodeSessions(sp.start);
+            dropNodeSessions(sp.end);
         },
     }
 }
 
-/// The highest pane id a parsed layout keeps (`Saved.pane`), or 0. New panes
-/// get ids above it, so they never take a kept one.
-pub fn maxSavedPane(node: *const SerNode) u32 {
+/// The highest pane id a parsed layout keeps (`Saved.pane`), its pop-ups'
+/// included, or 0. New panes get ids above it, so they never take a kept
+/// one.
+pub fn maxSavedPane(layout: *const SerLayout) u32 {
+    var max = maxNodePane(layout.root);
+    for (layout.popups) |p| max = @max(max, p.pane orelse 0);
+    return max;
+}
+
+fn maxNodePane(node: *const SerNode) u32 {
     return switch (node.*) {
         .leaf => |l| l.pane orelse 0,
-        .split => |sp| @max(maxSavedPane(sp.start), maxSavedPane(sp.end)),
+        .split => |sp| @max(maxNodePane(sp.start), maxNodePane(sp.end)),
     };
 }
 
 /// A parsed layout's Agent sessions, comma-separated in tree order, with an
 /// empty slot for an Agent pane that has none. The format a reload queues, so
 /// `roost reopen` can resume them without asking.
-pub fn savedSessions(node: *const SerNode, buf: []u8) []const u8 {
+pub fn savedSessions(layout: *const SerLayout, buf: []u8) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     var first = true;
-    savedSessionsWalk(node, &w, &first) catch return "";
+    savedSessionsWalk(layout.root, &w, &first) catch return "";
     return w.buffered();
 }
 
@@ -547,7 +613,7 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             switch (ser.*) {
                 .leaf => |l| {
                     const role = Role.fromKey(l.role) orelse return error.Invalid;
-                    return factory.leaf(role, .{ .session = l.session, .dir = l.dir, .pane = l.pane });
+                    return factory.leaf(role, l.saved());
                 },
                 .split => |s| {
                     const orientation = Orientation.fromKey(s.orientation) orelse return error.Invalid;
@@ -756,10 +822,17 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
         /// Keep `node`, a new leaf outside the layout, as its role's pop-up,
         /// and show it. The role must pop up and have no pop-up yet.
         pub fn addPopup(self: *Self, node: *Node) void {
+            self.keepPopup(node);
+            self.shown = node.leaf.role;
+        }
+
+        /// Keep `node`, a new leaf outside the layout, as its role's pop-up,
+        /// hidden: one a saved layout brings back. The role must pop up and
+        /// have no pop-up yet.
+        pub fn keepPopup(self: *Self, node: *Node) void {
             const role = node.leaf.role;
             std.debug.assert(role.popsUp() and self.popups.get(role) == null);
             self.popups.set(role, node);
-            self.shown = role;
         }
 
         /// Show `role`'s pop-up, hiding any other. No-op when it has none.
@@ -1269,12 +1342,30 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
         // --- Saving -----------------------------------------------------
 
         /// Write the tree as layout JSON, with each split's share as `ratio`
-        /// reads it, so the saved layout matches what's on screen.
+        /// reads it, so the saved layout matches what's on screen. Pop-ups
+        /// in the session server go in the root object's `"popups"`, so a
+        /// window started after a reload or a crash finds their sessions.
         pub fn writeJson(self: *const Self, w: *std.Io.Writer, ratio: RatioFn) std.Io.Writer.Error!void {
-            try writeNode(w, self.root, ratio);
+            try writeNodeOpen(w, self.root, ratio);
+            var first = true;
+            for (self.popups.values) |p| {
+                const n = p orelse continue;
+                if (!n.leaf.live) continue;
+                try w.writeAll(if (first) ",\"popups\":[" else ",");
+                first = false;
+                try writeNode(w, n, ratio);
+            }
+            if (!first) try w.writeAll("]");
+            try w.writeAll("}");
         }
 
         fn writeNode(w: *std.Io.Writer, node: *const Node, ratio: RatioFn) std.Io.Writer.Error!void {
+            try writeNodeOpen(w, node, ratio);
+            try w.writeAll("}");
+        }
+
+        /// `writeNode` without the closing brace, so the root can take more.
+        fn writeNodeOpen(w: *std.Io.Writer, node: *const Node, ratio: RatioFn) std.Io.Writer.Error!void {
             switch (node.*) {
                 .leaf => |*l| {
                     try w.print("{{\"type\":\"leaf\",\"role\":\"{s}\"", .{l.role.key()});
@@ -1287,7 +1378,6 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
                         try std.json.Stringify.value(l.dir.get(), .{}, w);
                     }
                     if (l.live) try w.print(",\"pane\":{d}", .{l.id});
-                    try w.writeAll("}");
                 },
                 .split => |*s| {
                     try w.print(
@@ -1297,7 +1387,6 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
                     try writeNode(w, s.start, ratio);
                     try w.writeAll(",\"end\":");
                     try writeNode(w, s.end, ratio);
-                    try w.writeAll("}");
                 },
             }
         }
@@ -1789,8 +1878,9 @@ test "a layout saves and reads back the same" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const ser = try parse(arena.allocator(), json);
+    try testing.expectEqual(@as(usize, 0), ser.popups.len);
     var f2: TestFactory = .{ .alloc = testing.allocator };
-    var t2 = T.init(try T.build(ser, &f2));
+    var t2 = T.init(try T.build(ser.root, &f2));
     defer freeTree(testing.allocator, t2.root);
     var buf: [8]Role = undefined;
     try testing.expectEqualSlices(Role, &.{ .agent, .shell, .git, .scratchpad }, roles(&t2, &buf));
@@ -1821,17 +1911,17 @@ test "an Agent pane's own folder saves, reads back, and is checked" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const ser = try parse(arena.allocator(), aw.written());
-    try testing.expectEqualStrings("/p/app.worktrees/my \"fix\"", ser.split.end.leaf.dir);
+    try testing.expectEqualStrings("/p/app.worktrees/my \"fix\"", ser.root.split.end.leaf.dir);
     var f2: TestFactory = .{ .alloc = testing.allocator };
-    const t2 = T.init(try T.build(ser, &f2));
+    const t2 = T.init(try T.build(ser.root, &f2));
     defer freeTree(testing.allocator, t2.root);
     try testing.expectEqualStrings("/p/app.worktrees/my \"fix\"", t2.root.split.end.leaf.dir.get());
     dropSessions(ser);
-    try testing.expectEqualStrings("", ser.split.end.leaf.dir);
+    try testing.expectEqualStrings("", ser.root.split.end.leaf.dir);
 
     // A relative folder is dropped; the pane runs in the project's.
     const rel = try parse(arena.allocator(), "{\"type\":\"leaf\",\"role\":\"agent\",\"dir\":\"wt/x\"}");
-    try testing.expectEqualStrings("", rel.leaf.dir);
+    try testing.expectEqualStrings("", rel.root.leaf.dir);
     var d: PaneDir = .{};
     const long: [2000]u8 = @splat('x');
     d.set(&long);
@@ -1874,8 +1964,8 @@ test "a broken layout fails to parse instead of crashing" {
 
     // A bad session is dropped, and a missing ratio is a half.
     const ser = try parse(a, "{\"type\":\"split\",\"orientation\":\"vertical\",\"start\":{\"type\":\"leaf\",\"role\":\"agent\",\"session\":\"has space\"},\"end\":{\"type\":\"leaf\",\"role\":\"shell\"}}");
-    try testing.expectEqualStrings("", ser.split.start.leaf.session);
-    try testing.expectEqual(@as(f64, 0.5), ser.split.ratio);
+    try testing.expectEqualStrings("", ser.root.split.start.leaf.session);
+    try testing.expectEqual(@as(f64, 0.5), ser.root.split.ratio);
 }
 
 test "building clamps ratios and cleans up after a failure" {
@@ -1886,14 +1976,14 @@ test "building clamps ratios and cleans up after a failure" {
         "\"start\":{\"type\":\"leaf\",\"role\":\"shell\"},\"end\":{\"type\":\"leaf\",\"role\":\"git\"}}}");
 
     var f: TestFactory = .{ .alloc = testing.allocator };
-    const root = try T.build(ser, &f);
+    const root = try T.build(ser.root, &f);
     try testing.expectEqual(@as(f64, 0.95), root.split.ratio);
     freeTree(testing.allocator, root);
 
     // The third leaf fails: the two built before it are freed (the testing
     // allocator reports a leak otherwise).
     var failing: TestFactory = .{ .alloc = testing.allocator, .fail_at = 3 };
-    try testing.expectError(error.OutOfMemory, T.build(ser, &failing));
+    try testing.expectError(error.OutOfMemory, T.build(ser.root, &failing));
 }
 
 test "a pop-up key opens, hides and shows its role's pop-up" {
@@ -2023,12 +2113,76 @@ test "a pane in the session server keeps its id through a save" {
     try testing.expect(std.mem.indexOf(u8, aw.written(), "\"role\":\"shell\"}") != null);
 
     const ser = try parse(a, aw.written());
-    try testing.expectEqual(@as(?u32, 7), ser.split.start.leaf.pane);
+    try testing.expectEqual(@as(?u32, 7), ser.root.split.start.leaf.pane);
     try testing.expectEqual(@as(u32, 7), maxSavedPane(ser));
     dropSessions(ser);
     try testing.expectEqual(@as(u32, 0), maxSavedPane(ser));
 
     // Not an id: dropped.
     const bad = try parse(a, "{\"type\":\"leaf\",\"role\":\"agent\",\"pane\":-3}");
-    try testing.expectEqual(@as(?u32, null), bad.leaf.pane);
+    try testing.expectEqual(@as(?u32, null), bad.root.leaf.pane);
+}
+
+test "pop-ups in the session server save with the layout and read back" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: TestFactory = .{ .alloc = a };
+    const agent = try f.leaf(.agent, .{ .pane = 1 });
+    const scratch = try f.leaf(.scratchpad, .{});
+    var t: T = .init(try f.split(.vertical, agent, scratch, 0.5));
+    // A Shell pop-up in the server, hidden; an Editor one showing; a Git
+    // one, which never runs in the server.
+    const shell = try f.leaf(.shell, .{ .dir = "/p/wt", .pane = 9 });
+    t.keepPopup(shell);
+    try testing.expect(t.shownPopup() == null);
+    try testing.expect(t.isPopup(shell));
+    t.addPopup(try f.leaf(.editor, .{ .pane = 4 }));
+    t.addPopup(try f.leaf(.git, .{}));
+
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try t.writeJson(&aw.writer, T.storedRatio);
+    try testing.expect(std.mem.endsWith(u8, aw.written(), "\"end\":{\"type\":\"leaf\",\"role\":\"scratchpad\"}," ++
+        "\"popups\":[{\"type\":\"leaf\",\"role\":\"shell\",\"dir\":\"/p/wt\",\"pane\":9}," ++
+        "{\"type\":\"leaf\",\"role\":\"editor\",\"pane\":4}]}"));
+
+    const ser = try parse(a, aw.written());
+    try testing.expectEqual(@as(usize, 2), ser.popups.len);
+    try testing.expectEqualStrings("shell", ser.popups[0].role);
+    try testing.expectEqualStrings("/p/wt", ser.popups[0].dir);
+    try testing.expectEqual(@as(?u32, 9), ser.popups[0].pane);
+    try testing.expectEqualStrings("editor", ser.popups[1].role);
+    try testing.expectEqual(@as(u32, 9), maxSavedPane(ser));
+    // The layout's tree is as before.
+    try testing.expectEqualStrings("scratchpad", ser.root.split.end.leaf.role);
+    dropSessions(ser);
+    try testing.expectEqual(@as(usize, 0), ser.popups.len);
+    try testing.expectEqual(@as(u32, 0), maxSavedPane(ser));
+
+    // No pop-ups in the server: no "popups" at all, as before.
+    var t2: T = .init(try f.leaf(.agent, .{}));
+    t2.addPopup(try f.leaf(.files, .{}));
+    var aw2: std.Io.Writer.Allocating = .init(a);
+    try t2.writeJson(&aw2.writer, T.storedRatio);
+    try testing.expectEqualStrings("{\"type\":\"leaf\",\"role\":\"agent\"}", aw2.written());
+}
+
+test "a broken saved pop-up is dropped, and the layout still reads" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ser = try parse(a, "{\"type\":\"leaf\",\"role\":\"agent\",\"popups\":[" ++
+        "7,{\"type\":\"split\"},{\"type\":\"leaf\",\"role\":\"wizard\",\"pane\":3}," ++
+        // Doesn't pop up; not in the server; a bad id.
+        "{\"type\":\"leaf\",\"role\":\"agent\",\"pane\":3},{\"type\":\"leaf\",\"role\":\"shell\"}," ++
+        "{\"type\":\"leaf\",\"role\":\"shell\",\"pane\":0}," ++
+        // Good; then a second Shell pop-up, dropped.
+        "{\"type\":\"leaf\",\"role\":\"shell\",\"pane\":5},{\"type\":\"leaf\",\"role\":\"shell\",\"pane\":6}]}");
+    try testing.expectEqualStrings("agent", ser.root.leaf.role);
+    try testing.expectEqual(@as(usize, 1), ser.popups.len);
+    try testing.expectEqual(@as(?u32, 5), ser.popups[0].pane);
+
+    // "popups" that isn't a list is ignored.
+    const odd = try parse(a, "{\"type\":\"leaf\",\"role\":\"agent\",\"popups\":{}}");
+    try testing.expectEqual(@as(usize, 0), odd.popups.len);
 }
