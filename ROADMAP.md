@@ -33,10 +33,12 @@ Mac work builds on it, it should be the default.
 - [ ] Use it daily for a week: add `session-server = true` to your own
       config, reload each window, and note what breaks or feels different.
       Fix those first.
-- [ ] Turn it on by default (from about 2026-12-15, after that week): flip
-      the default in `config.zig`, keep `session-server = false` as the way
-      out, and stop calling it a prototype in the README, the docs and the
-      setting's comment. Decide then whether any of the known gaps in
+- [ ] Turn it on by default (from about 2026-12-15, after that week). It's
+      ready on the `session-server-default` branch: the new default, the
+      docs without "prototype", and the roadmap moving on to the Mac app.
+      Rebase it on main and merge. `session-server = false` stays the way
+      out, and it takes effect once a window quits, since a reload keeps
+      what runs in the server. Decide then whether any of the known gaps in
       [docs/session-server.md](docs/session-server.md#known-gaps) has to be
       closed first.
 
