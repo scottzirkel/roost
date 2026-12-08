@@ -6,6 +6,11 @@
 //! waits until nothing in it would be cut off, then reloads by itself. You
 //! can run `roost reload --all` after a build and walk away.
 //!
+//! Panes in the session server keep running through a reload, so their
+//! programs don't count: an agent's turn or question, a Shell pane's
+//! command, the Editor's unsaved changes. What the window itself keeps for
+//! an agent still does: its note that you're typing, and held text.
+//!
 //! The platform fills in `Busy` on a timer; this file says whether that's
 //! idle and, if not, what the window is waiting for, in words.
 //!

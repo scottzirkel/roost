@@ -1187,11 +1187,15 @@ pub const Tree = struct {
             switch (leaf.role) {
                 .agent => {
                     if (!term.hasLiveProcess()) continue;
-                    switch (leaf.agent.state) {
+                    // One in the session server keeps its turn, or its
+                    // question, through a reload. The draft and the held
+                    // text still count: the window's note of the draft and
+                    // its queue end with it.
+                    if (!leaf.live) switch (leaf.agent.state) {
                         .working => busy.agent_working = true,
                         .blocked => busy.agent_asking = true,
                         else => {},
-                    }
+                    };
                     clearEmptyDraft(self.alloc, leaf, term);
                     if (leaf.held.drafting) busy.typing = true;
                     if (leaf.held.len > 0) busy.held = true;

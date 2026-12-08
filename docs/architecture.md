@@ -284,10 +284,12 @@ What each pane runs is plain data too: the Agent pane's resume command
   Neovim in the Editor pane without unsaved changes. That last one asks
   Neovim asynchronously (`editor_remote.checkUnsaved`) and again every 5 s
   while there are some; a Neovim that doesn't answer doesn't hold the
-  reload up, since its swap files keep its edits. Shell and Editor panes in
-  the session server don't count: they survive the reload. A window whose
-  `/proc/self/exe` doesn't end in " (deleted)" is already on the latest
-  build and says so instead. `--all` asks every window, the caller's own
+  reload up, since its swap files keep its edits. Panes in the session
+  server don't count, since they survive the reload: not an agent's turn
+  or question, a Shell pane's command or the Editor's unsaved changes. An
+  agent's draft and held text still do, as the window keeps those. A
+  window whose `/proc/self/exe` doesn't end in " (deleted)" is already on
+  the latest build and says so instead. `--all` asks every window, the caller's own
   last, as `close --all` does.
 - **A reloaded window keeps its workspace.** The re-exec replaces the
   window, and Hyprland opens a new window on the workspace you're looking

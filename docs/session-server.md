@@ -274,9 +274,12 @@ closing it ends nothing.
   the window's pid in it, so `roost open` still reaches it from a window
   started after a crash. Neovim takes over a stale socket file there by
   itself.
-- **The reload wait:** a Shell pane in the server no longer holds a reload
-  up while a command runs, and neither does the Editor's unsaved work,
-  since both keep running.
+- **The reload wait:** a pane in the server no longer holds a reload up,
+  since its program keeps running: not an agent in a turn or asking you
+  something, a command in a Shell pane, or the Editor's unsaved work. What
+  the window keeps for an agent still holds it: its note that you're
+  typing a draft, which stops held text going in on top of it, and held
+  text, which a reload reports as not sent.
 - **New panes:** adding or closing a pane in the server saves the layout
   within 600 ms, so a window started after a crash knows its sessions.
 
@@ -474,8 +477,6 @@ run. Re-exec in place has neither problem.
   the [Plan](#plan)).
 - **A server started by a window from before 2026-12-08** has no
   `.project` file, so `roost status --all` doesn't list it after a crash.
-- **`roost reload` still waits** for agents to be free, though they now
-  survive it.
 - **An upgrade loses what a snapshot loses:** Kitty graphics images and
   the prompt marks above the shell's current prompt.
 - **Ghostty logs "shell could not be detected"** for each pane in the
@@ -499,9 +500,9 @@ window is attached:
 - **Title, folder and progress (OSC 9;4) changes,** so agent state needs no
   screen reading in the window.
 
-Reload also no longer needs to wait for agents to be free. And the Mac app
-would become another client: its libghostty terminal runs `roost attach`
-the same way.
+Reload no longer waits for agents in the server to be free (since
+2026-12-08). And the Mac app would become another client: its libghostty
+terminal runs `roost attach` the same way.
 
 ## What changes in Roost
 
@@ -565,7 +566,7 @@ default. It's a go when all of these hold:
    2026-12-07); Keep Running in the Quit dialog (done 2026-12-08); pop-up
    panes (done 2026-12-08).
 2. Program status and state from the mirror; drop the reload wait for
-   agents too.
+   agents too (done 2026-12-08).
 3. Server upgrades, so a reload also moves the sessions onto the new
    build (done 2026-12-08, by re-exec in place). Then the Mac app, as a
    client.

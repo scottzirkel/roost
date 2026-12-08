@@ -1376,17 +1376,19 @@ fn reloadWhenFree(a: *AppContext) void {
 }
 
 fn onReload(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
-    // Reload ends everything running in this window's panes, so confirm first.
-    // Cancel is the default (Esc/Enter cancels) — a stray Ctrl+Shift+Q must not
-    // nuke a live session by reflex.
-    confirmDestructive(
-        a,
-        "Reload Roost?",
-        "Restarts this window into the latest build. Panes reopen from the saved layout, the agent picks up its conversation, and Shell panes show their text again. Anything else running in the panes ends.",
-        "Reload",
-        doReload,
-        false,
-    );
+    // Reload ends what runs in this window's panes, except what runs in the
+    // session server, so confirm first. Cancel is the default (Esc/Enter
+    // cancels) — a stray Ctrl+Shift+Q must not nuke a live session by reflex.
+    const keep = if (session_client.current() != null) a.workspace.keepable() else tree.Tree.Keepable{};
+    const plain = "Restarts this window into the latest build. Panes reopen from the saved layout, the agent picks up its conversation, and Shell panes show their text again. Anything else running in the panes ends.";
+    var buf: [512]u8 = undefined;
+    const body: [:0]const u8 = if (keep.panes == 0) plain else std.fmt.bufPrintSentinel(
+        &buf,
+        "Restarts this window into the latest build. Panes reopen from the saved layout, with {s} still running. Anything else running in the panes ends.",
+        .{keptWords(keep)},
+        0,
+    ) catch plain;
+    confirmDestructive(a, "Reload Roost?", body, "Reload", doReload, false);
 }
 
 /// Confirmed reload: persist the layout, then re-exec into the latest build.
