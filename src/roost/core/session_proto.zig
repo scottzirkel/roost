@@ -225,9 +225,9 @@ pub const max_slots = 8;
 ///
 /// The server is one per window, and a window started after a crash must find
 /// the server its sessions are in. It knows its project folder, and it takes
-/// the first slot no live window holds (`claimable`). The first window on a
-/// folder takes slot 0, and so does its replacement after a crash, so nothing
-/// needs saving to find the server. A second window open on the same folder
+/// the slot its sessions wait in, or else the first slot no live window holds
+/// (`pickSlot`). The first window on a folder takes slot 0, and so does its
+/// replacement after a crash, so nothing needs saving to find the server. A second window open on the same folder
 /// at the same time takes slot 1, and so gets a server of its own.
 pub fn serverKey(project: []const u8, slot: u8) [16]u8 {
     const h = std.hash.Wyhash.hash(0x726f6f7374 +% @as(u64, slot), project);
@@ -244,14 +244,49 @@ pub fn windowPid(sock: []const u8) ?i32 {
     return if (pid > 0) pid else null;
 }
 
-/// Whether a window may take the slot whose `window` link points at `target`
-/// (null: there's no link). It may when no window holds the slot, when it
-/// holds it itself (a reload keeps the pid), or when the window holding it
-/// has died, as after a crash: its sessions are then this window's to pick up.
-pub fn claimable(target: ?[]const u8, own_pid: i32, alive: *const fn (i32) bool) bool {
-    const t = target orelse return true;
-    const pid = windowPid(t) orelse return true;
-    return pid == own_pid or !alive(pid);
+/// Who holds a slot, by its `window` link's `target` (null: there's no
+/// link), as the window `own_pid` sees it.
+pub const Holder = enum {
+    /// No window: there's no link, or it names no window.
+    nobody,
+    /// The window asking: a reload keeps the pid.
+    self,
+    /// Another window that runs.
+    other,
+    /// A window that has died, after a crash or Keep Running. Its server
+    /// may still run its sessions, waiting for a window to show them.
+    gone,
+};
+
+pub fn holder(target: ?[]const u8, own_pid: i32, alive: *const fn (i32) bool) Holder {
+    const t = target orelse return .nobody;
+    const pid = windowPid(t) orelse return .nobody;
+    if (pid == own_pid) return .self;
+    return if (alive(pid)) .other else .gone;
+}
+
+/// A slot, as a window opening a project weighs it.
+pub const Slot = enum {
+    /// Its own, after a reload.
+    own,
+    /// A window that's gone left sessions running there.
+    waiting,
+    /// No window holds it, and no sessions wait there.
+    free,
+    /// Another window holds it.
+    taken,
+};
+
+/// The slot a window opening a project takes: its own, then one whose
+/// sessions wait for a window, then the first free one. Waiting sessions go
+/// before a free slot, so reopening the project shows them even when a
+/// lower slot came free meanwhile, as when another window on the folder
+/// quit. Null when every slot is taken.
+pub fn pickSlot(slots: []const Slot) ?usize {
+    inline for (.{ Slot.own, Slot.waiting, Slot.free }) |want| {
+        for (slots, 0..) |s, i| if (s == want) return i;
+    }
+    return null;
 }
 
 pub fn validKey(key: []const u8) bool {
@@ -277,6 +312,10 @@ pub fn dir(buf: []u8, runtime_dir: []const u8) ?[]const u8 {
 ///     started with.
 ///   - `lock`: held while a relay starts the server, so two don't.
 ///   - `log`: the server's stderr.
+///   - `project`: the window's project folder, written when it takes the
+///     slot. The name is a hash, so this is how `roost status --all` and
+///     `roost reopen` know which project's sessions wait in a server whose
+///     window is gone (`core/kept_windows.zig`).
 pub fn path(buf: []u8, runtime_dir: []const u8, key: []const u8, ext: []const u8) ?[:0]const u8 {
     return std.fmt.bufPrintSentinel(buf, "{s}/roost-sessions/{s}.{s}", .{ runtime_dir, key, ext }, 0) catch null;
 }
@@ -446,22 +485,32 @@ fn testAlive(pid: i32) bool {
     return pid == 200;
 }
 
-test "a window takes a slot nobody holds, its own, or a dead window's" {
+test "who holds a slot" {
     try testing.expectEqual(@as(?i32, 4242), windowPid("/run/user/1/roost-4242.sock"));
     try testing.expectEqual(@as(?i32, null), windowPid("/run/user/1/roost-x.sock"));
     try testing.expectEqual(@as(?i32, null), windowPid("/run/user/1/other-4242.sock"));
     try testing.expectEqual(@as(?i32, null), windowPid("/run/user/1/roost-0.sock"));
 
     // No link: nobody holds it.
-    try testing.expect(claimable(null, 100, testAlive));
+    try testing.expectEqual(Holder.nobody, holder(null, 100, testAlive));
     // Its own: a reload re-execs in the same process.
-    try testing.expect(claimable("/run/user/1/roost-100.sock", 100, testAlive));
+    try testing.expectEqual(Holder.self, holder("/run/user/1/roost-100.sock", 100, testAlive));
     // A live window's: a second window on the folder moves on.
-    try testing.expect(!claimable("/run/user/1/roost-200.sock", 100, testAlive));
-    // A dead window's: picked up after a crash.
-    try testing.expect(claimable("/run/user/1/roost-300.sock", 100, testAlive));
+    try testing.expectEqual(Holder.other, holder("/run/user/1/roost-200.sock", 100, testAlive));
+    // A dead window's: picked up after a crash or Keep Running.
+    try testing.expectEqual(Holder.gone, holder("/run/user/1/roost-300.sock", 100, testAlive));
     // A link Roost didn't make.
-    try testing.expect(claimable("/somewhere/else", 100, testAlive));
+    try testing.expectEqual(Holder.nobody, holder("/somewhere/else", 100, testAlive));
+}
+
+test "a window takes its own slot, then waiting sessions, then a free slot" {
+    try testing.expectEqual(@as(?usize, 0), pickSlot(&.{ .free, .taken }));
+    try testing.expectEqual(@as(?usize, 1), pickSlot(&.{ .taken, .free, .free }));
+    // Sessions left running in slot 2 go before free slot 0.
+    try testing.expectEqual(@as(?usize, 2), pickSlot(&.{ .free, .taken, .waiting }));
+    // A reload keeps its own slot, whatever waits elsewhere.
+    try testing.expectEqual(@as(?usize, 1), pickSlot(&.{ .waiting, .own }));
+    try testing.expectEqual(@as(?usize, null), pickSlot(&.{ .taken, .taken }));
 }
 
 test "paths" {

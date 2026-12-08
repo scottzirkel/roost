@@ -133,6 +133,7 @@ touching layout or app code.
 | `src/roost/core/posix.zig` | The POSIX calls Roost makes (sockets, pipes, fork, exec), kept under their old names since Zig 0.16 dropped most of `std.posix`. |
 | `src/roost/core/git_head.zig` | Reads the checked-out branch from `.git/HEAD`, without running git. |
 | `src/roost/core/session_proto.zig` | The session server's protocol, server names and file paths, and which slot a window may take. |
+| `src/roost/core/kept_windows.zig` | The projects whose panes run on in the session server without a window (Keep Running, or a crash), for `roost status --all`, `roost reopen` and the bar. |
 | `src/roost/core/session_state.zig` | What a session server hands to the new build when it upgrades in place: which open file is which, timers, undelivered bytes and screen snapshots. |
 | `src/roost/core/claude_hooks.zig` | Checks and adds Claude Code hooks in `settings.json`, and tracks which ones run. |
 | `integrations/omarchy/` | The Omarchy bar widget: a QML plugin that reads `roost status --all --watch`. |
@@ -427,7 +428,11 @@ What each pane runs is plain data too: the Agent pane's resume command
   window that didn't, such as one on an older build.
 - **`roost reopen`** starts a detached window per saved project that has none
   open (`setsid`, like "open in a new window"), then removes the list so a
-  second run doesn't double up.
+  second run doesn't double up. It also starts one per project whose panes
+  run on in the session server without a window (Keep Running, or a crash;
+  `core/kept_windows.zig`), even when the project has another window open,
+  since the new window takes the slot where those panes wait. With a folder
+  it opens only that project's window and keeps the list.
 - **`roost close --all --reopen`** reopens once every window has closed, since
   a window still running counts as open and would be skipped. Outside Roost
   the CLI runs the reopen itself. In a pane, the CLI dies with its own window,
@@ -444,12 +449,16 @@ What each pane runs is plain data too: the Agent pane's resume command
   list. Reopen (the window menu, the chooser) starts `roost reopen`. They run
   argv[0], since `/proc/self/exe` points at a deleted file after a rebuild.
 - **A desktop launch with no Roost running reopens the closed windows** when
-  there's a saved list: the process starts `roost reopen` and exits before
-  building a window of its own. Once reopened, the list is gone, so the next
-  launch opens the last project as before.
+  there's a saved list, or panes running without a window: the process
+  starts `roost reopen` and exits before building a window of its own. Once
+  reopened, the list is gone, so the next launch opens the last project as
+  before.
 - **`roost status --all --json` adds `"closed": N`** while windows are saved
-  for reopening. The bar widget stays visible on it, shows ↺ N, and offers
-  Reopen; its Close all needs a second click.
+  for reopening, and `"kept": [{"project", "name"}]` while panes run on
+  without a window. The bar widget stays visible on either, shows ↺ and the
+  count of both, lists each kept project (a click starts
+  `roost reopen <folder>`), and offers Reopen; its Close all needs a second
+  click.
 - **Reopened windows go back to their workspaces** on Hyprland (`hypr.zig`).
   Before starting each window, `reopen` turns on a named rule
   (`roost-reopen-<n>`) matching its first title, `Roost — <project>`, plus

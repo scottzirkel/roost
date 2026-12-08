@@ -2,7 +2,8 @@
 //! terminal, an agent's pane, or a desktop bar. A command never opens a window.
 //!
 //!     roost status                 this pane's window (via ROOST_SOCK)
-//!     roost status --all           every running window
+//!     roost status --all           every running window, and those whose
+//!                                  panes run on without one
 //!     roost status --json          one line of JSON instead of text
 //!     roost status --all --watch   JSON now and on every change, for a bar
 //!     roost scratch read           print this window's Scratchpad
@@ -19,7 +20,8 @@
 //!     roost shell "<command>" [--wait] run a command in the Shell pane
 //!     roost send <to> "<message>"  message another agent, here or in another window
 //!     roost close --all            close every window, saving them for reopen
-//!     roost reopen                 bring back the windows close --all closed
+//!     roost reopen                 bring back the windows close --all closed,
+//!                                  and those whose panes run on without one
 //!     roost reload [--all]         restart into the latest build, once free
 //!
 //! It's the same binary that runs the window: `main` offers its argv here
@@ -36,6 +38,7 @@ const posix = @import("core/posix.zig");
 const control = @import("core/control.zig");
 const agent_msg = @import("core/agent_msg.zig");
 const resume_core = @import("core/resume.zig");
+const kept_windows = @import("core/kept_windows.zig");
 const hook_msg = @import("core/hook_msg.zig");
 const handoff = @import("core/handoff.zig");
 const pull_request = @import("core/pull_request.zig");
@@ -203,11 +206,17 @@ const reload_usage =
 ;
 
 const reopen_usage =
-    \\usage: roost reopen
+    \\usage: roost reopen [<folder>]
     \\
     \\Opens a window for each project `roost close --all` last closed, and
     \\resumes each window's Claude conversations without asking. Projects
     \\that already have a window are skipped.
+    \\
+    \\It also opens a window for each project whose panes run on without
+    \\one, after Keep Running in the Quit dialog or a crash, and the window
+    \\picks them up where they are.
+    \\
+    \\With a folder, it opens only that project's window.
     \\
 ;
 
@@ -220,6 +229,10 @@ const usage =
     \\  --json   one line of JSON instead of text
     \\  --watch  with --all: print JSON now, then again whenever anything
     \\           changes (for a desktop bar)
+    \\
+    \\With --all, it also lists each project whose panes run on without a
+    \\window: you quit it with Keep Running, or it crashed. Open the project
+    \\again, or run roost reopen, to get them back.
     \\
 ;
 
@@ -1053,7 +1066,7 @@ fn closeAll(
             err.writeAll("roost close: there's no terminal to ask in. Add --yes to close every window without asking.\n") catch {};
             return 2;
         };
-        writeTexts(out, windows) catch {};
+        writeTexts(out, windows, &.{}) catch {};
         const these = if (windows.len == 1) "this window" else "these windows";
         const their = if (windows.len == 1) "its" else "their";
         if (again)
@@ -1269,7 +1282,8 @@ const Placed = struct { index: usize, project: []const u8, workspace: []const u8
 /// `roost reopen`: a window for each project in `closed_file` that doesn't
 /// have one, started by `launch`, and put back on its workspace by `placer`
 /// when there is one. The list is removed afterwards, so running it twice
-/// doesn't double up.
+/// doesn't double up. Also a window for each project whose panes run on in
+/// the session server under `dir` without one (`core/kept_windows.zig`).
 fn reopen(
     a: std.mem.Allocator,
     args: []const [:0]const u8,
@@ -1280,28 +1294,50 @@ fn reopen(
     launch: *const fn (std.mem.Allocator, []const u8) bool,
     placer: ?Placer,
 ) u8 {
+    // With a folder, only that project's window.
+    var only: ?[]const u8 = null;
     if (args.len > 0) {
         if (args.len == 1 and isHelp(args[0])) {
             out.writeAll(reopen_usage) catch {};
             return 0;
         }
-        err.print("roost reopen: unknown option '{s}'\n\n", .{args[0]}) catch {};
-        err.writeAll(reopen_usage) catch {};
-        return 2;
+        if (args.len == 1 and args[0].len > 0 and args[0][0] != '-') {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            only = a.dupe(u8, sys.realpath(std.Io.Dir.cwd(), args[0], &buf) catch args[0]) catch return 1;
+        } else {
+            err.print("roost reopen: unknown option '{s}'\n\n", .{args[0]}) catch {};
+            err.writeAll(reopen_usage) catch {};
+            return 2;
+        }
     }
     const nothing = "Nothing to reopen. roost close --all saves the windows it closes.\n";
-    const path = closed_file orelse {
+    var kept = keptWindows(a, dir);
+    if (only) |o| {
+        var mine: std.ArrayListUnmanaged(kept_windows.Kept) = .empty;
+        for (kept) |k| if (std.mem.eql(u8, k.project, o)) mine.append(a, k) catch {};
+        kept = mine.items;
+    }
+    var list: resume_core.Closed = .{};
+    var have_list = false;
+    if (closed_file) |path| if (std.Io.Dir.cwd().readFileAlloc(sys.io(), path, a, .limited(1024 * 1024))) |text| {
+        list = resume_core.Closed.parse(a, text) catch {
+            err.print("roost reopen: {s} isn't a list of windows. Remove it, and close windows with roost close --all.\n", .{path}) catch {};
+            return 1;
+        };
+        have_list = true;
+    } else |_| {};
+    if (only) |o| {
+        var mine: std.ArrayListUnmanaged(resume_core.Closed.Window) = .empty;
+        for (list.windows) |w| if (std.mem.eql(u8, w.project, o)) mine.append(a, w) catch {};
+        if (mine.items.len == 0 and kept.len == 0) {
+            err.print("roost reopen: {s} has no closed window, and no panes running without one.\n", .{o}) catch {};
+            return 1;
+        }
+        list.windows = mine.items;
+    } else if (!have_list and kept.len == 0) {
         out.writeAll(nothing) catch {};
         return 1;
-    };
-    const text = std.Io.Dir.cwd().readFileAlloc(sys.io(), path, a, .limited(1024 * 1024)) catch {
-        out.writeAll(nothing) catch {};
-        return 1;
-    };
-    const list = resume_core.Closed.parse(a, text) catch {
-        err.print("roost reopen: {s} isn't a list of windows. Remove it, and close windows with roost close --all.\n", .{path}) catch {};
-        return 1;
-    };
+    }
 
     const open_now = collect(a, dir) catch &.{};
     var opened: usize = 0;
@@ -1310,6 +1346,11 @@ fn reopen(
     for (list.windows, 0..) |win, i| {
         const project = win.project;
         const name = std.fs.path.basename(project);
+        // Its panes kept running: opened below, where they are.
+        const is_kept = for (kept) |k| {
+            if (std.mem.eql(u8, k.project, project)) break true;
+        } else false;
+        if (is_kept) continue;
         const already = for (open_now) |w| {
             if (std.mem.eql(u8, w.project, project)) break true;
         } else false;
@@ -1332,11 +1373,28 @@ fn reopen(
             failed = true;
         }
     }
+    // Even when the project has a window: that's another window on the
+    // folder, and the new one takes the slot where these panes wait.
+    for (kept) |k| {
+        const name = std.fs.path.basename(k.project);
+        if (!exists(k.project)) {
+            err.print("roost reopen: {s} isn't there anymore, so its panes are left running.\n", .{k.project}) catch {};
+            continue;
+        }
+        if (launch(a, k.project)) {
+            out.print("  Opened {s}, whose panes kept running.\n", .{name}) catch {};
+            opened += 1;
+        } else {
+            err.print("roost reopen: couldn't open a window for {s}.\n", .{k.project}) catch {};
+            failed = true;
+        }
+    }
     if (placer) |p| if (placed.items.len > 0) {
         out.flush() catch {};
         p.after(a, dir, placed.items);
     };
-    if (!failed) std.Io.Dir.cwd().deleteFile(sys.io(), path) catch {};
+    // The whole list was reopened, so forget it. One folder leaves the rest.
+    if (have_list and only == null and !failed) std.Io.Dir.cwd().deleteFile(sys.io(), closed_file.?) catch {};
     if (opened == 0 and !failed) out.writeAll("Every window was already open.\n") catch {};
     return if (failed) 1 else 0;
 }
@@ -1521,7 +1579,8 @@ fn status(args: []const [:0]const u8, out: *std.Io.Writer, err: *std.Io.Writer) 
     const dir = socketDir();
     if (!o.watch) {
         const windows = collect(a, dir) catch return 1;
-        const ok = if (o.json) writeJson(out, windows, closedCount(a)) else writeTexts(out, windows);
+        const kept = keptWindows(a, dir);
+        const ok = if (o.json) writeJson(out, windows, closedCount(a, kept), kept) else writeTexts(out, windows, kept);
         ok catch return 1;
         return 0;
     }
@@ -1533,8 +1592,9 @@ fn status(args: []const [:0]const u8, out: *std.Io.Writer, err: *std.Io.Writer) 
     while (true) : (sys.sleep(watch_interval_ms * std.time.ns_per_ms)) {
         _ = arena.reset(.retain_capacity);
         const windows = collect(a, dir) catch continue;
+        const kept = keptWindows(a, dir);
         var line: std.Io.Writer.Allocating = .init(a);
-        writeJson(&line.writer, windows, closedCount(a)) catch continue;
+        writeJson(&line.writer, windows, closedCount(a, kept), kept) catch continue;
         if (std.mem.eql(u8, line.written(), last.items)) continue;
         out.writeAll(line.written()) catch return 0;
         out.flush() catch return 0;
@@ -1632,26 +1692,49 @@ fn ask(arena: std.mem.Allocator, path: []const u8, request: []const u8, timeout_
     return reply.items;
 }
 
+/// The windows whose panes run on without them, in the session server
+/// under `runtime_dir`.
+fn keptWindows(a: std.mem.Allocator, runtime_dir: []const u8) []const kept_windows.Kept {
+    return kept_windows.list(a, runtime_dir, kept_windows.system) catch &.{};
+}
+
 /// The windows as one line of JSON, plus `closed`, how many windows
-/// `roost close --all` saved for `roost reopen`, when there are any. The bar
-/// widget uses it to offer a reopen while no window is open.
-fn writeJson(out: *std.Io.Writer, windows: []const control.Status, closed: usize) std.Io.Writer.Error!void {
-    if (closed > 0)
-        try std.json.Stringify.value(.{ .windows = windows, .closed = closed }, .{}, out)
-    else
-        try std.json.Stringify.value(.{ .windows = windows }, .{}, out);
+/// `roost close --all` saved for `roost reopen`, and `kept`, the projects
+/// whose panes run on without a window, when there are any. The bar widget
+/// uses them to offer a reopen.
+fn writeJson(out: *std.Io.Writer, windows: []const control.Status, closed: usize, kept: []const kept_windows.Kept) std.Io.Writer.Error!void {
+    var jw: std.json.Stringify = .{ .writer = out };
+    try jw.beginObject();
+    try jw.objectField("windows");
+    try jw.write(windows);
+    if (closed > 0) {
+        try jw.objectField("closed");
+        try jw.write(closed);
+    }
+    if (kept.len > 0) {
+        try jw.objectField("kept");
+        try jw.beginArray();
+        for (kept) |k| try jw.write(.{ .project = k.project, .name = std.fs.path.basename(k.project) });
+        try jw.endArray();
+    }
+    try jw.endObject();
     try out.writeByte('\n');
 }
 
-/// How many windows are saved for `roost reopen`.
-fn closedCount(a: std.mem.Allocator) usize {
+/// How many windows are saved for `roost reopen`, leaving out the projects
+/// in `kept`, which are counted there.
+fn closedCount(a: std.mem.Allocator, kept: []const kept_windows.Kept) usize {
     const path = closedFile(a) orelse return 0;
-    return resume_core.loadClosed(a, path).windows.len;
+    var projects: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (resume_core.loadClosed(a, path).windows) |w| projects.append(a, w.project) catch {};
+    return (kept_windows.without(a, projects.items, kept) catch projects.items).len;
 }
 
-fn writeTexts(out: *std.Io.Writer, windows: []const control.Status) std.Io.Writer.Error!void {
-    if (windows.len == 0) return out.writeAll("No Roost windows are running.\n");
+fn writeTexts(out: *std.Io.Writer, windows: []const control.Status, kept: []const kept_windows.Kept) std.Io.Writer.Error!void {
+    if (windows.len == 0 and kept.len == 0) return out.writeAll("No Roost windows are running.\n");
     for (windows) |w| try writeText(out, w);
+    for (kept) |k| try out.print("↺ {s} — running without a window\n", .{std.fs.path.basename(k.project)});
+    if (kept.len > 0) try out.writeAll("Open the project again, or run roost reopen, to get its panes back.\n");
 }
 
 /// One window as a line of text, with the same glyphs as the window title,
@@ -1715,7 +1798,7 @@ test "text: glyphs, branches, tasks, and a window that didn't say" {
         .{ .pid = 3, .name = "app", .branch = "fix", .state = .unknown },
         .{ .pid = 5, .name = "site", .state = .unknown, .task = "Add tests" },
         .{ .pid = 4 },
-    });
+    }, &.{});
     try testing.expectEqualStrings(
         \\🔔 roost · main — needs you: Fix login redirect
         \\  notes — idle
@@ -1726,8 +1809,19 @@ test "text: glyphs, branches, tasks, and a window that didn't say" {
     , w.buffered());
 
     var empty: std.Io.Writer = .fixed(&buf);
-    try writeTexts(&empty, &.{});
+    try writeTexts(&empty, &.{}, &.{});
     try testing.expectEqualStrings("No Roost windows are running.\n", empty.buffered());
+
+    // Panes that run on without their window.
+    const kept = [_]kept_windows.Kept{.{ .project = "/home/me/app", .key = "aaaaaaaaaaaaaaaa".* }};
+    var k: std.Io.Writer = .fixed(&buf);
+    try writeTexts(&k, &.{.{ .pid = 2, .name = "notes", .state = .idle }}, &kept);
+    try testing.expectEqualStrings(
+        \\  notes — idle
+        \\↺ app — running without a window
+        \\Open the project again, or run roost reopen, to get its panes back.
+        \\
+    , k.buffered());
 }
 
 /// A pretend window: answers one connection on `fd` with `reply` when the
@@ -1807,14 +1901,18 @@ test "collect: windows that answer, an older one, and dead sockets" {
 
     var buf: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try writeJson(&w, windows[2..], 0);
+    try writeJson(&w, windows[2..], 0, &.{});
     try testing.expectEqualStrings(
         \\{"windows":[{"pid":33,"project":"","name":"","branch":"","state":"unknown","task":""}]}
         \\
     , w.buffered());
     var w2: std.Io.Writer = .fixed(&buf);
-    try writeJson(&w2, &.{}, 3);
+    try writeJson(&w2, &.{}, 3, &.{});
     try testing.expectEqualStrings("{\"windows\":[],\"closed\":3}\n", w2.buffered());
+    const kept = [_]kept_windows.Kept{.{ .project = "/home/me/app", .key = "aaaaaaaaaaaaaaaa".* }};
+    var w3: std.Io.Writer = .fixed(&buf);
+    try writeJson(&w3, &.{}, 0, &kept);
+    try testing.expectEqualStrings("{\"windows\":[],\"kept\":[{\"project\":\"/home/me/app\",\"name\":\"app\"}]}\n", w3.buffered());
 }
 
 /// Run `roost scratch` with `args` against a fake window that wants `want`
@@ -2644,6 +2742,63 @@ test "reopen: opens what isn't open, skips what's gone, then forgets the list" {
     out.end = 0;
     try testing.expectEqual(@as(u8, 1), reopen(a, &.{}, dir, file, &out, &err, fakeLaunch, null));
     try testing.expect(std.mem.startsWith(u8, out.buffered(), "Nothing to reopen."));
+}
+
+test "reopen: panes that kept running, and one folder" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try sys.realpath(tmp.dir, ".", &dir_buf);
+    if (dir.len + "/roost-sessions/aaaaaaaaaaaaaaaa.sock".len >= 108) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(sys.io(), "roost-sessions");
+    try tmp.dir.createDirPath(sys.io(), "app");
+    try tmp.dir.createDirPath(sys.io(), "site");
+    const app = try std.fs.path.join(a, &.{ dir, "app" });
+    const site = try std.fs.path.join(a, &.{ dir, "site" });
+
+    // app's panes kept running: its server answers, and its window is gone.
+    const fd = try listen(try std.fs.path.join(a, &.{ dir, "roost-sessions", "aaaaaaaaaaaaaaaa.sock" }));
+    defer posix.close(fd);
+    try tmp.dir.symLink(sys.io(), "/run/user/1/roost-2147483000.sock", "roost-sessions/aaaaaaaaaaaaaaaa.window", .{});
+    try tmp.dir.writeFile(sys.io(), .{ .sub_path = "roost-sessions/aaaaaaaaaaaaaaaa.project", .data = app });
+    // close --all closed site, and app too before that.
+    const file = try std.fs.path.join(a, &.{ dir, "closed-windows.json" });
+    try saveClosed(a, file, &.{ .{ .project = site, .workspace = "5" }, .{ .project = app, .workspace = "2" } });
+
+    var out_buf: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+
+    // One folder: only its window, and the list stays.
+    launched_count = 0;
+    try testing.expectEqual(@as(u8, 0), reopen(a, &.{try a.dupeSentinel(u8, app, 0)}, dir, file, &out, &err, fakeLaunch, null));
+    try testing.expectEqual(@as(usize, 1), launched_count);
+    try testing.expectEqualStrings(app, launched[0]);
+    try testing.expectEqualStrings("  Opened app, whose panes kept running.\n", out.buffered());
+    try testing.expect(exists(file));
+
+    // Everything: app once, though the list has it too.
+    launched_count = 0;
+    out.end = 0;
+    try testing.expectEqual(@as(u8, 0), reopen(a, &.{}, dir, file, &out, &err, fakeLaunch, null));
+    try testing.expectEqual(@as(usize, 2), launched_count);
+    try testing.expectEqualStrings(site, launched[0]);
+    try testing.expectEqualStrings(app, launched[1]);
+    try testing.expect(!exists(file));
+
+    // A folder with nothing to reopen.
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 1), reopen(a, &.{try a.dupeSentinel(u8, site, 0)}, dir, file, &out, &err, fakeLaunch, null));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "has no closed window, and no panes running without one") != null);
+
+    // status --all lists app's window.
+    const kept = keptWindows(a, dir);
+    try testing.expectEqual(@as(usize, 1), kept.len);
+    try testing.expectEqualStrings(app, kept[0].project);
 }
 
 /// Pretend windows with pids 11, 22, ..., each answering its own turns in

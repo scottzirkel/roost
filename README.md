@@ -183,7 +183,8 @@ agent is working on, without opening a window:
 
 ```sh
 roost status                 # the window this pane is in
-roost status --all           # every running window
+roost status --all           # every running window, and projects whose
+                             # panes run on without one (Keep Running)
 roost status --all --json    # the same, as one line of JSON
 roost status --all --watch   # JSON now and on every change, for a desktop bar
 ```
@@ -323,6 +324,7 @@ windows to reopen. From a terminal:
 ```sh
 roost close --all            # lists the windows, asks, then closes them all
 roost reopen                 # a window for each, resuming each conversation
+roost reopen ~/code/app      # only that project's window
 roost close --all --reopen   # both at once, even from inside a Roost window
 ```
 
@@ -331,6 +333,11 @@ list of projects, which survives a reboot. On Hyprland it notes each window's
 workspace too, and `roost reopen` puts each window back there without taking
 focus. `roost reopen` skips projects that already have a window. Add `--yes`
 to close without asking, for a script or a keybinding.
+
+`roost reopen`, and each way to reopen above, also brings back a window for
+each project whose panes kept running without one: quit with **Keep
+Running**, or a window that crashed, with the session server on. The new
+window picks those panes up where they are.
 
 Run in a Roost pane, `roost close --all` closes that pane's window too, which
 ends its shell. So `roost close --all && roost reopen` never gets to the
@@ -449,7 +456,9 @@ an agent that needs you (󰂚), is working (●) or is done (✓). Left-click it
 list every Roost window with its project, branch, state and task, then click
 one to jump to it. Right-click jumps straight to the window that needs you. The list
 also has **Close all windows** (click twice) and **Reopen N closed windows**;
-after a close-all the widget shows ↺ and the count until you reopen.
+after a close-all the widget shows ↺ and the count until you reopen. A
+project whose panes run on without a window (Keep Running, or a crash) is
+counted there too, and listed with ↺: click it to open its window again.
 
 ```sh
 scripts/install-omarchy-widget.sh                           # add it to the bar
@@ -652,8 +661,12 @@ A service is an action that keeps running, such as a dev server. Add
   window. Agent, Shell and Editor panes then keep running through
   `Ctrl+Shift+Q` and through a crash, and the next window picks them up
   where they are: a running build, Neovim with unsaved edits, an agent
-  mid-answer. Quitting still ends them. See
-  [docs/session-server.md](docs/session-server.md).
+  mid-answer. Quit still ends them, but the Quit dialog (`Ctrl+Q`) then
+  also offers **Keep Running** (`Alt+K`): the window closes, and its agent,
+  shell and editor keep running until you open the project again, which
+  picks them up. Until then, `roost status --all` and the bar list the
+  project as running without a window, and `roost reopen` brings it back.
+  See [docs/session-server.md](docs/session-server.md).
 - **Layouts & recents** live in `~/.config/roost/` (one layout file per project,
   keyed by path).
 - **App id** is `dev.scottzirkel.Roost` (set so Roost never collides with a real

@@ -7,10 +7,12 @@ import qs.Commons as Commons
 
 // Roost on the Omarchy bar: every Roost window's agent state and what its
 // agent is working on, and a click to jump to one. Left click lists the
-// windows; right click jumps to the one that wants you most. The list also
+// windows; right click jumps to the one that wants you most. It also lists
+// the projects whose panes run on without a window (Keep Running in Roost's
+// Quit dialog, or a crash), and a click opens one again. The list also
 // closes every window at once and reopens them
 // (`roost close --all`, `roost reopen`), so the widget stays on the bar while
-// there are closed windows to bring back.
+// there are windows to bring back.
 //
 // The data comes from `roost status --all --watch`, which prints one line of
 // JSON now and again whenever any window changes. One long-running process,
@@ -26,6 +28,8 @@ BarWidget {
   property var windows: []
   // How many windows `roost close --all` saved for `roost reopen`.
   property int closed: 0
+  // [{ project, name }]: projects whose panes run on without a window.
+  property var kept: []
   property bool popupOpen: false
   // Close all takes two clicks: the first turns this on and asks again.
   property bool confirmClose: false
@@ -41,7 +45,7 @@ BarWidget {
     + (waiting > 0 ? "  󰂚 " + waiting : "")
     + (working > 0 ? "  ● " + working : "")
     + (finished > 0 ? "  ✓ " + finished : "")
-    + (closed > 0 ? "  ↺ " + closed : "")
+    + (closed + kept.length > 0 ? "  ↺ " + (closed + kept.length) : "")
 
   readonly property string tooltip: {
     var lines = []
@@ -50,6 +54,7 @@ BarWidget {
       var said = [stateWords(w.state), w.task || ""].filter(function(s) { return s !== "" }).join(": ")
       lines.push(title(w) + (w.branch ? " · " + w.branch : "") + (said ? " — " + said : ""))
     }
+    for (var k = 0; k < kept.length; k++) lines.push(kept[k].name + " — running without a window")
     if (closed > 0) lines.push(closed + " closed " + (closed === 1 ? "window" : "windows") + " to reopen")
     return lines.join("\n")
   }
@@ -65,6 +70,7 @@ BarWidget {
       var parsed = JSON.parse(line)
       windows = Array.isArray(parsed.windows) ? parsed.windows : []
       closed = Number(parsed.closed) > 0 ? Number(parsed.closed) : 0
+      kept = Array.isArray(parsed.kept) ? parsed.kept : []
     } catch (e) {
       // A line we can't read changes nothing; the next one will say.
     }
@@ -130,7 +136,18 @@ BarWidget {
     Util.execArgv([root.command, "reopen"])
   }
 
-  visible: windows.length > 0 || closed > 0
+  // A window for a project whose panes run on without one: it picks them up
+  // where they are. Through `roost reopen`, never a bare `roost`, whose
+  // launcher hangs up the process that started it.
+  function openKept(k) {
+    popupOpen = false
+    if (!k || !k.project) return
+    Util.execArgv([root.command, "reopen", k.project])
+  }
+
+  readonly property int toReopen: closed + kept.length
+
+  visible: windows.length > 0 || toReopen > 0
   implicitWidth: visible ? button.implicitWidth : 0
   implicitHeight: barSize
 
@@ -159,6 +176,7 @@ BarWidget {
     onExited: {
       root.windows = []
       root.closed = 0
+      root.kept = []
       restartTimer.restart()
     }
   }
@@ -278,11 +296,86 @@ BarWidget {
         }
       }
 
+      // Projects whose panes run on without a window. A click opens one.
+      Repeater {
+        model: root.kept
+
+        BorderSurface {
+          id: keptRow
+          required property var modelData
+
+          readonly property bool hovered: keptMouse.containsMouse
+          readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
+
+          width: list.width
+          height: keptInner.implicitHeight + Style.space(10)
+          radius: Style.spacing.labelGap
+          color: hovered ? Style.selectedFillFor(fg, Commons.Color.accent) : "transparent"
+          borderSpec: hovered ? Border.controlSpec("normal", fg, Commons.Color.accent) : Border.none()
+
+          Row {
+            id: keptInner
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: keptRow.borderLeft + Style.space(8)
+            anchors.rightMargin: keptRow.borderRight + Style.space(8)
+            spacing: Style.space(8)
+
+            Text {
+              textFormat: Text.PlainText
+              text: "↺"
+              color: keptRow.fg
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.body
+              width: Style.space(18)
+              horizontalAlignment: Text.AlignHCenter
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Column {
+              width: parent.width - Style.space(26)
+              spacing: Style.space(1)
+              anchors.verticalCenter: parent.verticalCenter
+
+              Text {
+                textFormat: Text.PlainText
+                text: keptRow.modelData.name || keptRow.modelData.project
+                color: keptRow.fg
+                font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                elide: Text.ElideRight
+                width: parent.width
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: "Running without a window · click to open"
+                color: Qt.darker(keptRow.fg, 1.5)
+                font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+                width: parent.width
+              }
+            }
+          }
+
+          MouseArea {
+            id: keptMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.openKept(keptRow.modelData)
+          }
+        }
+      }
+
       // Close every window, or bring back the ones closed that way.
       Repeater {
         model: [
           { key: "close", shown: root.windows.length > 0 },
-          { key: "reopen", shown: root.closed > 0 }
+          { key: "reopen", shown: root.toReopen > 0 }
         ]
 
         BorderSurface {
@@ -295,7 +388,7 @@ BarWidget {
             ? (root.confirmClose
               ? "Click again to close " + root.windows.length + (root.windows.length === 1 ? " window" : " windows")
               : "Close all windows")
-            : "Reopen " + root.closed + " closed " + (root.closed === 1 ? "window" : "windows")
+            : "Reopen " + root.toReopen + " closed " + (root.toReopen === 1 ? "window" : "windows")
 
           visible: modelData.shown
           width: list.width

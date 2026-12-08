@@ -455,6 +455,16 @@ pub const Workspace = struct {
         return self.t.editorInServer();
     }
 
+    /// See `Tree.keepable`.
+    pub fn keepable(self: *Workspace) tree.Tree.Keepable {
+        return self.t.keepable();
+    }
+
+    /// See `Tree.endPopupSessions`.
+    pub fn endPopupSessions(self: *Workspace) void {
+        self.t.endPopupSessions();
+    }
+
     /// Snapshot the Agent pane's terminal text into the scratchpad. Returns a
     /// status the caller can surface (ok / no agent / no scratchpad / empty).
     pub fn captureAgentToScratchpad(self: *Workspace) tree.Tree.CaptureResult {

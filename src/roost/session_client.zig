@@ -182,10 +182,12 @@ pub fn serverPid() ?i32 {
 }
 
 /// Take this window's server slot on `project`, and point the slot's window
-/// link at `window_sock`, this window's socket. A session's programs reach
-/// the window through the link (`ROOST_SOCK`), so their hooks still arrive
-/// after the window restarts with a new pid. Called when the window opens a
-/// project, before its panes are built.
+/// link at `window_sock`, this window's socket. The slot is its own after a
+/// reload, else one where a gone window's sessions wait (a crash, or Keep
+/// Running), else the first free one (`session_proto.pickSlot`). A
+/// session's programs reach the window through the link (`ROOST_SOCK`), so
+/// their hooks still arrive after the window restarts with a new pid.
+/// Called when the window opens a project, before its panes are built.
 pub fn claim(project: []const u8, window_sock: []const u8) void {
     if (!enabled) return;
     const runtime = runtimeDir();
@@ -206,26 +208,22 @@ pub fn claim(project: []const u8, window_sock: []const u8) void {
 
     const previous = key;
     key = null;
-    var slot: u8 = 0;
-    while (slot < proto.max_slots) : (slot += 1) {
-        const k = proto.serverKey(project, slot);
-        var link_buf: [256]u8 = undefined;
-        const link = proto.path(&link_buf, runtime, &k, "window") orelse return;
-        var target_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const n = c.readlink(link, &target_buf, target_buf.len);
-        const target: ?[]const u8 = if (n > 0) target_buf[0..@intCast(n)] else null;
-        if (!proto.claimable(target, c.getpid(), alive)) continue;
+    var slots: [proto.max_slots]proto.Slot = undefined;
+    for (&slots, 0..) |*s, i| s.* = slotState(runtime, &proto.serverKey(project, @intCast(i)));
+    if (proto.pickSlot(&slots)) |slot| {
+        const k = proto.serverKey(project, @intCast(slot));
         if (!linkTo(&k, window_sock)) return;
         key = k;
-        log.info("session server {s} (slot {d} on {s})", .{ &k, slot, project });
+        writeProject(&k, project);
+        log.info("session server {s} (slot {d} on {s}{s})", .{ &k, slot, project, if (slots[slot] == .waiting) ", where sessions wait" else "" });
         upgradeServer(&k);
-        break;
     } else log.warn("{d} windows already hold {s}'s session servers; Agent panes run as plain panes", .{ proto.max_slots, project });
 
     // A project switch: the old project's link would keep its slot taken.
     if (previous) |*old| if (key == null or !std.mem.eql(u8, old, &key.?)) {
         var old_buf: [256]u8 = undefined;
         if (proto.path(&old_buf, runtime, old, "window")) |p| _ = c.unlink(p);
+        if (proto.path(&old_buf, runtime, old, "project")) |p| _ = c.unlink(p);
     };
 }
 
@@ -244,6 +242,59 @@ fn upgradeServer(server: *const [16]u8) void {
     const path = buf[0..@intCast(n)];
     if (std.mem.endsWith(u8, path, " (deleted)")) return;
     request(server, .upgrade, path);
+}
+
+/// How a window opening a project sees the slot of server `k`.
+fn slotState(runtime: []const u8, k: *const [16]u8) proto.Slot {
+    var link_buf: [256]u8 = undefined;
+    const link = proto.path(&link_buf, runtime, k, "window") orelse return .taken;
+    var target_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = c.readlink(link, &target_buf, target_buf.len);
+    const target: ?[]const u8 = if (n > 0) target_buf[0..@intCast(n)] else null;
+    return switch (proto.holder(target, c.getpid(), alive)) {
+        .self => .own,
+        .other => .taken,
+        .nobody => .free,
+        .gone => if (answers(k)) .waiting else .free,
+    };
+}
+
+/// Whether the server `k` runs.
+fn answers(k: *const [16]u8) bool {
+    const fd = connect(k) orelse return false;
+    _ = c.close(fd);
+    return true;
+}
+
+/// Note which project the server `k` is for, so `roost status --all` and
+/// `roost reopen` can name it while its sessions wait for a window
+/// (`core/kept_windows.zig`).
+fn writeProject(k: *const [16]u8, project: []const u8) void {
+    var buf: [256]u8 = undefined;
+    const p = proto.path(&buf, runtimeDir(), k, "project") orelse return;
+    var tmp_buf: [256]u8 = undefined;
+    const tmp = proto.path(&tmp_buf, runtimeDir(), k, "project.new") orelse return;
+    const fd = c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o600));
+    if (fd < 0) return;
+    var rest = project;
+    while (rest.len > 0) {
+        const w = c.write(fd, rest.ptr, rest.len);
+        if (w <= 0) break;
+        rest = rest[@intCast(w)..];
+    }
+    _ = c.close(fd);
+    if (rest.len > 0 or c.rename(tmp, p) != 0) _ = c.unlink(tmp);
+}
+
+/// Let go of this window's slot as it quits, after `endAll`: its sessions
+/// are ending, so nothing waits there for a window, and the slot is free for
+/// the next one. Keep Running and a crash skip this, which is how the
+/// sessions they leave behind are found.
+pub fn release() void {
+    const k = current() orelse return;
+    var buf: [256]u8 = undefined;
+    if (proto.path(&buf, runtimeDir(), &k, "window")) |p| _ = c.unlink(p);
+    if (proto.path(&buf, runtimeDir(), &k, "project")) |p| _ = c.unlink(p);
 }
 
 fn alive(pid: i32) bool {

@@ -47,6 +47,7 @@ const detect = @import("core/agent_detect.zig");
 const claude_hooks = @import("core/claude_hooks.zig");
 const control = @import("core/control.zig");
 const resume_core = @import("core/resume.zig");
+const kept_windows = @import("core/kept_windows.zig");
 const handoff = @import("core/handoff.zig");
 const held_text = @import("core/held_text.zig");
 const reload_wait = @import("core/reload_wait.zig");
@@ -133,6 +134,9 @@ const AppContext = struct {
     /// close, which then proceeds. Also set when closing the last pane (the user
     /// already acted on it), so Ctrl+W doesn't double-prompt.
     quit_confirmed: bool = false,
+    /// Keep Running in the Quit dialog: the window closes, and its panes in
+    /// the session server keep running until the project opens again.
+    keep_sessions: bool = false,
     /// The pane the close prompt asked about, so confirming closes that pane
     /// even if focus moved meanwhile (focus follows the mouse).
     close_pane_id: ?u32 = null,
@@ -352,11 +356,12 @@ pub fn run(environ: std.process.Environ) !void {
     }
 
     // 4c. Opened from the desktop launcher with no Roost running, after
-    //     `roost close --all`: bring every closed window back, rather than
-    //     only the last project. `roost reopen` starts them; this process
-    //     exits without a window of its own.
+    //     `roost close --all`, or while panes kept running without their
+    //     window: bring every such window back, rather than only the last
+    //     project. `roost reopen` starts them; this process exits without a
+    //     window of its own.
     if (internal_os.launchedFromDesktop() and !projectInEnv() and !ipc.liveSiblingExists() and closedWindowCount(alloc) > 0) {
-        log.info("desktop launch after close-all: reopening the closed windows", .{});
+        log.info("desktop launch with windows to bring back: reopening them", .{});
         runRoostCli(alloc, &.{"reopen"});
         return;
     }
@@ -983,9 +988,18 @@ fn onWindowCloseRequest(_: *gtk.Window, app_ctx: *AppContext) callconv(.c) c_int
     stopActiveRuns();
     saveLayout(app_ctx);
     saveHistory(app_ctx);
-    // Quitting ends what runs in the window, as it would without the
-    // session server.
-    session_client.endAll();
+    if (app_ctx.keep_sessions) {
+        // Keep Running: the server keeps the layout's panes for the next
+        // window on this project, as after a crash. Pop-ups go, since no
+        // window would show them again.
+        log.info("quitting with Keep Running: the panes in the session server keep running", .{});
+        app_ctx.workspace.endPopupSessions();
+    } else {
+        // Quitting ends what runs in the window, as it would without the
+        // session server, and frees its slot.
+        session_client.endAll();
+        session_client.release();
+    }
     // Services get Ctrl+C and a few seconds to clean up, like in a terminal.
     services.stopAllBlocking();
     exitNow(app_ctx);
@@ -1013,14 +1027,23 @@ fn exitNow(app_ctx: *AppContext) noreturn {
 }
 
 /// The quit confirmation. Quit is the default, so Ctrl+Q then Enter quits;
-/// Close All Windows sits beside it for a restart, never the default.
+/// Close All Windows sits beside it for a restart, never the default. When
+/// panes run in the session server, Keep Running (Alt+K) closes the window
+/// and leaves them running for the next window on the project.
 fn confirmQuit(a: *AppContext) void {
-    const dialog = adw.AlertDialog.new(
-        "Quit Roost?",
-        "This closes the window and ends everything running in it. Close All Windows closes every Roost window, saving them so they can all be reopened.",
-    );
+    const keep = if (session_client.current() != null) a.workspace.keepable() else tree.Tree.Keepable{};
+    const plain = "This closes the window and ends everything running in it. Close All Windows closes every Roost window, saving them so they can all be reopened.";
+    var buf: [640]u8 = undefined;
+    const body: [:0]const u8 = if (keep.panes == 0) plain else std.fmt.bufPrintSentinel(
+        &buf,
+        "{s}Quit closes the window and ends everything running in it. Keep Running closes it but leaves {s} running until you open the project again. Close All Windows closes every Roost window, saving them so they can all be reopened.",
+        .{ busyWords(keep), keptWords(keep) },
+        0,
+    ) catch plain;
+    const dialog = adw.AlertDialog.new("Quit Roost?", body);
     dialog.addResponse("cancel", "Cancel");
     dialog.addResponse("closeall", "Close All Windows");
+    if (keep.panes > 0) dialog.addResponse("keep", "_Keep Running");
     dialog.addResponse("quit", "Quit");
     dialog.setResponseAppearance("quit", .destructive);
     dialog.setDefaultResponse("quit");
@@ -1028,11 +1051,40 @@ fn confirmQuit(a: *AppContext) void {
     dialog.choose(a.window.as(gtk.Widget), null, onQuitResponse, a);
 }
 
+/// What's busy in the panes Keep Running would keep, as the dialog's first
+/// sentence, or "".
+fn busyWords(keep: tree.Tree.Keepable) []const u8 {
+    if (keep.agent_working and keep.command) return "The agent is working, and a command is running in the Shell pane. ";
+    if (keep.agent_working) return "The agent is working. ";
+    if (keep.command) return "A command is running in the Shell pane. ";
+    return "";
+}
+
+/// What Keep Running keeps, by role: "the agent and the shell".
+fn keptWords(keep: tree.Tree.Keepable) []const u8 {
+    const a = keep.agent;
+    const s = keep.shell;
+    const e = keep.editor;
+    if (a and s and e) return "the agent, the shell and the editor";
+    if (a and s) return "the agent and the shell";
+    if (a and e) return "the agent and the editor";
+    if (s and e) return "the shell and the editor";
+    if (a) return "the agent";
+    if (s) return "the shell";
+    if (e) return "the editor";
+    return "its panes";
+}
+
 fn onQuitResponse(source: ?*gobject.Object, res: *gio.AsyncResult, data: ?*anyopaque) callconv(.c) void {
     const a: *AppContext = @ptrCast(@alignCast(data orelse return));
     const dialog = gobject.ext.cast(adw.AlertDialog, source orelse return) orelse return;
     const response = std.mem.span(dialog.chooseFinish(res));
-    if (std.mem.eql(u8, response, "quit")) doQuit(a) else if (std.mem.eql(u8, response, "closeall")) closeAllWindows(a);
+    if (std.mem.eql(u8, response, "quit")) {
+        doQuit(a);
+    } else if (std.mem.eql(u8, response, "keep")) {
+        a.keep_sessions = true;
+        doQuit(a);
+    } else if (std.mem.eql(u8, response, "closeall")) closeAllWindows(a);
 }
 
 // --- Close all / reopen -------------------------------------------------------
@@ -1044,7 +1096,9 @@ fn projectInEnv() bool {
     return v.len > 0;
 }
 
-/// How many windows `roost close --all` saved for `roost reopen`.
+/// How many windows `roost reopen` would open: those `roost close --all`
+/// saved, and those whose panes kept running in the session server after
+/// the window went (Keep Running, or a crash).
 fn closedWindowCount(alloc: std.mem.Allocator) usize {
     return closedWindowCountExcept(alloc, "");
 }
@@ -1054,10 +1108,18 @@ fn closedWindowCount(alloc: std.mem.Allocator) usize {
 fn closedWindowCountExcept(alloc: std.mem.Allocator, skip: []const u8) usize {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const path = resume_core.closedPath(arena.allocator(), sys.getenv("XDG_STATE_HOME"), sys.getenv("HOME")) orelse return 0;
+    const ar = arena.allocator();
+    const kept = kept_windows.list(ar, sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp", kept_windows.system) catch &.{};
+    var projects: std.ArrayListUnmanaged([]const u8) = .empty;
+    if (resume_core.closedPath(ar, sys.getenv("XDG_STATE_HOME"), sys.getenv("HOME"))) |path| {
+        for (resume_core.loadClosed(ar, path).windows) |w| projects.append(ar, w.project) catch {};
+    }
     var n: usize = 0;
-    for (resume_core.loadClosed(arena.allocator(), path).windows) |w| {
-        if (!std.mem.eql(u8, w.project, skip)) n += 1;
+    for (kept_windows.without(ar, projects.items, kept) catch projects.items) |p| {
+        if (!std.mem.eql(u8, p, skip)) n += 1;
+    }
+    for (kept) |k| {
+        if (!std.mem.eql(u8, k.project, skip)) n += 1;
     }
     return n;
 }
@@ -1159,19 +1221,21 @@ fn onCloseAllResponse(source: ?*gobject.Object, res: *gio.AsyncResult, data: ?*a
 }
 
 /// `win.reopen-closed`: open every window `roost close --all` saved that
-/// isn't open, each on its old workspace.
+/// isn't open, each on its old workspace, and a window for each project
+/// whose panes kept running without one.
 fn onReopenClosed(_: *gio.SimpleAction, _: ?*glib.Variant, a: *AppContext) callconv(.c) void {
     runRoostCli(a.alloc, &.{"reopen"});
 }
 
-/// The window menu is opening: Reopen is only live when there's a saved list.
+/// The window menu is opening: Reopen is only live when there's something
+/// to reopen.
 fn onWindowMenuShow(_: *gtk.Widget, a: *AppContext) callconv(.c) void {
     const action = a.window.as(gio.ActionMap).lookupAction("reopen-closed") orelse return;
     const simple = gobject.ext.cast(gio.SimpleAction, action) orelse return;
     simple.setEnabled(@intFromBool(closedWindowCountExcept(a.alloc, a.current.path) > 0));
 }
 
-/// Accept handler for the quit confirmation: authorize the close and re-issue/// Accept handler for the quit confirmation: authorize the close and re-issue
+/// Accept handler for the quit confirmation: authorize the close and re-issue
 /// it. The re-issued close-request sees `quit_confirmed` and tears down.
 fn doQuit(a: *AppContext) void {
     a.quit_confirmed = true;
@@ -5506,7 +5570,8 @@ fn presentChooser(a: *AppContext) void {
     dialog.addResponse("newwin", "New Window");
     dialog.addResponse("open", "Open Folder…");
     dialog.addResponse("new", "New Worktree…");
-    // After `roost close --all`: bring them all back. Never the default.
+    // After `roost close --all`, or with panes kept running without their
+    // window: bring them all back. Never the default.
     const closed = closedWindowCountExcept(alloc, cur);
     if (closed > 0) {
         var label_buf: [64]u8 = undefined;

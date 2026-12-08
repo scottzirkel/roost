@@ -4,7 +4,8 @@ Status: the prototype is built, for Agent, Shell and Editor panes, behind
 the `session-server` setting, which is off by default. It met every go/no-go
 measure (see [The prototype](#the-prototype)), and the go-ahead for the next
 steps came on 2026-12-07. Since 2026-12-08 a reload also moves the server
-onto the new build (see [Moving to a new build](#moving-to-a-new-build)).
+onto the new build (see [Moving to a new build](#moving-to-a-new-build)),
+and the Quit dialog offers Keep Running (see [Keep Running](#keep-running)).
 What's left is in the [Plan](#plan).
 
 ## The problem
@@ -140,20 +141,20 @@ Never both, or the program reads two answers.
 
 - **The program exits:** the session ends, and the relay exits with its code.
 - **You close a pane:** the window tells the server to end that session.
-- **You quit the window:** its sessions end, as today. When something is
-  still running, the Quit dialog also offers Keep Running, and opening the
-  project again attaches to the sessions it kept (decided 2026-12-07).
-  Ending is the default because a kept session is invisible: an agent
-  mid-task keeps spending tokens, and a dev server keeps its port. Keeping
-  them doesn't help a reboot, which ends every process anyway; Shell text
-  and agent resume cover that.
+- **You quit the window:** its sessions end, as today. When it has panes in
+  the server, the Quit dialog also offers Keep Running, and opening the
+  project again attaches to the sessions it kept (decided 2026-12-07, built
+  2026-12-08). Ending is the default because a kept session is invisible:
+  an agent mid-task keeps spending tokens, and a dev server keeps its port.
+  Keeping them doesn't help a reboot, which ends every process anyway;
+  Shell text and agent resume cover that.
 - **Reload or crash:** the relay dies with the window, which only detaches.
   The sessions keep running.
 - **Nobody reopens the project** after a crash, or after Keep Running: the
-  sessions keep running until it's reopened or the machine restarts, with no timer, since a timer would end
-  work silently. `roost status --all` and the bar count the windows waiting
-  to be reopened, the way they count closed windows today (decided
-  2026-12-07).
+  sessions keep running until it's reopened or the machine restarts, with
+  no timer, since a timer would end work silently. `roost status --all` and
+  the bar list the windows waiting to be reopened, and count them with the
+  closed windows (decided 2026-12-07, built 2026-12-08).
 - **The machine restarts:** every session ends, server included. No design
   keeps a process alive through a restart. What comes back is the layout,
   each agent's conversation (resume), and, if saved to disk, each pane's
@@ -175,6 +176,9 @@ before.
   window falls more than 4 MiB behind, the server stops reading the
   program's output until it catches up, which slows the program the way a
   slow terminal does. The server exits once its last session ends.
+- **`core/kept_windows.zig`:** finds the windows that are gone while their
+  sessions run on, for `roost status --all`, `roost reopen` and the bar.
+  Plain std, with tests.
 - **`core/session_state.zig`:** what the server hands to a new build of
   itself when it upgrades in place (see
   [Moving to a new build](#moving-to-a-new-build)). Plain std, with tests.
@@ -208,12 +212,19 @@ a slot number. Its files live in `$XDG_RUNTIME_DIR/roost-sessions/`, a 0700
 folder: `<name>.sock`, `.log`, `.lock`, and `.window`, a link to the window's
 own socket.
 
-When a window opens a project, it takes the first slot whose `.window` link
-is missing, points at itself, or points at a window that has died. A
-reload keeps the window's pid, so it gets its own slot back. A window
-started after a crash gets the dead window's slot, and with it the server
-and its sessions. A second window open on the same folder finds slot 0 held
-by a live window and takes slot 1, so it gets its own server. Each session
+When a window opens a project, it takes its own slot, then one whose
+`.window` link points at a window that has died while its server still
+answers, then the first slot no window holds (`pickSlot` in
+`core/session_proto.zig`). A reload keeps the window's pid, so it gets its
+own slot back. A window started after a crash, or after Keep Running, gets
+the dead window's slot, and with it the server and its sessions, even when
+a lower slot came free meanwhile. A second window open on the same folder
+finds slot 0 held by a live window and takes slot 1, so it gets its own
+server. The window also writes its project folder to `<name>.project`, since
+the server's name is a hash, so `roost status --all` can name the project
+while its sessions wait. A window that quits ends its sessions, then removes
+its `.window` link and `.project` file, so its slot is free and its server
+isn't listed while it ends them. Each session
 is named by its pane's id, which the layout file now keeps for these panes
 (`"pane"` on the leaf), and the layout is saved as soon as the window opens.
 
@@ -265,6 +276,39 @@ closing it ends nothing.
   since both keep running.
 - **New panes:** adding or closing a pane in the server saves the layout
   within 600 ms, so a window started after a crash knows its sessions.
+
+### Keep Running
+
+The Quit dialog offers Keep Running (`Alt+K`) when the window has panes in
+the server. It names what they are (the agent, the shell, the editor) and
+says first what's busy: the agent in a turn, or a command in the Shell pane.
+Quit stays the default.
+
+Keep Running quits the way a crash does, on purpose: the window saves its
+layout and Shell text, stops its actions and services as on any quit, and
+exits without sending `end_all`. Its `.window` link stays, pointing at a
+window that's gone, which is how its sessions are found. Pop-ups in the
+server are ended first, since the layout doesn't keep them and no window
+would show them again.
+
+The sessions are then listed until a window picks them up:
+
+- **`roost status --all`** prints `↺ <project> — running without a window`,
+  and its JSON gets `"kept": [{"project", "name"}]`
+  (`core/kept_windows.zig`). A server is listed when its socket answers and
+  its `.window` link names a window that has died. The check connects
+  without blocking, so a bar asking every second never hangs on a busy
+  server.
+- **The bar** counts them with the closed windows under ↺, and lists each
+  one. A click runs `roost reopen <folder>`.
+- **`roost reopen`** opens a window for each, even when the project has
+  another window open, since the new window takes the slot where they wait.
+  With a folder, it opens only that one.
+- **The window menu, the project chooser and a desktop launch** count them
+  with the closed windows, so Reopen brings them back too.
+
+Opening the project any other way, such as `cd && roost`, picks them up as
+well.
 
 ### Moving to a new build
 
@@ -365,6 +409,18 @@ run. Re-exec in place has neither problem.
   Shell pane, an upgrade took 180 ms, including the check of the new build.
   An upgrade to `/bin/false` was refused and the server kept running, and a
   missing path was ignored. Quit still ended every program and the server.
+- **Keep Running:** in a window on Xvfb (2026-12-08, debug build), with a
+  stand-in agent counting in the Agent pane and `sleep 300` in the Shell
+  pane. Ctrl+Q showed Keep Running, said a command was running and named
+  the agent and the shell, and Alt+K closed the window. The server, the
+  agent and `sleep` kept running, and `roost status --all` listed the
+  project, in text and JSON. `roost reopen`, and `roost reopen <folder>`,
+  opened a window that attached to the same processes. Quit from there
+  ended them, the server exited, and its `.window` and `.project` files
+  were gone. After `kill -9` of a window the project was listed too. With
+  two windows on one folder, Keep Running in the second (slot 1) and Quit
+  in the first (slot 0), the reopened window took slot 1, where the
+  sessions waited.
 
 ### Known gaps
 
@@ -372,7 +428,16 @@ run. Re-exec in place has neither problem.
   layout, so no later window would find its session. A pane floated out of
   the layout into a pop-up stays in the server, so after a crash its
   session waits there until the window quits.
-- **No Keep Running yet:** quitting always ends the window's sessions.
+- **Keep Running keeps only the server's panes.** Actions and services stop
+  as on any quit, since they're the window's own children. Git and Files
+  panes end too.
+- **A kept agent's state is unknown until a window shows it again:** its
+  hooks report to the window's link, which leads nowhere meanwhile, so
+  `roost status --all` can't say whether it's working or waiting for you.
+  Program status from the server's copy of the screen would fix that (see
+  the [Plan](#plan)).
+- **A server started by a window from before 2026-12-08** has no
+  `.project` file, so `roost status --all` doesn't list it after a crash.
 - **`roost reload` still waits** for agents to be free, though they now
   survive it.
 - **An upgrade loses what a snapshot loses:** Kitty graphics images and
@@ -461,7 +526,8 @@ default. It's a go when all of these hold:
 **Then**, if it's a go:
 
 1. Shell and Editor panes, with Ghostty's shell integration (done
-   2026-12-07); Keep Running in the Quit dialog; pop-up panes.
+   2026-12-07); Keep Running in the Quit dialog (done 2026-12-08); pop-up
+   panes.
 2. Program status and state from the mirror; drop the reload wait for
    agents too.
 3. Server upgrades, so a reload also moves the sessions onto the new

@@ -43,7 +43,7 @@ usage: roost                 open a Roost window for the current folder
        roost shell "CMD"     run a command in the Shell pane, --wait for its result
        roost send TO "MSG"   send a message to another agent, here or in another window
        roost close --all     close every window, saving them for reopen
-       roost reopen          bring back the windows close --all closed
+       roost reopen [DIR]    bring back closed windows, and panes kept running
        roost reload [--all]  restart into the latest build, once nothing is running
 
 Opening a window closes the terminal you ran it from. Other arguments

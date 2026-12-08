@@ -1206,6 +1206,60 @@ pub const Tree = struct {
         return busy;
     }
 
+    /// What Keep Running in the Quit dialog would leave running: how many
+    /// of the layout's panes run in the session server, and what in them is
+    /// busy.
+    pub const Keepable = struct {
+        panes: usize = 0,
+        /// Which roles those panes have.
+        agent: bool = false,
+        shell: bool = false,
+        editor: bool = false,
+        /// An agent is in a turn, or asking you something.
+        agent_working: bool = false,
+        /// A Shell pane is running a command.
+        command: bool = false,
+    };
+
+    pub fn keepable(self: *Tree) Keepable {
+        var k: Keepable = .{};
+        var it = self.panes.leaves();
+        while (it.next()) |n| {
+            const leaf = &n.leaf;
+            if (!leaf.live) continue;
+            const term = switch (leaf.view.pane) {
+                .terminal => |*t| t,
+                .scratchpad => continue,
+            };
+            if (!term.hasLiveProcess()) continue;
+            k.panes += 1;
+            switch (leaf.role) {
+                .agent => {
+                    k.agent = true;
+                    if (leaf.agent.state == .working or leaf.agent.state == .blocked) k.agent_working = true;
+                },
+                .shell => {
+                    k.shell = true;
+                    if (!term.atPrompt()) k.command = true;
+                },
+                .editor => k.editor = true,
+                else => {},
+            }
+        }
+        return k;
+    }
+
+    /// End the sessions of pop-ups in the session server, as the window
+    /// quits with Keep Running: the layout doesn't keep pop-ups, so no later
+    /// window would show them.
+    pub fn endPopupSessions(self: *Tree) void {
+        const server = &(self.server orelse return);
+        for (self.panes.popups.values) |p| {
+            const n = p orelse continue;
+            if (n.leaf.live) session_client.end(server, n.leaf.id);
+        }
+    }
+
     /// Every Shell pane in `dir` ("" for the project's folder) with a
     /// terminal, in tree order, as `roost shell` picks from them
     /// (`shell_run.pick`). Fills `buf`; the caller marks the ones a command
