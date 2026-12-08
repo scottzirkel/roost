@@ -648,7 +648,9 @@ default. It's a go when all of these hold:
    (done 2026-12-08); an agent's state from the mirror's screen, so a kept
    agent's state is known without a window (done 2026-12-08).
 3. Server upgrades, so a reload also moves the sessions onto the new
-   build (done 2026-12-08, by re-exec in place). Then the Mac app, as a
+   build (done 2026-12-08, by re-exec in place).
+4. On by default, after a week of daily use in real windows (planned
+   2026-12-08; see [ROADMAP](../ROADMAP.md)). Then the Mac app, as a
    client.
 
 ## Screen history after a restart

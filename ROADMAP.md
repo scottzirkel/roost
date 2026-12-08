@@ -5,7 +5,7 @@ things work lives in [docs/architecture.md](docs/architecture.md).
 
 Last updated 2026-12-08.
 
-## Now: panes that outlive the window
+## Now: panes that outlive the window, on by default
 
 With `session-server = true` in the config (off by default while it's a
 prototype), Agent, Shell and Editor panes run in a small server per window,
@@ -26,6 +26,19 @@ measure, with real Claude Code, and got the go-ahead on 2026-12-07: see
 [docs/session-server.md](docs/session-server.md#the-prototype). The Mac app
 would become a client of that server. Keep it local: Moe already reaches
 agents from a phone or another computer.
+
+Every planned piece is built, but only test windows have run it. Before the
+Mac work builds on it, it should be the default.
+
+- [ ] Use it daily for a week: add `session-server = true` to your own
+      config, reload each window, and note what breaks or feels different.
+      Fix those first.
+- [ ] Turn it on by default (from about 2026-12-15, after that week): flip
+      the default in `config.zig`, keep `session-server = false` as the way
+      out, and stop calling it a prototype in the README, the docs and the
+      setting's comment. Decide then whether any of the known gaps in
+      [docs/session-server.md](docs/session-server.md#known-gaps) has to be
+      closed first.
 
 ## Later: macOS
 
