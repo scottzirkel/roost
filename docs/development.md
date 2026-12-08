@@ -226,6 +226,13 @@ move the copy over it (`cp $BIN $BIN.new && mv $BIN.new $BIN`), or
   runs `roost shell` and `roost open` from lines the test appends to a file
   drives the Shell and Editor panes without typing into the window, and
   passes the check that only the window's own panes may send those.
+- **Try a server change in a test window first.** A reload now runs the
+  new server code under the programs already running. The server checks
+  only that the new build starts and reads its state, not that it keeps
+  working, so a build that crashes while taking over ends every program in
+  that window, an agent mid-answer included. With `session-server = true`
+  in your own windows, test a change to the server in an isolated instance
+  before `roost reload --all`.
 - **Upgrade:** build A, open a window, and start a loop in its Shell pane.
   Build B with a change you can see, such as an extra line in the server's
   log, move it over A's binary as above, and run `roost reload`. The server
