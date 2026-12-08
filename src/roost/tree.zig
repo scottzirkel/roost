@@ -1510,8 +1510,18 @@ pub const Tree = struct {
     /// working). `pane` is the sender's `ROOST_PANE`; `Panes.reportStatus`
     /// picks the pane it means and records the event, so screen reading stops
     /// second-guessing it.
-    pub fn setAgentStatus(self: *Tree, pane: ?u32, status: AgentStatus) void {
-        const node = self.panes.reportStatus(pane, status) orelse return;
+    ///
+    /// Returns whether an Agent pane took it.
+    pub fn setAgentStatus(self: *Tree, pane: ?u32, status: AgentStatus) bool {
+        const node = self.panes.reportStatus(pane, status) orelse return false;
+        refreshAgentLabel(&node.leaf);
+        return true;
+    }
+
+    /// The program in Agent pane `pane` took back what it said it was
+    /// doing: read its screen again. See `Panes.forgetStatus`.
+    pub fn forgetAgentStatus(self: *Tree, pane: u32) void {
+        const node = self.panes.forgetStatus(pane) orelse return;
         refreshAgentLabel(&node.leaf);
     }
 

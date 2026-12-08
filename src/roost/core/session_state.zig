@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const program_status = @import("program_status.zig");
 
 /// The format this build writes.
 pub const format: u16 = 1;
@@ -63,6 +64,9 @@ pub const Session = struct {
     screen: Blob = .{},
     /// Keystrokes the program hasn't read yet.
     to_pty: Blob = .{},
+    /// What the program said it's doing (OSC 7501), record by record. A
+    /// build from before 2026-12-08 leaves it out.
+    status: []const program_status.Record = &.{},
 };
 
 /// A connection: a relay, or a window's request.
@@ -159,7 +163,10 @@ test "state round-trips, blobs included" {
     const screen = "\x1b[2J\x1b[1;1Hhello\n\xff\x00world";
     const sessions = [_]Session{
         .{ .name = "3", .pid = 100, .master = 7, .cols = 120, .rows = 32, .window_pid = 50, .at_prompt = true, .screen = try w.add(a, screen), .to_pty = try w.add(a, "ls\r") },
-        .{ .name = "4", .pid = 101, .master = -1, .cols = 80, .rows = 24, .kill_at = 1_765_000_000_000 },
+        .{ .name = "4", .pid = 101, .master = -1, .cols = 80, .rows = 24, .kill_at = 1_765_000_000_000, .status = &.{
+            .{ .state = .working, .seq = 2 },
+            .{ .id = "deploy/us", .state = .blocked, .kind = .auth, .msg = "Log in", .seq = 3 },
+        } },
     };
     const clients = [_]Client{
         .{ .fd = 9, .session = "3", .out = try w.add(a, "queued") },
@@ -181,6 +188,14 @@ test "state round-trips, blobs included" {
     try testing.expectEqualStrings("ls\r", p.blob(st.sessions[0].to_pty).?);
     try testing.expectEqual(@as(?i64, 1_765_000_000_000), st.sessions[1].kill_at);
     try testing.expectEqualStrings("", p.blob(st.sessions[1].screen).?);
+    try testing.expectEqual(@as(usize, 0), st.sessions[0].status.len);
+    const status = st.sessions[1].status;
+    try testing.expectEqual(@as(usize, 2), status.len);
+    try testing.expectEqual(program_status.State.working, status[0].state);
+    try testing.expectEqualStrings("deploy/us", status[1].id);
+    try testing.expectEqual(program_status.Kind.auth, status[1].kind.?);
+    try testing.expectEqualStrings("Log in", status[1].msg);
+    try testing.expectEqual(@as(u64, 3), status[1].seq);
     try testing.expectEqualStrings("3", st.clients[0].session.?);
     try testing.expectEqualStrings("queued", p.blob(st.clients[0].out).?);
     try testing.expect(st.clients[1].session == null);

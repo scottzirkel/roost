@@ -479,8 +479,9 @@ What each pane runs is plain data too: the Agent pane's resume command
 
 Roost tracks each Agent pane's state: working (●), needs you (🔔), done (✓) or
 idle. The window title starts with whichever state most wants you, so the
-taskbar shows it too. State comes from two sources. Hooks always win; screen
-reading only fills the gaps.
+taskbar shows it too. State comes from three sources. Hooks and the agent's
+own program status reports rank together, and whichever reported last
+shows; screen reading only fills the gaps.
 
 ### Hooks
 
@@ -731,17 +732,58 @@ tools:
 Rules were written from what each tool shows on screen, not copied from herdr,
 which is Apache-2.0 while Roost is MIT.
 
-### Program status (OSC 7501): not read yet
+### Program status (OSC 7501)
 
-The program status protocol lets a program report idle, working, waiting,
-finished or failed with an escape code. Roost can't see it yet. Ghostty
+The [program status protocol](https://www.superlogical.com/rex/docs/build/program-status)
+lets a program report idle, working, done, blocked (with what it needs:
+permission, an answer or a login) or error with an escape code. Ghostty
 1.4.0's app parses it and drops it: termio's `StreamHandler` lists
-`program_status` as unimplemented, and nothing stores it. Only
-libghostty-vt's own terminal (`stream_terminal.zig`) hands it to a callback.
-The only in-process tap is Ghostty's inspector, which slows output to a byte
-at a time. So reading it waits for the
-[session server](session-server.md), whose prototype is built on
-libghostty-vt but doesn't read it yet, or for Ghostty to pass it to apps. Recheck when bumping Ghostty.
+`program_status` as unimplemented. Only libghostty-vt's own terminal
+(`stream_terminal.zig`) hands it to a callback, so Roost reads it in the
+[session server](session-server.md), whose copy of each screen is that
+terminal. Panes outside the server never see it. Recheck when bumping
+Ghostty.
+
+- **The server keeps the records** (`core/program_status.zig`), as the
+  specification asks: one per id, each report replacing its record whole,
+  `clear` removing a record and those beneath it, a full reset removing all,
+  and a new shell prompt (OSC 133;A) dropping working and blocked ones. It
+  keeps 64 a pane, dropping the least recently reported past that, and only
+  the state, the kind and the message. An agent that stops with an error
+  leaves no process for the server to see end, so the pane's restart
+  question clears its records itself (`tty_reset` in `core/resume.zig`).
+- **One state per pane.** Anything blocked wins, then anything working, then
+  error, done and idle. Working beats done so a pane reads done only once
+  nothing in it runs, since held text goes in when an agent is done. The
+  newest report in the winning state gives the message.
+- **The server tells the window on a change** with a `program-status`
+  request on the window's socket, through the link it renews
+  (`core/control.zig`), connecting without waiting and not reading the
+  reply. A burst of reports in one read costs one message, and a message
+  while working or idle isn't part of the state, so progress text sends
+  nothing. A window that isn't there misses it.
+- **A window that attaches hears it again,** marked as a replay, after a
+  reload, a crash or Keep Running: its badges start over, and the replay
+  sets the badge without a popup. A server upgrade carries the records over
+  (`core/session_state.zig`).
+- **It ranks with hooks.** The window sets the Agent pane's badge through
+  the same `reportStatus` as a hook, which stops screen reading for the
+  pane. blocked is needs you, and error shows as done. A program that clears
+  everything sends the pane back to screen reading. Reports from other panes
+  are ignored, popups included: only Agent panes have a badge.
+- **Popups,** for blocked, done and error, carry the program's message,
+  else a stock line. The specification asks for a limit on what a report
+  causes outside the terminal, so it's at most one popup every 2 s per
+  window; the badge still changes. The message is untrusted, so
+  `displayText` drops control, bidi and invisible formatting characters
+  before it's shown.
+- **The support query** (`OSC 7501 ; ?`) gets the mirror's answer even while
+  a window is attached, since Ghostty's app doesn't answer it. Every other
+  query is answered by only one of them (see
+  [Terminal queries](session-server.md#terminal-queries)).
+- **Not used yet:** a record's `title`, `app` and `progress`. The root
+  record's title could name the task in `roost status` for agents whose
+  terminal title doesn't.
 
 ## Wired actions
 

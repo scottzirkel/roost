@@ -32,6 +32,11 @@
 //! later. `run` and `shell` are taken only from processes running inside
 //! this window (`core/caller.zig`).
 //!
+//! `program-status` comes from the window's session server: what a program
+//! said it's doing with OSC 7501 (`core/program_status.zig`), which only the
+//! server's copy of the screen reads. It sets an Agent pane's badge like a
+//! hook, and raises a popup for news, at most one every two seconds.
+//!
 //! Hook names feed `claude_hooks.Liveness`: when the hooks that do run say one
 //! that's installed never has, the server warns once with a notification.
 //!
@@ -63,6 +68,7 @@ const agent_msg = @import("core/agent_msg.zig");
 const held_text = @import("core/held_text.zig");
 const caller = @import("core/caller.zig");
 const session_client = @import("session_client.zig");
+const program_status = @import("core/program_status.zig");
 
 const log = std.log.scoped(.roost_ipc);
 
@@ -108,6 +114,10 @@ pub const Server = struct {
     /// Set once the hooks-look-wrong notification has been shown, so it shows
     /// once per window rather than on every hook after.
     warned_hooks: bool = false,
+    /// When a program's status report last raised a popup, in ms. The
+    /// specification asks for a limit on what a report causes outside the
+    /// terminal, so a program flipping states can't flood the desktop.
+    status_popup_ms: i64 = 0,
     /// Answers the requests that need more than the workspace. Null until
     /// `run` wires it, like `project`.
     host: ?Host = null,
@@ -468,6 +478,10 @@ pub const Server = struct {
                 const stop = self.workspace.agentStopped(s.pane);
                 try (control.Reply{ .text = stop.session, .heard = stop.heard }).write(w);
             },
+            .program_status => |p| {
+                self.programStatus(p);
+                try (control.Reply{ .ok = true }).write(w);
+            },
             .invalid => |why| try (control.Reply{ .@"error" = why }).write(w),
             .output, .actions, .run, .open, .shell, .close, .reload, .handoff_save, .pr, .pr_draft => unreachable, // answered by the host
         }
@@ -547,7 +561,7 @@ pub const Server = struct {
         }
 
         // Update the sender's Agent-pane badge for every event that sets one.
-        if (statusOf(msg.event)) |status| self.workspace.setAgentStatus(msg.pane, status);
+        if (statusOf(msg.event)) |status| _ = self.workspace.setAgentStatus(msg.pane, status);
         if (msg.session.len > 0) self.workspace.setAgentSession(msg.pane, msg.session);
 
         // Notify (+ optional sound) for the attention-worthy events only. An
@@ -564,6 +578,30 @@ pub const Server = struct {
                 self.playSound("complete");
             },
         }
+    }
+
+    /// What the program in a pane says it's doing, from the session server.
+    /// It ranks with hooks: the badge shows whichever reported last, and
+    /// screen reading stops for the pane. Only Agent panes have a badge, so
+    /// a report from any other pane changes nothing, popups included: a
+    /// build in a Shell pane finishing is no agent news.
+    fn programStatus(self: *Server, p: control.Request.ProgramStatus) void {
+        log.info("program status: pane {d} {s}{s}", .{ p.pane, if (p.state) |st| @tagName(st) else "cleared", if (p.replay) " (again)" else "" });
+        const state = p.state orelse return self.workspace.forgetAgentStatus(p.pane);
+        const status: layout.AgentStatus = switch (state) {
+            .idle => .idle,
+            .working => .working,
+            .blocked => .needs_input,
+            .done, .@"error" => .done,
+        };
+        if (!self.workspace.setAgentStatus(p.pane, status) or p.replay) return;
+        const pop = program_status.popup(p.summary()) orelse return;
+        const now = sys.milliTimestamp();
+        if (now - self.status_popup_ms < 2000) return;
+        self.status_popup_ms = now;
+        var body_buf: [512]u8 = undefined;
+        self.notify(pop.title, program_status.displayText(&body_buf, pop.body));
+        self.playSound(pop.sound);
     }
 
     /// Say once per window that the Claude Code hooks look wrong. Its own

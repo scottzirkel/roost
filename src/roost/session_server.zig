@@ -18,6 +18,13 @@
 //! It has no GTK and none of Ghostty's app code: only the terminal core and
 //! the pty helper.
 //!
+//! The mirror also reads what each program says it's doing (program status,
+//! OSC 7501), which Ghostty's app drops. The server keeps each session's
+//! records (`core/program_status.zig`) and tells the window when their
+//! rollup changes, with a `program-status` request on the window's socket
+//! (`core/control.zig`), so a program's own report sets its Agent pane's
+//! badge, as a hook's does.
+//!
 //! When its window runs a newer build, the server upgrades in place: it
 //! re-execs into that build with the same pid, so the programs stay its
 //! children, and keeps its socket, ptys and connections open across the exec.
@@ -37,6 +44,8 @@ const ptypkg = @import("../pty.zig");
 const Pty = ptypkg.Pty;
 const proto = @import("core/session_proto.zig");
 const state = @import("core/session_state.zig");
+const program_status = @import("core/program_status.zig");
+const control = @import("core/control.zig");
 const sys = @import("core/sys.zig");
 
 const log = std.log.scoped(.roost_server);
@@ -93,6 +102,13 @@ const Session = struct {
     /// Where its raw output is copied, for test recordings
     /// (`ROOST_SESSION_RECORD`), or -1.
     record_fd: posix.fd_t = -1,
+    /// What the program said it's doing (OSC 7501), record by record.
+    status: program_status.Records = .{},
+    /// The rollup of `status` the window last heard (`Summary.key`), so it
+    /// hears only changes.
+    status_sent: u64 = 0,
+    /// `status` changed while the mirror read the program's output.
+    status_changed: bool = false,
 
     fn fromHandler(h: *Handler) *Session {
         const stream: *terminal.TerminalStream = @fieldParentPtr("handler", h);
@@ -111,6 +127,7 @@ const Session = struct {
         self.stream.deinit();
         self.term.deinit(alloc);
         self.to_pty.deinit(alloc);
+        self.status.deinit(alloc);
         alloc.free(self.name);
         alloc.destroy(self);
     }
@@ -568,6 +585,8 @@ fn hello(srv: *Server, cl: *Client, payload: []const u8) void {
     snapshot(&s.term, &s.stream, &aw.writer) catch return cl.kill();
     proto.appendOutput(&cl.out, alloc, aw.written()) catch return cl.kill();
     log.info("session {s}: replayed {d} bytes", .{ s.name, aw.written().len });
+    // The window's badge starts over after a reload or a crash.
+    tellStatus(s, true);
     // Programs redraw on a size change. With the same size, the kernel
     // sends no SIGWINCH, so nudge them.
     if (!same_size or s.master < 0) return;
@@ -673,12 +692,15 @@ fn start(h: proto.Hello, size: proto.Size) !*Session {
     return s;
 }
 
-/// Have the mirror answer the program's questions (see `onWritePty`).
+/// Have the mirror answer the program's questions (see `onWritePty`), and
+/// read its status reports and its shell's prompts (`onProgramStatus`).
 fn answerQueries(s: *Session) void {
     s.stream.handler.effects.write_pty = &onWritePty;
     s.stream.handler.effects.device_attributes = &onDeviceAttributes;
     s.stream.handler.effects.xtversion = &onXtversion;
     s.stream.handler.effects.size = &onSize;
+    s.stream.handler.effects.program_status = &onProgramStatus;
+    s.stream.handler.effects.semantic_prompt = &onSemanticPrompt;
 }
 
 /// A new mirror for a session of `size`.
@@ -772,6 +794,7 @@ fn output(s: *Session, bytes: []const u8) void {
     if (s.record_fd >= 0) _ = c.write(s.record_fd, bytes.ptr, bytes.len);
     s.stream.nextSlice(bytes);
     if (s.client) |cl| proto.appendOutput(&cl.out, alloc, bytes) catch cl.kill();
+    if (s.status_changed) tellStatus(s, false);
 }
 
 fn flushPty(s: *Session) void {
@@ -1022,6 +1045,7 @@ fn writeState(srv: *Server) !posix.fd_t {
             .record_fd = s.record_fd,
             .screen = try w.add(alloc, aw.written()),
             .to_pty = try w.add(alloc, s.to_pty.items),
+            .status = s.status.items.items,
         };
     }
     var clients: std.ArrayListUnmanaged(state.Client) = .empty;
@@ -1165,6 +1189,9 @@ fn restoreSession(ss: state.Session, screen: []const u8, to_pty: []const u8) !*S
     s.stream.nextSlice(screen);
     answerQueries(s);
     try s.to_pty.appendSlice(alloc, to_pty);
+    // The window heard these from the old build already.
+    try s.status.restore(alloc, ss.status);
+    s.status_sent = s.status.summary().key();
     setCloseOnExec(s.master, true);
     setCloseOnExec(s.record_fd, true);
     // The snapshot has no prompt marks, so the new copy of the screen can't
@@ -1202,10 +1229,97 @@ fn dropClient(cl: *Client) void {
 /// The mirror answers the program's questions (its cursor position, the
 /// terminal's type) only while no window is attached. An attached window's
 /// own terminal answers them, and two answers would confuse the program.
+///
+/// Except whether program status is supported (`OSC 7501 ; ?`): Ghostty's
+/// app doesn't answer that, so the mirror always does, since it's what
+/// reads the reports. Recheck when bumping Ghostty.
 fn onWritePty(h: *Handler, data: []const u8) void {
     const s = Session.fromHandler(h);
-    if (s.client != null) return;
+    if (s.client != null and !std.mem.startsWith(u8, data, "\x1b]7501;")) return;
     s.to_pty.appendSlice(alloc, data) catch {};
+}
+
+// --- Program status ---------------------------------------------------------------
+
+/// The program sent a status report (OSC 7501), already checked against the
+/// specification by libghostty-vt. Its text lives only for this call, and
+/// `Records.apply` copies what it keeps. The window hears once the mirror
+/// has read the rest of the output (`output`), so a burst of reports costs
+/// one message.
+fn onProgramStatus(h: *Handler, report: terminal.osc.Command.ProgramStatus.Report) void {
+    const s = Session.fromHandler(h);
+    var msg_buf: [terminal.osc.program_status.max_msg_bytes]u8 = undefined;
+    var msg: std.Io.Writer = .fixed(&msg_buf);
+    report.writeText(.msg, &msg) catch {};
+    const r: program_status.Report = .{
+        .id = report.readOption(.id) orelse "",
+        .state = switch (report.state) {
+            .idle => .idle,
+            .working => .working,
+            .done => .done,
+            .blocked => .blocked,
+            .@"error" => .@"error",
+            .clear => null,
+        },
+        .kind = if (report.readOption(.kind)) |k| switch (k) {
+            .permission => .permission,
+            .question => .question,
+            .auth => .auth,
+        } else null,
+        .msg = msg.buffered(),
+    };
+    if (s.status.apply(alloc, r) catch false) s.status_changed = true;
+}
+
+/// A shell drew a new prompt, so the program it ran has ended: its working
+/// and blocked records go, as the specification asks.
+fn onSemanticPrompt(h: *Handler, event: Handler.SemanticPrompt) void {
+    if (event.kind != .prompt_start or event.prompt_kind != .primary) return;
+    const s = Session.fromHandler(h);
+    if (s.status.promptStarted(alloc)) s.status_changed = true;
+}
+
+/// Tell the window what session `s`'s program says now, if that changed
+/// since it last heard. With `replay`, a window just attached and its badge
+/// starts over, so it hears again, without a popup; a program that never
+/// reported has nothing to replay. The window may be gone or reloading:
+/// then it misses this, and hears on its next attach.
+fn tellStatus(s: *Session, replay: bool) void {
+    s.status_changed = false;
+    const sum = s.status.summary();
+    const key = sum.key();
+    if (replay) {
+        if (sum.state == null) return;
+    } else if (key == s.status_sent) return;
+    s.status_sent = key;
+    // Sessions are named by their pane's `ROOST_PANE`.
+    const pane = std.fmt.parseInt(u32, s.name, 10) catch return;
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    (control.Request{ .program_status = .{
+        .pane = pane,
+        .state = sum.state,
+        .kind = sum.kind,
+        .msg = sum.msg,
+        .replay = replay,
+    } }).write(&line.writer) catch return;
+    log.info("session {s}: program status {s}{s}", .{ s.name, if (sum.state) |st| @tagName(st) else "cleared", if (replay) " (again)" else "" });
+    sendWindow(line.written());
+}
+
+/// Send one line to the window's socket, through the link it renews
+/// (`session_client.claim`), without waiting: connecting to a Unix socket
+/// that listens doesn't block, and the line fits its buffer. The window's
+/// answer isn't read. Nothing happens when no window listens.
+fn sendWindow(line: []const u8) void {
+    var buf: [256]u8 = undefined;
+    const p = proto.path(&buf, sys.getenv("XDG_RUNTIME_DIR") orelse "/tmp", &server_key, "window") orelse return;
+    var addr = unixAddr(p) orelse return;
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC | c.SOCK.NONBLOCK, 0);
+    if (fd < 0) return;
+    defer _ = c.close(fd);
+    if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) return;
+    _ = c.send(fd, line.ptr, line.len, c.MSG.NOSIGNAL);
 }
 
 fn onDeviceAttributes(_: *Handler) terminal.device_attributes.Attributes {

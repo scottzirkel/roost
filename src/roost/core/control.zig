@@ -31,11 +31,13 @@
 //!     pr-draft {"title":"...","body":"...","commit":"...","pane":3} -> {"ok":true,"text":"..."}
 //!     agent-stopped {"pane":3}       ->  {"text":"<the pane's conversation, or empty>","heard":true}
 //!     agent-stopped {"pane":3,"restarting":true} -> {"ok":true}
+//!     program-status {"pane":3,"state":"blocked","kind":"permission","msg":"...","replay":false} -> {"ok":true}
 //! A request the window can't carry out gets {"error":"..."}. A waited `run`
 //! or `shell`, and `open`, answer later, when the work is done, on the same
 //! connection. `run`, `shell`, `handoff-save`, `pr`, `pr-draft` and
 //! `agent-stopped` are taken only from processes running in the window itself
-//! (`Request.ownWindowOnly`).
+//! (`Request.ownWindowOnly`). `program-status` comes from the window's
+//! session server, which doesn't read the answer.
 //!
 //! Request words never collide with hook events (`core/hook_msg.zig`), so the
 //! server tries this parser first. An older Roost reads a request as an
@@ -51,6 +53,7 @@ const shell_run = @import("shell_run.zig");
 const agent_msg = @import("agent_msg.zig");
 const handoff = @import("handoff.zig");
 const pull_request = @import("pull_request.zig");
+const program_status = @import("program_status.zig");
 
 /// What a client can ask, with its argument.
 pub const Request = union(enum) {
@@ -105,6 +108,11 @@ pub const Request = union(enum) {
     /// conversation to pick back up as `Reply.text`. With `restarting`, the
     /// question was answered and the agent starts again.
     agent_stopped: AgentStopped,
+    /// What the program in a pane says it's doing (OSC 7501), rolled into
+    /// one state (`core/program_status.zig`). The window's session server
+    /// sends it when that changes, since only its copy of the screen reads
+    /// the code. Like a hook's report, it sets an Agent pane's badge.
+    program_status: ProgramStatus,
     /// A request word whose argument doesn't parse; answered with an error.
     invalid: []const u8,
 
@@ -166,6 +174,24 @@ pub const Request = union(enum) {
         /// The pane's `ROOST_PANE`.
         pane: u32,
         restarting: bool = false,
+    };
+
+    pub const ProgramStatus = struct {
+        /// The pane's `ROOST_PANE`: its session's name.
+        pane: u32,
+        /// Null when the program took back all it said.
+        state: ?program_status.State = null,
+        kind: ?program_status.Kind = null,
+        /// Untrusted text from the program: show it through
+        /// `program_status.displayText`.
+        msg: []const u8 = "",
+        /// Sent again because a window attached to the session: set the
+        /// badge, but it's no news, so raise no popup.
+        replay: bool = false,
+
+        pub fn summary(self: ProgramStatus) program_status.Summary {
+            return .{ .state = self.state, .kind = self.kind, .msg = self.msg };
+        }
     };
 
     pub const HandoffSave = struct {
@@ -254,6 +280,12 @@ pub const Request = union(enum) {
             const s = parseArg(Args, arena, rest) orelse return .{ .invalid = "this request needs {\"pane\": N}" };
             if (s.pane == 0) return .{ .invalid = "say which pane" };
             return .{ .agent_stopped = .{ .pane = s.pane, .restarting = s.restarting } };
+        }
+        if (std.mem.eql(u8, word, "program-status")) {
+            const p = parseArg(ProgramStatus, arena, rest) orelse return .{ .invalid = "this request needs {\"pane\": N, \"state\": \"...\"}" };
+            if (p.pane == 0) return .{ .invalid = "say which pane" };
+            if (!isText(p.msg)) return .{ .invalid = "the message isn't valid UTF-8" };
+            return .{ .program_status = p };
         }
         if (std.mem.eql(u8, word, "send")) {
             const s = parseArg(Send, arena, rest) orelse return .{ .invalid = "this request needs {\"text\": \"...\"}" };
@@ -362,6 +394,10 @@ pub const Request = union(enum) {
             .agent_stopped => |s| {
                 try w.writeAll("agent-stopped ");
                 try std.json.Stringify.value(s, .{}, w);
+            },
+            .program_status => |p| {
+                try w.writeAll("program-status ");
+                try std.json.Stringify.value(p, .{}, w);
             },
             .invalid => unreachable, // only parse makes these
         }
@@ -706,6 +742,30 @@ test "request: handoff-save round-trips, and refuses what can't be kept" {
     try testing.expectEqualStrings(handoff.refusal(error.Empty), Request.parse(a, "handoff-save {\"text\":\"  \"}").?.invalid);
     try testing.expectEqualStrings(handoff.refusal(error.NotText), Request.parse(a, "handoff-save {\"text\":\"a\\u0000b\"}").?.invalid);
     try testing.expect(Request.parse(a, "handoff-save").? == .invalid);
+}
+
+test "request: program-status round-trips" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w: std.Io.Writer.Allocating = .init(a);
+    try (Request{ .program_status = .{ .pane = 3, .state = .blocked, .kind = .permission, .msg = "Run \"rm\"?" } }).write(&w.writer);
+    try testing.expectEqual(1, std.mem.count(u8, w.written(), "\n"));
+    const p = Request.parse(a, w.written()).?.program_status;
+    try testing.expectEqual(@as(u32, 3), p.pane);
+    try testing.expectEqual(program_status.State.blocked, p.state.?);
+    try testing.expectEqual(program_status.Kind.permission, p.kind.?);
+    try testing.expectEqualStrings("Run \"rm\"?", p.msg);
+    try testing.expect(!p.replay);
+    const err = Request.parse(a, "program-status {\"pane\":2,\"state\":\"error\",\"replay\":true}").?.program_status;
+    try testing.expectEqual(program_status.State.@"error", err.state.?);
+    try testing.expect(err.replay);
+    // Nothing left to say.
+    try testing.expect(Request.parse(a, "program-status {\"pane\":2,\"state\":null}").?.program_status.state == null);
+    try testing.expect(Request.parse(a, "program-status {\"pane\":2,\"state\":\"sleeping\"}").? == .invalid);
+    try testing.expect(Request.parse(a, "program-status {\"state\":\"idle\"}").? == .invalid);
+    try testing.expect(Request.parse(a, "program-status").? == .invalid);
+    try testing.expect(!(Request{ .program_status = .{ .pane = 1 } }).ownWindowOnly());
 }
 
 test "request: sender and send, with the sender passed along" {

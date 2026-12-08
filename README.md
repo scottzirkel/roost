@@ -85,6 +85,11 @@ surfaces** — GPU-accelerated, native, no Electron — rather than a web view o
   `opencode`, `gemini` — probed, not guessed), and an unrecognised agent still
   gets a live badge from its spinner and prompts. Hooks always win when they're
   reporting — scraping only fills the silence.
+- **Agents that report their own state** — with the session server on (see
+  [Configuration](#configuration)), an agent that sends the program status
+  protocol (OSC 7501, from Ghostty 1.4) sets its badge and popups directly,
+  as hooks do: working, needs you (with what it needs), done, or failed.
+  Claude Code doesn't send it yet; it pays off as other agents adopt it.
 - **Conversations survive a restart** — each project remembers its Agent
   pane's conversation and offers to resume it when you open the project.
   That works for Claude, Codex, opencode, Gemini CLI, Qwen Code, Crush,

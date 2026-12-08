@@ -301,8 +301,13 @@ pub const Workspace = struct {
     /// Update an Agent pane's header badge to reflect `status`: the pane whose
     /// `ROOST_PANE` is `pane`, or the first Agent pane when that's null. Driven
     /// by the IPC server on agent events; see `Tree.setAgentStatus`.
-    pub fn setAgentStatus(self: *Workspace, pane: ?u32, status: AgentStatus) void {
-        self.t.setAgentStatus(pane, status);
+    pub fn setAgentStatus(self: *Workspace, pane: ?u32, status: AgentStatus) bool {
+        return self.t.setAgentStatus(pane, status);
+    }
+
+    /// See `Tree.forgetAgentStatus`.
+    pub fn forgetAgentStatus(self: *Workspace, pane: u32) void {
+        self.t.forgetAgentStatus(pane);
     }
 
     /// Remember the Claude session an Agent pane's hooks reported. See

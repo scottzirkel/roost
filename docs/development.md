@@ -245,6 +245,14 @@ move the copy over it (`cp $BIN $BIN.new && mv $BIN.new $BIN`), or
   pid and build unchanged. One that `exec`s a copy of the binary with
   `"$@"` passes, and takes over. A Debug build rehearses about 300 times
   slower than ReleaseSafe: 11 s with 150,000 lines of scrollback.
+- **Program status (OSC 7501):** a fake agent (`ROOST_AGENT`) that prints
+  `\e]7501;<report>\e\\` for each line appended to a file stands in for an
+  agent that reports; `msg` and `title` are base64. `roost status --json`
+  on the window's socket shows the badge's state, the server's log says
+  "program status", and a fake `org.freedesktop.Notifications` on the
+  private bus can log the popups. A fake agent that reads the support
+  query's reply must read `/dev/tty`: inside a `tail -F | while read` loop,
+  its stdin is the pipe.
 - **Round-trip:** record a program's raw output by running it in a server
   started with `ROOST_SESSION_RECORD=<folder>` in its environment (the relay
   that starts a server passes its own on), which writes

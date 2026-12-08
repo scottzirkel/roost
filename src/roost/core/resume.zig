@@ -209,8 +209,10 @@ fn writeCommand(w: *std.Io.Writer, cmd: []const u8, start: Start, roost_exe: []c
 /// Terminal modes an agent that crashed may have left on, switched off so
 /// the question after it reads keys as typed: the kitty keyboard protocol,
 /// xterm's modifyOtherKeys, bracketed paste and mouse reports. Then the
-/// cursor shows and colors reset.
-const tty_reset = "\\033[<u\\033[>4m\\033[?2004l\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?25h\\033[0m";
+/// cursor shows and colors reset, and what the agent said it was doing
+/// with program status (OSC 7501) is cleared: it no longer runs, so a
+/// window that attaches later mustn't hear it's still working.
+const tty_reset = "\\033[<u\\033[>4m\\033[?2004l\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?25h\\033[0m\\033]7501;state=clear\\033\\\\";
 
 /// After the agent ends: while it ended with an error, ask whether to start
 /// it again, picking its conversation back up, or a new one. Ctrl+D closes

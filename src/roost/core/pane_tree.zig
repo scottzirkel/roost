@@ -922,6 +922,17 @@ pub fn PaneTree(comptime LeafView: type, comptime SplitView: type) type {
             return node;
         }
 
+        /// The program in Agent pane `pane` took back all it said about
+        /// what it's doing (program status, OSC 7501): the pane reads its
+        /// screen again, as a new pane does. Returns that pane, for the
+        /// platform to repaint its badge, or null when it isn't an Agent
+        /// pane.
+        pub fn forgetStatus(self: *Self, pane: u32) ?*Node {
+            const node = self.agentFor(pane) orelse return null;
+            node.leaf.agent = .{};
+            return node;
+        }
+
         /// The agent in this Agent pane ended with an error, and the pane
         /// asks whether to start it again (`resume.command`). Nothing runs
         /// there now, so what its hooks last said no longer holds: the pane

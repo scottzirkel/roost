@@ -17,20 +17,20 @@ gets its screen back. A reload also moves the server onto the new build,
 keeping its programs, once that build has rehearsed taking over, and
 doesn't wait for them to be free. Keep Running in the Quit dialog leaves
 them running until the project opens again. Shell and Editor pop-ups run
-there too, and come back hidden. It met every go/no-go measure, with real
+there too, and come back hidden. The server also reads program status
+(OSC 7501), which Ghostty's app drops, so an agent that reports its own
+state sets its badge the way hooks do. It met every go/no-go measure, with real
 Claude Code, and got the go-ahead on 2026-12-07: see
 [docs/session-server.md](docs/session-server.md#the-prototype). The Mac app
 would become a client of that server. Keep it local: Moe already reaches
 agents from a phone or another computer.
 
-- [ ] Read the program status protocol (OSC 7501) in that server. A
-      program reports idle, working, waiting, finished or failed with an
-      escape code, so nothing has to read its screen. Ghostty's app drops
-      it (still so on Ghostty's main branch in December 2026), so Roost
-      can't see it today without editing Ghostty. libghostty-vt hands it to
-      a callback, so a server built on it gets it for free. Rank it with
-      hooks, above screen reading. Claude Code doesn't send it, so this pays
-      off as other agents adopt it.
+- [ ] Know a kept agent's state. Panes left running with Keep Running, or
+      after a crash, report to no window, so `roost status --all` and the
+      bar can't say whether that agent works or waits for you. Read Agent
+      panes' screens in the server too (`core/agent_detect.zig` is plain
+      std), keep what program status says, and have `status --all` ask the
+      servers of projects with no window.
 
 ## Later: macOS
 

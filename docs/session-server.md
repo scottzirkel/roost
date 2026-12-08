@@ -5,9 +5,11 @@ the `session-server` setting, which is off by default. It met every go/no-go
 measure (see [The prototype](#the-prototype)), and the go-ahead for the next
 steps came on 2026-12-07. Since 2026-12-08 a reload also moves the server
 onto the new build (see [Moving to a new build](#moving-to-a-new-build)),
-the Quit dialog offers Keep Running (see [Keep Running](#keep-running)), and
-Shell and Editor pop-ups run in the server too (see [Pop-ups](#pop-ups)).
-What's left is in the [Plan](#plan).
+the Quit dialog offers Keep Running (see [Keep Running](#keep-running)),
+Shell and Editor pop-ups run in the server too (see [Pop-ups](#pop-ups)),
+and the server reads program status (OSC 7501; see
+[architecture](architecture.md#program-status-osc-7501)). What's left is in
+the [Plan](#plan).
 
 ## The problem
 
@@ -136,7 +138,9 @@ Programs ask the terminal questions, such as its type (DA) or the cursor
 position (DSR), and wait for answers. While a window is attached, the
 window's Ghostty answers, and the answer reaches the program as input. While
 none is, the mirror answers, through libghostty-vt's `write_pty` callback.
-Never both, or the program reads two answers.
+Never both, or the program reads two answers. The one exception is the
+program status query (`OSC 7501 ; ?`): Ghostty's app doesn't answer it, so
+the mirror always does.
 
 ### Ending a session
 
@@ -490,8 +494,10 @@ run. Re-exec in place has neither problem.
 - **A kept agent's state is unknown until a window shows it again:** its
   hooks report to the window's link, which leads nowhere meanwhile, so
   `roost status --all` can't say whether it's working or waiting for you.
-  Program status from the server's copy of the screen would fix that (see
-  the [Plan](#plan)).
+  The server keeps what an agent says with program status (OSC 7501) and
+  the next window hears it, but nothing asks the server meanwhile, and
+  Claude Code doesn't send it. Reading the agent's screen in the server
+  would fix that (see the [Plan](#plan)).
 - **A server started by a window from before 2026-12-08** has no
   `.project` file, so `roost status --all` doesn't list it after a crash.
 - **An upgrade loses what a snapshot loses:** Kitty graphics images and
@@ -510,7 +516,8 @@ run. Re-exec in place has neither problem.
 The mirror's libghostty-vt terminal calls back on events, whether or not a
 window is attached:
 
-- **Program status (OSC 7501).** The roadmap item that's waiting on this.
+- **Program status (OSC 7501).** Read since 2026-12-08 (see
+  [architecture](architecture.md#program-status-osc-7501)).
 - **Shell integration marks (OSC 133) with exit codes.** `roost shell --wait`
   could read them from the server, instead of the copy of Ghostty's mailbox
   loop in `tickApp`.
@@ -584,8 +591,9 @@ default. It's a go when all of these hold:
 1. Shell and Editor panes, with Ghostty's shell integration (done
    2026-12-07); Keep Running in the Quit dialog (done 2026-12-08); pop-up
    panes (done 2026-12-08).
-2. Program status and state from the mirror; drop the reload wait for
-   agents too (done 2026-12-08).
+2. Program status (done 2026-12-08); drop the reload wait for agents too
+   (done 2026-12-08). Still open: an agent's state from the mirror's
+   screen, so a kept agent's state is known without a window.
 3. Server upgrades, so a reload also moves the sessions onto the new
    build (done 2026-12-08, by re-exec in place). Then the Mac app, as a
    client.
